@@ -63,11 +63,12 @@ jobs:
     - name: Generate built-in shaders (gen/shaders/)
       run: |
         rm -rf ~/.local/share/longshot-dev target
-        find scripts -type f -name '*.sh' -exec chmod +x {} +
         CARGO_BIN=$(find build/longshot-builder-rust -type f -name cargo | head -n 1)
         export PATH="$(dirname "$CARGO_BIN"):$PATH"
         export CARGO_HOME="$PWD/build/longshot-builder-rust-work/cargo-home"
-        scripts/ci_shaders.sh
+        export CARGO_TARGET_DIR="$PWD/build/shaders-target"
+        python3 -I scripts/dev.py tools
+        cargo run -q --locked --offline -p gen-shaders -- all --pinned
 
     - name: Build prebuilt game Rust libraries (liblongshot_rs.a)
       run: |
