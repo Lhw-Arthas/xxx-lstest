@@ -82,6 +82,8 @@ pub enum RelocKind {
     GlobDat,
     /// The same, for a PLT slot (R_AARCH64_JUMP_SLOT).
     JumpSlot,
+    /// TLS descriptor (R_AARCH64_TLSDESC, 16-byte pair: resolver + offset).
+    TlsDesc,
     /// Another type, by its number (the image refuses it).
     Other(u32),
 }
@@ -93,6 +95,7 @@ impl RelocKind {
             1025 => RelocKind::GlobDat,
             1026 => RelocKind::JumpSlot,
             1027 => RelocKind::Relative,
+            1031 => RelocKind::TlsDesc,
             other => RelocKind::Other(other),
         }
     }

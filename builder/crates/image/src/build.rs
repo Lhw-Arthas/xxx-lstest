@@ -381,6 +381,31 @@ impl Image {
                 // (each word inside its own module: a damaged NSO's offset past its end is refused, never written
                 // over the next module)
                 let module_len = self.modules[mi].nso.image.len() as u64;
+
+                if r.kind == RelocKind::TlsDesc {
+                    if r.offset.checked_add(16).is_none_or(|end| end > module_len) {
+                        return Err(Error::format(
+                            &name,
+                            format!(
+                                "a TLSDESC relocation at {:#x} is outside the module ({module_len:#x} bytes)",
+                                r.offset
+                            ),
+                        ));
+                    }
+                    let tls_off = match self.modules[mi].nso.symbol_of(r) {
+                        Some(s) if s.defined => s.value.wrapping_add_signed(r.addend),
+                        _ => 0u64.wrapping_add_signed(r.addend),
+                    };
+                    let resolver = self.trampoline("__tlsdesc_resolver");
+                    let at = base.checked_add(r.offset).and_then(|a| a.checked_sub(self.base)).map(|a| a as usize);
+                    let slot = at.and_then(|at| self.mem.get_mut(at..at.checked_add(16)?)).ok_or_else(|| {
+                        Error::format(&name, format!("a TLSDESC relocation at {:#x} is outside the image", r.offset))
+                    })?;
+                    slot[..8].copy_from_slice(&resolver.to_le_bytes());
+                    slot[8..16].copy_from_slice(&tls_off.to_le_bytes());
+                    continue;
+                }
+                
                 if r.offset.checked_add(8).is_none_or(|end| end > module_len) {
                     return Err(Error::format(
                         &name,
@@ -401,6 +426,7 @@ impl Image {
                         let w = weak.get(&sym).copied().unwrap_or(false);
                         self.resolve(&sym, w, exports, hle).wrapping_add_signed(r.addend)
                     }
+                    RelocKind::TlsDesc => unreachable!(),
                     RelocKind::Other(t) => {
                         return Err(Error::format(
                             &name,
