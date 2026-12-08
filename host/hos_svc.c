@@ -567,18 +567,43 @@ void a64_svc(Ctx *c, uint32_t imm) {
         c->x[1] = h;
         return;
     }
-    case 0x21: { /* SendSyncRequest(session handle): (mkw-recomp) a service the runtime does not emulate. The request
-                    is in the thread's IPC buffer (TLS + 0); the answer is a CMIF success with zeroed outputs, as
-                    Eglantine's auto-stub does, so a lifted service client sees an empty, successful reply. */
+    case 0x21: { /* SendSyncRequest(session handle) */
+        static volatile LONG next_srv = 0x100;
+        static uint32_t sm_handle = 0;
         uint8_t *tls = (uint8_t *)GP(c->tpidrro_el0);
         const uint32_t w0 = *(uint32_t *)tls, w1 = *(uint32_t *)(tls + 4);
-        /* the request's CMIF header ('SFCI', version, command id) after the HIPC header, 16-byte aligned */
+        /* find 'SFCI' (0x49434653) */
         uint32_t cmd = 0;
-        for (int off = 8; off < 0x40; off += 4)
-            if (*(uint32_t *)(tls + off) == 0x49434653u) { cmd = *(uint32_t *)(tls + off + 8); break; }
+        int sfci_off = -1;
+        for (int off = 8; off < 0x40; off += 4) {
+            if (*(uint32_t *)(tls + off) == 0x49434653u) {
+                cmd = *(uint32_t *)(tls + off + 8);
+                sfci_off = off;
+                break;
+            }
+        }
+        const uint32_t handle = (uint32_t)c->x[0];
+        /* Track sm: handle (first ConnectToNamedPort("sm:") is 0x7e000001, or check if w1 has no pid on cmd 0/1) */
+        if (!sm_handle && handle == 0x7e000001u) sm_handle = handle;
+        /* If this is sm::GetService (cmd == 0 or 1 without PID descriptor 0x80000000 on sm: handle) */
+        if (handle == sm_handle && (cmd == 0 || cmd == 1) && !(w1 & 0x80000000u) && sfci_off >= 0) {
+            char srv_name[9] = {0};
+            memcpy(srv_name, tls + sfci_off + 16, 8);
+            uint32_t new_h = 0x7E000000u | (uint32_t)InterlockedIncrement(&next_srv);
+            hos_log("ipc: sm::GetService(\"%s\") -> session %#x (lr %#llx)", srv_name, new_h, (unsigned long long)c->x[30]);
+            memset(tls, 0, 0x100);
+            *(uint32_t *)(tls + 0) = 0;
+            *(uint32_t *)(tls + 4) = 0x80000000u | 16;   /* has handle descriptor + 16 raw data words */
+            *(uint32_t *)(tls + 8) = (1u << 1);          /* 1 move handle, 0 copy handles */
+            *(uint32_t *)(tls + 12) = new_h;             /* the returned service session handle */
+            /* 16-byte aligned SFCO after 16-byte header (offset 16) */
+            *(uint32_t *)(tls + 16) = 0x4F434653u;       /* 'SFCO' */
+            c->x[0] = R_OK;
+            return;
+        }
         static volatile LONG logged;
         if (InterlockedIncrement(&logged) <= 64)
-            hos_log("ipc: handle %#x command %u (hipc %08x %08x, lr %#llx): answered empty", (uint32_t)c->x[0], cmd,
+            hos_log("ipc: handle %#x command %u (hipc %08x %08x, lr %#llx): answered empty", handle, cmd,
                     w0, w1, (unsigned long long)c->x[30]);
         memset(tls, 0, 0x100);
         *(uint32_t *)(tls + 0) = 0;                 /* HIPC: type 0, no descriptors */
