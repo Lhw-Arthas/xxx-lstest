@@ -32,11 +32,11 @@ jobs:
         MINGW_DIR=$(python3 -I scripts/longshot_builder.py llvm-mingw "$PWD/build/llvm-mingw" --host linux)
         echo "LONGSHOT_MINGW=$MINGW_DIR" >> "$GITHUB_ENV"
 
-    - name: Setup Linux link-tools (llvm & sysroot for glibc 2.35)
-      run: |
-        python3 -I scripts/longshot_builder.py link-tools build/link-tools
-        echo "LONGSHOT_SYSROOT=$PWD/build/link-tools/sysroot" >> "$GITHUB_ENV"
-        echo "LINUX_CLANG=$PWD/build/link-tools/llvm/bin/clang" >> "$GITHUB_ENV"
+#    - name: Setup Linux link-tools (llvm & sysroot for glibc 2.35)
+#      run: |
+#        python3 -I scripts/longshot_builder.py link-tools build/link-tools
+#        echo "LONGSHOT_SYSROOT=$PWD/build/link-tools/sysroot" >> "$GITHUB_ENV"
+#        echo "LINUX_CLANG=$PWD/build/link-tools/llvm/bin/clang" >> "$GITHUB_ENV"
 
     - name: Build Windows longshot-builder.exe (cross-compiled on Linux)
       run: |
@@ -46,19 +46,27 @@ jobs:
         --llvm-mingw "$LONGSHOT_MINGW" \
         --out dist/longshot-builder-windows-x64.exe
 
-    - name: Build Linux longshot-builder
-      run: |
-        python3 -I scripts/longshot_builder.py build \
-        --target linux \
-        --profile release \
-        --linker "$LINUX_CLANG" \
-        --sysroot "$LONGSHOT_SYSROOT" \
-        --out dist/longshot-builder-linux-x64
+#    - name: Build Linux longshot-builder
+#      run: |
+#        python3 -I scripts/longshot_builder.py build \
+#        --target linux \
+#        --profile release \
+#        --linker "$LINUX_CLANG" \
+#        --sysroot "$LONGSHOT_SYSROOT" \
+#        --out dist/longshot-builder-linux-x64
 
     - name: Build longshot-packager
       run: |
         python3 -I scripts/longshot_builder.py packager \
         --out dist/longshot-packager
+
+    - name: Generate built-in shaders (gen/shaders/)
+      run: |
+        CARGO_BIN=$(find build/longshot-builder-rust -type f -name cargo | head -n 1)
+        export PATH="$(dirname "$CARGO_BIN"):$PATH"
+        export CARGO_HOME="$PWD/build/longshot-builder-rust-work/cargo-home"
+        python3 -I scripts/dev.py tools
+        cargo run -q --locked --offline -p gen-shaders -- all --pinned
 
     - name: Build prebuilt game Rust libraries (liblongshot_rs.a)
       run: |
@@ -66,31 +74,22 @@ jobs:
         --target windows \
         --llvm-mingw "$LONGSHOT_MINGW" \
         --out dist/prebuilt/windows-x64
-        python3 -I scripts/longshot_builder.py game-rust \
-        --target linux \
-        --out dist/prebuilt/linux-x64
+#        python3 -I scripts/longshot_builder.py game-rust \
+#        --target linux \
+#        --out dist/prebuilt/linux-x64
 
-    - name: Generate built-in shaders (gen/shaders/)
-      run: |
-        ./dist/longshot-builder-linux-x64 dev tools install . --system linux-x64 --only glslang
-        scripts/ci_shaders.sh
 
     - name: Pack sources & prebuilt Rust and attach to binaries
       run: |
         ./dist/longshot-packager release sources \
         --root . \
         --out dist/sources.pack \
-        --add longshot-rs/prebuilt/windows-x64/liblongshot_rs.a=dist/prebuilt/windows-x64/liblongshot_rs.a \
-        --add longshot-rs/prebuilt/linux-x64/liblongshot_rs.a=dist/prebuilt/linux-x64/liblongshot_rs.a
+        --add longshot-rs/prebuilt/windows-x64/liblongshot_rs.a=dist/prebuilt/windows-x64/liblongshot_rs.a
         ./dist/longshot-packager release attach dist/longshot-builder-windows-x64.exe dist/sources.pack
-        ./dist/longshot-packager release attach dist/longshot-builder-linux-x64 dist/sources.pack
         python3 -I scripts/longshot_builder.py check dist/longshot-builder-windows-x64.exe
-        python3 -I scripts/longshot_builder.py check dist/longshot-builder-linux-x64
 
     - name: Upload Standalone Release Builders
       uses: actions/upload-artifact@v4
       with:
           name: longshot-builder-standalone-release
-          path: |
-            dist/longshot-builder-windows-x64.exe
-            dist/longshot-builder-linux-x64
+          path: dist/longshot-builder-windows-x64.exe
