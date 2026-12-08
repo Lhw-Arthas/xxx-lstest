@@ -1867,3 +1867,45 @@ HLE(_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE) {
     free(dh->extras);
     free(dh);
 }
+
+/* ---- DLC / Add-On Content (nn::fs::MountAddOnContent & nn::aoc) ---------------------------------------------- */
+/* QueryMountAddOnContentCacheSize(unsigned long* outSize, int index) */
+HLE(_ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmi) {
+    G64(ARG(0)) = 0x10000;
+    RET(0);
+}
+/* MountAddOnContent(char const* name, int index, void* cacheBuffer, unsigned long cacheSize) */
+HLE(_ZN2nn2fs17MountAddOnContentEPKciPvm) {
+    char sub[32];
+    snprintf(sub, sizeof sub, "aoc\\%d", (int)ARG(1));
+    RET(user_mount(gstr(ARG(0)), sub) ? 0 : R_NOT_MOUNTED);
+}
+/* MountAddOnContent(char const* name, int index) — cacheless overload (SDK 20+) */
+HLE(_ZN2nn2fs17MountAddOnContentEPKci) {
+    char sub[32];
+    snprintf(sub, sizeof sub, "aoc\\%d", (int)ARG(1));
+    RET(user_mount(gstr(ARG(0)), sub) ? 0 : R_NOT_MOUNTED);
+}
+HLE(_ZN2nn3aoc17CountAddOnContentEv) {
+    int count = 0;
+    for (int idx = 1; idx <= 32; idx++) {
+        char dir[HOS_FS_PATH];
+        snprintf(dir, sizeof dir, "%s\\aoc\\%d", hos_user_dir, idx);
+        if (GetFileAttributesA(dir) != INVALID_FILE_ATTRIBUTES) count++;
+    }
+    RET(count);
+}
+HLE(_ZN2nn3aoc16ListAddOnContentEPiii) {
+    int *out = (int *)GP(ARG(0));
+    int offset = (int)ARG(1), max_count = (int)ARG(2);
+    int found = 0, written = 0;
+    for (int idx = 1; idx <= 32 && written < max_count; idx++) {
+        char dir[HOS_FS_PATH];
+        snprintf(dir, sizeof dir, "%s\\aoc\\%d", hos_user_dir, idx);
+        if (GetFileAttributesA(dir) != INVALID_FILE_ATTRIBUTES) {
+            if (found >= offset) out[written++] = idx;
+            found++;
+        }
+    }
+    RET(written);
+}
