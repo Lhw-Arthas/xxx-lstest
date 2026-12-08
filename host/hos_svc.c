@@ -572,7 +572,8 @@ void a64_svc(Ctx *c, uint32_t imm) {
         static uint32_t sm_handle = 0;
         uint8_t *tls = (uint8_t *)GP(c->tpidrro_el0);
         const uint32_t w0 = *(uint32_t *)tls, w1 = *(uint32_t *)(tls + 4);
-        /* find 'SFCI' (0x49434653) up to 0x80 (covers X-buffer / domain headers) */
+        const uint32_t msg_type = w0 & 0xFFFFu;
+        /* Check for CMIF 'SFCI' (0x49434653) up to 0x80 */
         uint32_t cmd = 0;
         int sfci_off = -1;
         for (int off = 8; off < 0x80; off += 4) {
@@ -584,21 +585,34 @@ void a64_svc(Ctx *c, uint32_t imm) {
         }
         const uint32_t handle = (uint32_t)c->x[0];
         if (!sm_handle && handle == 0x7e000001u) sm_handle = handle;
-        /* sm::GetService (cmd 0 or 1 without PID descriptor 0x80000000 on sm: handle) */
-        if (handle == sm_handle && (cmd == 0 || cmd == 1) && !(w1 & 0x80000000u)) {
-            char srv_name[9] = "unknown";
+        /* sm::GetService: CMIF (cmd 0/1) or TIPC (msg_type >= 15, e.g. 0x11) without PID descriptor */
+        if (handle == sm_handle && !(w1 & 0x80000000u) && ((sfci_off >= 0 && (cmd == 0 || cmd == 1)) || (sfci_off < 0 && msg_type >= 15))) {
+            char srv_name[9] = {0};
             if (sfci_off >= 0) {
-                memset(srv_name, 0, sizeof srv_name);
                 memcpy(srv_name, tls + sfci_off + 16, 8);
+            } else {
+                /* TIPC format: 8-byte service name sits directly at tls + 8 */
+                memcpy(srv_name, tls + 8, 8);
             }
             uint32_t new_h = 0x7E000000u | (uint32_t)InterlockedIncrement(&next_srv);
-            hos_log("ipc: sm::GetService(\"%s\") -> session %#x (lr %#llx)", srv_name, new_h, (unsigned long long)c->x[30]);
+            hos_log("ipc: sm::GetService(\"%s\") [tipc=%d, type=%#x] -> session %#x (lr %#llx)",
+                    srv_name, sfci_off < 0, msg_type, new_h, (unsigned long long)c->x[30]);
             memset(tls, 0, 0x100);
-            *(uint32_t *)(tls + 0) = 0;
-            *(uint32_t *)(tls + 4) = 0x80000000u | 16;   /* has handle descriptor + 16 raw data words */
-            *(uint32_t *)(tls + 8) = (1u << 1);          /* 1 move handle, 0 copy handles */
-            *(uint32_t *)(tls + 12) = new_h;             /* the returned service session handle */
-            *(uint32_t *)(tls + 16) = 0x4F434653u;       /* 'SFCO' */
+            if (sfci_off < 0) {
+                /* TIPC response: w0=0, w1=(1<<31)|2 (1 handle + 2 raw words for Result + pad), handle at +12, Result=0 at +16 */
+                *(uint32_t *)(tls + 0) = 0;
+                *(uint32_t *)(tls + 4) = 0x80000000u | 2;
+                *(uint32_t *)(tls + 8) = (1u << 1);      /* 1 move handle */
+                *(uint32_t *)(tls + 12) = new_h;
+                *(uint32_t *)(tls + 16) = 0;             /* Result = R_OK (0), NO 'SFCO' in TIPC! */
+            } else {
+                /* CMIF response */
+                *(uint32_t *)(tls + 0) = 0;
+                *(uint32_t *)(tls + 4) = 0x80000000u | 16;
+                *(uint32_t *)(tls + 8) = (1u << 1);
+                *(uint32_t *)(tls + 12) = new_h;
+                *(uint32_t *)(tls + 16) = 0x4F434653u;   /* 'SFCO' */
+            }
             c->x[0] = R_OK;
             return;
         }
@@ -607,9 +621,16 @@ void a64_svc(Ctx *c, uint32_t imm) {
             hos_log("ipc: handle %#x command %u (hipc %08x %08x, lr %#llx): answered empty", handle, cmd,
                     w0, w1, (unsigned long long)c->x[30]);
         memset(tls, 0, 0x100);
-        *(uint32_t *)(tls + 0) = 0;                 /* HIPC: type 0, no descriptors */
-        *(uint32_t *)(tls + 4) = 16;                /* 16 raw data words, no handle descriptor */
-        *(uint32_t *)(tls + 16) = 0x4F434653u;      /* CMIF response 'SFCO', version 0, result 0 */
+        *(uint32_t *)(tls + 0) = 0;
+        if (sfci_off < 0 && msg_type >= 15) {
+            /* TIPC empty response: Result = 0 at tls + 8 */
+            *(uint32_t *)(tls + 4) = 2;
+            *(uint32_t *)(tls + 8) = 0;
+        } else {
+            /* CMIF empty response */
+            *(uint32_t *)(tls + 4) = 16;
+            *(uint32_t *)(tls + 16) = 0x4F434653u;
+        }
         c->x[0] = R_OK;
         return;
     }
