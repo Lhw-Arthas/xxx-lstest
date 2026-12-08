@@ -1,16 +1,12 @@
-name: Build Longshot Builder
+name: Build Standalone Release Builder
 
 on:
   workflow_dispatch:
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-22.04]
-
-    runs-on: ${{ matrix.os }}
+  build-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
 
     steps:
     - name: Checkout repository
@@ -18,51 +14,83 @@ jobs:
       with:
           submodules: recursive
 
-    - name: Setup Python
-      uses: actions/setup-python@v5
+    - name: Install system build tools (zstd, clang, lld)
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y zstd clang lld python3
+
+    - name: Cache builder tools and rust downloads
+      uses: actions/cache@v4
       with:
-          python-version: "3.12"
+          path: |
+            build/longshot-builder-rust
+            build/llvm-mingw
+          key: release-builder-cache-${{ hashFiles('Cargo.lock', 'tools.lock', 'builder/tools/pins.sh') }}
 
-    - name: Setup Rust toolchain (Linux)
-      if: runner.os == 'Linux'
-      uses: dtolnay/rust-toolchain@master
-      with:
-          toolchain: "1.99.1"
+    - name: Setup Linux llvm-mingw (for Windows cross-compilation)
+      run: |
+        MINGW_DIR=$(python3 -I scripts/longshot_builder.py llvm-mingw build/llvm-mingw --host linux)
+        echo "LONGSHOT_MINGW=$MINGW_DIR" >> "$GITHUB_ENV"
 
-    - name: Setup Rust toolchain (Windows gnullvm)
-      if: runner.os == 'Windows'
-      uses: dtolnay/rust-toolchain@master
-      with:
-          toolchain: "1.99.1"
-          targets: "x86_64-pc-windows-gnullvm"
+    - name: Setup Linux link-tools (llvm & sysroot for glibc 2.35)
+      run: |
+        python3 -I scripts/longshot_builder.py link-tools build/link-tools
+        echo "LONGSHOT_SYSROOT=$PWD/build/link-tools/sysroot" >> "$GITHUB_ENV"
+        echo "LINUX_CLANG=$PWD/build/link-tools/llvm/bin/clang" >> "$GITHUB_ENV"
 
-    - name: Rust Cache
-      uses: Swatinem/rust-cache@v2
+    - name: Build Windows longshot-builder.exe (cross-compiled on Linux)
+      run: |
+        python3 -I scripts/longshot_builder.py build \
+        --target windows \
+        --profile release \
+        --llvm-mingw "$LONGSHOT_MINGW" \
+        --out dist/longshot-builder-windows-x64.exe
 
-    - name: Install tools.lock dependencies (glslang, llvm-mingw, etc.)
-      run: python -I scripts/dev.py tools
+    - name: Build Linux longshot-builder
+      run: |
+        python3 -I scripts/longshot_builder.py build \
+        --target linux \
+        --profile release \
+        --linker "$LINUX_CLANG" \
+        --sysroot "$LONGSHOT_SYSROOT" \
+        --out dist/longshot-builder-linux-x64
 
-    - name: Compile built-in shaders into gen/shaders/
-      run: python -I scripts/dev.py cargo -- run -q --locked -p gen-shaders -- all --pinned
+    - name: Build longshot-packager
+      run: |
+        python3 -I scripts/longshot_builder.py packager \
+        --out dist/longshot-packager
 
-    - name: Build longshot-builder (Windows)
-      if: runner.os == 'Windows'
-      run: python -I scripts/dev.py cargo -- build --release --locked --target x86_64-pc-windows-gnullvm -p longshot-builder
+    - name: Build prebuilt game Rust libraries (liblongshot_rs.a)
+      run: |
+        python3 -I scripts/longshot_builder.py game-rust \
+        --target windows \
+        --llvm-mingw "$LONGSHOT_MINGW" \
+        --out dist/prebuilt/windows-x64
+        python3 -I scripts/longshot_builder.py game-rust \
+        --target linux \
+        --out dist/prebuilt/linux-x64
 
-    - name: Build longshot-builder (Linux)
-      if: runner.os == 'Linux'
-      run: python -I scripts/dev.py cargo -- build --release --locked -p longshot-builder
+    - name: Generate built-in shaders (gen/shaders/)
+      run: |
+        ./dist/longshot-builder-linux-x64 dev tools install . --system linux-x64 --only glslang
+        scripts/ci_shaders.sh
 
-    - name: Upload Windows Builder Artifact
-      if: runner.os == 'Windows'
+    - name: Pack sources & prebuilt Rust and attach to binaries
+      run: |
+        ./dist/longshot-packager release sources \
+        --root . \
+        --out dist/sources.pack \
+        --add longshot-rs/prebuilt/windows-x64/liblongshot_rs.a=dist/prebuilt/windows-x64/liblongshot_rs.a \
+        --add longshot-rs/prebuilt/linux-x64/liblongshot_rs.a=dist/prebuilt/linux-x64/liblongshot_rs.a
+        ./dist/longshot-packager release attach dist/longshot-builder-windows-x64.exe dist/sources.pack
+        ./dist/longshot-packager release attach dist/longshot-builder-linux-x64 dist/sources.pack
+        python3 -I scripts/longshot_builder.py check dist/longshot-builder-windows-x64.exe
+        python3 -I scripts/longshot_builder.py check dist/longshot-builder-linux-x64
+
+    - name: Upload Standalone Release Builders
       uses: actions/upload-artifact@v4
       with:
-          name: longshot-builder-windows
-          path: target/x86_64-pc-windows-gnullvm/release/longshot-builder.exe
-
-    - name: Upload Linux Builder Artifact
-      if: runner.os == 'Linux'
-      uses: actions/upload-artifact@v4
-      with:
-          name: longshot-builder-linux
-          path: target/release/longshot-builder
+          name: longshot-builder-standalone-release
+          path: |
+            dist/longshot-builder-windows-x64.exe
+            dist/longshot-builder-linux-x64
