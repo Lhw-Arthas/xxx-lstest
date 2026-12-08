@@ -1,0 +1,144 @@
+{
+  "schema_version": 1,
+  "screenshots": [
+    {
+      "file": "launcher-welcome.png",
+      "sha256": "9db10662a3b08af74f02beac3c75a2d2480abb6e590bd9ab1da8914d8a64aa7a",
+      "width": 1280,
+      "height": 800,
+      "captured_at": "2026-12-05",
+      "kind": "launcher-capture",
+      "launcher_version": "v2.0.0 (main 08fa1329e595)",
+      "screen": "first-run welcome screen",
+      "capture_notes": "Captured from Launcher main (08fa1329e595) built with LONGSHOT_TAG=v2.0.0, on a 1280x800 virtual display, software renderer, with an empty throwaway profile (HOME and XDG folders in a scratch folder): no game, saves or private paths. Staged for the coming release: two capture-only changes never committed, Stable channel on (STABLE_BUILDS_AVAILABLE) and Longshot's newest nightly listed as v4.0.0, whose builder download is held so the panel shows its first-run check.",
+      "reviewed_source": {
+        "repository": "https://git.magicbean.dev/MagicBeanDev/LongshotLauncher",
+        "revision": "08fa1329e595839b372b6dd7d2ca286cb4b3b2ff",
+        "files": {
+          "ui/main.slint": "496917f3ff2434aa40e6ca77509b87d6d47bdbcb5682f53ea80bd46277482a5a",
+          "ui/build-files.slint": "c8263c467c18ea5c1b9e24b527b2573212631692999082885a1453ff6d6e806e",
+          "ui/widgets.slint": "e2de7f28c048646076b9b1924087482c94d1cd1be0ff5382542551191f805c60"
+        }
+      }
+    },
+    {
+      "file": "launcher-build.png",
+      "sha256": "560ddb69a4c0c21a4ce6219ae3f75f66d159ec4accf4c14f7cf565adaca0b3af",
+      "width": 1280,
+      "height": 800,
+      "captured_at": "2026-12-05",
+      "kind": "launcher-capture",
+      "launcher_version": "v2.0.0 (main 08fa1329e595)",
+      "screen": "Build step ready to build: Stable channel, a copy found in Downloads (a dummy file of random bytes named my-game.nup, not game data)",
+      "capture_notes": "Captured from Launcher main (08fa1329e595) built with LONGSHOT_TAG=v2.0.0, on a 1280x800 virtual display, software renderer, with an empty throwaway profile (HOME and XDG folders in a scratch folder): no game, saves or private paths. Staged for the coming release: two capture-only changes never committed, Stable channel on (STABLE_BUILDS_AVAILABLE) and Longshot's newest nightly listed as v4.0.0, whose builder download is held so the panel shows its first-run check. For this ready state the capture copy also marks the build step as checked (the builder shown installed, the file verified, Build Longshot enabled) and hides the staged download's retry link: no builder was downloaded and no file checked.",
+      "reviewed_source": {
+        "repository": "https://git.magicbean.dev/MagicBeanDev/LongshotLauncher",
+        "revision": "08fa1329e595839b372b6dd7d2ca286cb4b3b2ff",
+        "files": {
+          "ui/main.slint": "496917f3ff2434aa40e6ca77509b87d6d47bdbcb5682f53ea80bd46277482a5a",
+          "ui/build-files.slint": "c8263c467c18ea5c1b9e24b527b2573212631692999082885a1453ff6d6e806e",
+          "ui/widgets.slint": "e2de7f28c048646076b9b1924087482c94d1cd1be0ff5382542551191f805c60"
+        }
+      }
+    },
+    {
+      "file": "launcher-manage-saves.png",
+      "sha256": "de68f2cc42be18b2b7b1a3860790a2e30e87ef5837e18088af3f31843368fd33",
+      "width": 1280,
+      "height": 800,
+      "captured_at": "2026-12-05",
+      "kind": "launcher-capture",
+      "launcher_version": "v2.0.0 (main 08fa1329e595)",
+      "screen": "Home page with its save menu open: three saves and Manage",
+      "capture_notes": "Captured from Launcher main (08fa1329e595) built with LONGSHOT_TAG=v2.0.0, on a 1280x800 virtual display, software renderer, with an empty throwaway profile: no game, saves or private paths. The saves shown (three in the profile, two in a Hookshot folder) are dummy progress.sav files of random bytes, so they show as plain slots with no thumbnail or game details. Capture-only changes, never committed: the Saves and Mods pages' no-version notice and the Mods page's no-version error are hidden (no version is built in the throwaway profile).",
+      "reviewed_source": {
+        "repository": "https://git.magicbean.dev/MagicBeanDev/LongshotLauncher",
+        "revision": "08fa1329e595839b372b6dd7d2ca286cb4b3b2ff",
+        "files": {
+          "ui/home.slint": "c9b65a3d5125597368423a95435cce4b1824fca89b8a82ab6c253e3cbe561a71",
+          "ui/switcher.slint": "a79d18004802b7bc57dd9f6be16b6f768cc393da8cac60e766f9e014c30aa707",
+          "ui/main.slint": "496917f3ff2434aa40e6ca77509b87d6d47bdbcb5682f53ea80bd46277482a5a"
+        }
+      }
+    },
+    {
+      "file": "launcher-saves.png",
+      "sha256": "924bbc9d9acf82cf5c3dbe24f25c6118c76d356e69733048772777a6fcd59869",
+      "width": 1280,
+      "height": 800,
+      "captured_at": "2026-12-05",
+      "kind": "launcher-capture",
+      "launcher_version": "v2.0.0 (main 08fa1329e595)",
+      "screen": "Saves page: three saves, New save, Import, Open save folder, and the chosen save's actions",
+      "capture_notes": "Captured from Launcher main (08fa1329e595) built with LONGSHOT_TAG=v2.0.0, on a 1280x800 virtual display, software renderer, with an empty throwaway profile: no game, saves or private paths. The saves shown (three in the profile, two in a Hookshot folder) are dummy progress.sav files of random bytes, so they show as plain slots with no thumbnail or game details. Capture-only changes, never committed: the Saves and Mods pages' no-version notice and the Mods page's no-version error are hidden (no version is built in the throwaway profile).",
+      "reviewed_source": {
+        "repository": "https://git.magicbean.dev/MagicBeanDev/LongshotLauncher",
+        "revision": "08fa1329e595839b372b6dd7d2ca286cb4b3b2ff",
+        "files": {
+          "ui/saves.slint": "fc630067525ed34c3e704cca0c71b66a110706bebf7bf232b242bf663d438a6b",
+          "ui/players.slint": "4c8aa2718e155e47693c096afaa73c4707cef9b576fb158f39f8d4c6cb8580d3",
+          "ui/main.slint": "496917f3ff2434aa40e6ca77509b87d6d47bdbcb5682f53ea80bd46277482a5a"
+        }
+      }
+    },
+    {
+      "file": "launcher-import.png",
+      "sha256": "469e33300358ec2ee4c8a8e977cb175334277f204b29d411290d633eef962c65",
+      "width": 1280,
+      "height": 800,
+      "captured_at": "2026-12-05",
+      "kind": "launcher-capture",
+      "launcher_version": "v2.0.0 (main 08fa1329e595)",
+      "screen": "Import saves dialog with a detected Hookshot location opened to its slots, Open file, Open folder, Cancel",
+      "capture_notes": "Captured from Launcher main (08fa1329e595) built with LONGSHOT_TAG=v2.0.0, on a 1280x800 virtual display, software renderer, with an empty throwaway profile: no game, saves or private paths. The saves shown (three in the profile, two in a Hookshot folder) are dummy progress.sav files of random bytes, so they show as plain slots with no thumbnail or game details. Capture-only changes, never committed: the Saves and Mods pages' no-version notice and the Mods page's no-version error are hidden (no version is built in the throwaway profile).",
+      "reviewed_source": {
+        "repository": "https://git.magicbean.dev/MagicBeanDev/LongshotLauncher",
+        "revision": "08fa1329e595839b372b6dd7d2ca286cb4b3b2ff",
+        "files": {
+          "ui/saves.slint": "fc630067525ed34c3e704cca0c71b66a110706bebf7bf232b242bf663d438a6b",
+          "ui/players.slint": "4c8aa2718e155e47693c096afaa73c4707cef9b576fb158f39f8d4c6cb8580d3",
+          "ui/main.slint": "496917f3ff2434aa40e6ca77509b87d6d47bdbcb5682f53ea80bd46277482a5a"
+        }
+      }
+    },
+    {
+      "file": "launcher-import-confirm.png",
+      "sha256": "bbe23c68a92cb2365d2a63899b9503b6f605a30e313bc44d271239d3315cc422",
+      "width": 1280,
+      "height": 800,
+      "captured_at": "2026-12-05",
+      "kind": "launcher-capture",
+      "launcher_version": "v2.0.0 (main 08fa1329e595)",
+      "screen": "Import save slot confirmation with Cancel and Continue",
+      "capture_notes": "Captured from Launcher main (08fa1329e595) built with LONGSHOT_TAG=v2.0.0, on a 1280x800 virtual display, software renderer, with an empty throwaway profile: no game, saves or private paths. The saves shown (three in the profile, two in a Hookshot folder) are dummy progress.sav files of random bytes, so they show as plain slots with no thumbnail or game details. Capture-only changes, never committed: the Saves and Mods pages' no-version notice and the Mods page's no-version error are hidden (no version is built in the throwaway profile).",
+      "reviewed_source": {
+        "repository": "https://git.magicbean.dev/MagicBeanDev/LongshotLauncher",
+        "revision": "08fa1329e595839b372b6dd7d2ca286cb4b3b2ff",
+        "files": {
+          "ui/saves.slint": "fc630067525ed34c3e704cca0c71b66a110706bebf7bf232b242bf663d438a6b",
+          "ui/players.slint": "4c8aa2718e155e47693c096afaa73c4707cef9b576fb158f39f8d4c6cb8580d3",
+          "ui/main.slint": "496917f3ff2434aa40e6ca77509b87d6d47bdbcb5682f53ea80bd46277482a5a"
+        }
+      }
+    },
+    {
+      "file": "launcher-mods.png",
+      "sha256": "406350bf356e573758485e13ed66ede4ee8e4a163be3841ad02b7ae89251684c",
+      "width": 1280,
+      "height": 800,
+      "captured_at": "2026-12-05",
+      "kind": "launcher-capture",
+      "launcher_version": "v2.0.0 (main 08fa1329e595)",
+      "screen": "Add mods page: Add a file, Add a folder, Manage repositories, Search mods",
+      "capture_notes": "Captured from Launcher main (08fa1329e595) built with LONGSHOT_TAG=v2.0.0, on a 1280x800 virtual display, software renderer, with an empty throwaway profile: no game, saves or private paths. The saves shown (three in the profile, two in a Hookshot folder) are dummy progress.sav files of random bytes, so they show as plain slots with no thumbnail or game details. Capture-only changes, never committed: the Saves and Mods pages' no-version notice and the Mods page's no-version error are hidden (no version is built in the throwaway profile).",
+      "reviewed_source": {
+        "repository": "https://git.magicbean.dev/MagicBeanDev/LongshotLauncher",
+        "revision": "08fa1329e595839b372b6dd7d2ca286cb4b3b2ff",
+        "files": {
+          "ui/mods.slint": "66773b74116c889d67c5728e3e6ee24b2ba52286ac2b88f2fd3a23fce9eecf0d",
+          "ui/main.slint": "496917f3ff2434aa40e6ca77509b87d6d47bdbcb5682f53ea80bd46277482a5a"
+        }
+      }
+    }
+  ]
+}

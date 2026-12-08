@@ -1,0 +1,16 @@
+// The Worker serving longshot.magicbean.dev. `astro build` (Astro's Cloudflare adapter) builds the site into dist/: the
+// pages and files in dist/client, which Cloudflare serves as they are, and the Worker (src/worker.ts) in dist/server,
+// with the configuration to deploy in dist/server/wrangler.json (`wrangler deploy` from website/ finds it). The Worker
+// runs for /install/, to fill in the launcher's live versions, and for what has no file (src/pages/download/).
+// Deployed from main by MagicBeanAdmin/Release's longshot-website.yml; a pull request's preview (its
+// longshot-website-preview.yml) uploads a version without deploying it.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "longshot-website",
+  "main": "./src/worker.ts",
+  "compatibility_date": "2026-11-11",
+  "assets": { "binding": "ASSETS", "run_worker_first": ["/install/"] },
+  "workers_dev": false,
+  "preview_urls": true,
+  "routes": [{ "pattern": "longshot.magicbean.dev", "custom_domain": true }]
+}

@@ -1,0 +1,151 @@
+# The module "longshot/player": Link: read (state.read), and his life and rupees written (state.write). His air peak
+# (resetAirPeak) is set by the site actors.write too, on his own thread before his update reads it (game_core::player's
+# reset_air_peak_of). set() writes the
+# flag each field of its record is (game.flags.toml's [[range]] names it) with the same checks as game.flags.set. His
+# position (setPosition) goes through his character controller's own method, a request it applies at its next step, made on
+# his own thread by the site actors.write as longshot/actors' setPosition is (game_core::actors; docs/dev/reference/actors.md).
+# His speed rate (setSpeedRate) is game_core::debug's mod speed rate, multiplied into the Cheats mod's Movement speed at
+# his update and applied where the game sets his controller's speed (the sites player.speedMove and player.speedSet,
+# game_core::debug::cct_speed).
+
+[namespace]
+name = "player"
+since = "0.1"
+doc = "Link: position, velocity, health, rupees, the highest point of his jump and his movement speed."
+
+[[function]]
+name = "state"
+since = "0.1"
+permission = "state.read"
+contexts = ["mod"]
+cache = "frame"
+doc = """Link as he is now, or null when there is no Link in play: on the title screen, the file select, while a map \
+loads, and while the game is paused (its pause screen, or a menu that stops Link's update): the game updates Link no \
+more than a quarter of a second ago, or he is not there. The record is frozen, and the same object for every call within one game frame (its `frame` says which)."""
+returns = { type = "PlayerState?", doc = "Link in this frame, or null." }
+
+[[function]]
+name = "set"
+since = "0.1"
+permission = "state.write"
+contexts = ["mod"]
+doc = """Changes Link's life and rupees, each the flag its field is (the reference's Writes, Ranges), with the same \
+checks as `flags.set`: in play only (outside play nothing is written and the call returns false), and a value outside \
+its range is refused, not clamped. Every field given is checked first, and all are written or none. The writes are \
+made after this frame's `update` listeners: `state()` keeps this frame's values, and the next frame's has the new \
+ones. A life of 0 leaves him at 1 (a quarter heart): his life is written as the game writes it, which leaves a defeat \
+to the game's own hit. To defeat him, `kill()`."""
+params = [{ name = "changes", type = "PlayerChanges", doc = "The fields to change; a field left out is not changed." }]
+returns = { type = "bool", doc = "True when the writes are taken (made after this frame's update); false when the game is not in play now." }
+throws = ["WriteRefusedError"]
+
+[[function]]
+name = "setPosition"
+since = "0.1"
+permission = "state.write"
+contexts = ["mod"]
+doc = """Moves Link to a point in the map he is in, as the game's own events move him (and the Debug tab's Mark and \
+Return): his character controller is asked to go there at his next update, on the game's own thread for him, and takes \
+him there at its next step. Where he stands then is the game's: a point inside a wall or over a drop is the game's to \
+resolve. `state()` shows it from a frame or two after. In play only: outside play, with no Link, or when his controller \
+is not the game's, nothing is written and the call returns false. A point more than 1,000 km from the origin, or not \
+finite, is refused. A later write to him wins, in the frame or while an earlier one still waits for him: it joins that \
+write, made with it. A move he does not take within three frames is dropped; a later write that joins it \
+starts the three frames again for the whole write, so its earlier fields wait longer too. Not a change of \
+map: that is the game's own event's."""
+params = [{ name = "position", type = "Vec3", doc = "Where he goes, in metres." }]
+returns = { type = "bool", doc = "True when the move is taken (made at his next update); false when it cannot be now." }
+
+[[function]]
+name = "kill"
+since = "0.1"
+permission = "state.write"
+contexts = ["mod"]
+doc = """Defeats Link with a deadly hit, made as the game makes the hit of a fall: at his next update the game takes \
+it through its own life check, so his death plays and the game goes on as from any defeat (a fairy in a bottle saves \
+him; otherwise the game is over). What keeps him from a hit keeps him from this one: the heart protection (the Cheats \
+mod's, the test runs'), and the times the game takes no hit (some cutscenes). In play only: outside play (a \
+conversation, a cutscene, a menu, a load), with no Link, or with his life at 0 already, nothing is done and it returns \
+false. A hit he does not take (the game drops a write not taken within three frames) is made again every 10 frames, \
+up to 12 times, until his life is 0, while it is the same Link (a pause or a menu does not end it; a new session or \
+map does, as does the title). Each mod's own: a call while this mod's is pending answers true and adds nothing, and \
+when its mod stops, its hits still waiting are taken back. The mods' damage rules (`rules.damageTaken`) apply to it as \
+to any hit. Seen in a game: his death, then a fairy or the game over; heart protection keeping him."""
+returns = { type = "bool", doc = "True when the hit is asked for (made at his next update); false when it cannot be now." }
+throws = ["LimitError"]
+
+[[function]]
+name = "resetAirPeak"
+since = "0.1"
+permission = "state.write"
+contexts = ["mod"]
+doc = """Sets the highest point of Link's jump (`state().airPeakY`) to where he is now, as the game does each frame \
+he stands on the ground: a jump after it peaks from here, and a fall is measured from here, for his fall damage too. \
+For a practice tool that measures each try from the same start. Made at his next update, on the game's own thread \
+for him, with his y then (before that update moves him): `state()` shows it from a frame or two after. In play only: \
+outside play, with no Link, or when his air peak cannot be read (`state().airPeakY` null), nothing is queued and it \
+returns false. True means the reset was accepted into the queue, not that it was made: one he does not take within \
+three frames (frozen, gone) is dropped. A write of its own, never joined to the mod's other writes to him (a move \
+that cannot be made does not hold it back); a second call in the frame is the first. It counts toward the writes to \
+actors a mod may make each frame (64; LimitError past them, or when the game's table of waiting writes is full)."""
+returns = { type = "bool", doc = "True when the reset is accepted into the queue (made at his next update, unless he does not take it within three frames); false when it cannot be now." }
+throws = ["LimitError"]
+
+[[function]]
+name = "setSpeedRate"
+since = "0.1"
+permission = "state.write"
+contexts = ["mod"]
+doc = """Holds Link's movement speed at `rate` times his own while the player steers him (1 normal, 0.5 half, 2 \
+double): his walk, run and swim, the speeds the game gives his character controller, scaled as the Cheats mod's \
+Movement speed scales them, from his next update until `clearSpeedRate` or the mod stopping (a reload too). Movement \
+speed and this rate multiply, the two together kept from 0.25 to 4 times his own (Movement speed at 300% and a rate \
+of 2 make 4). Only while the player steers him (the left stick, or the movement keys, as the player holds them: a \
+stick only a mod's `input.pad.intercept` filter pushes does not count; while an input recording plays, or for a \
+recorded frame's later reads, the recorded stick counts, which is the stick after the mods' filters): a scene's \
+walk, a cutscene's and a ledge climb keep their pace, as does any one speed above 15 m/s; his animations keep theirs \
+(`setAnimRate`). An input recording keeps Movement speed's percent, not this rate: a mod holds it again in a replay \
+as it does live. 0.25 to 4. Taken in play only: false outside it, whoever holds it. One mod holds it at once \
+(another's call in play is ArgumentError naming it); a call again from the same mod changes its rate. Once taken it \
+holds across maps and loads."""
+params = [{ name = "rate", type = "number", doc = "The speed factor, 0.25 to 4." }]
+returns = { type = "bool", doc = "True when the rate is held from Link's next update; false outside play." }
+throws = ["ArgumentError"]
+
+[[function]]
+name = "clearSpeedRate"
+since = "0.1"
+permission = "state.write"
+contexts = ["mod"]
+doc = "Ends this mod's held speed rate: Link's speed is his own (or Movement speed's) again from his next update."
+returns = { type = "bool", doc = "True when this mod held one to end." }
+
+[[function]]
+name = "setAge"
+since = "0.1"
+permission = "state.write"
+contexts = ["mod"]
+doc = """Makes Link the child or the adult, as the Debug tab's Switch age does: the game's own age flag \
+(`Sequence_IsChildhood`) set, then the map loaded again for that age (the same place's map of the other age, else the \
+Market's) through the game's map change, as `world.travel` is (the same queue, the same waits). For a randomizer's \
+starting age. Already that age: nothing is done, and it settles `{ done: true, map: null }`."""
+params = [{ name = "age", type = "string", doc = "`\"child\"` or `\"adult\"`." }]
+returns = { type = "value", async = true, doc = """`{ done, map, why }`, as `world.travel` settles.""" }
+ts = "setAge(age: \"child\" | \"adult\"): Promise<{ done: boolean; map: string | null; why: string | null }>"
+throws = ["ArgumentError"]
+
+[[function]]
+name = "provideStat"
+since = "0.1"
+permission = "state.write"
+contexts = ["mod"]
+doc = """Gives Longshot one of the numbers it cannot read from the game by itself, as this mod counts it: Longshot's \
+own reads use it from then on (`state()`'s fields made from it, and what the other mods read there). The value \
+holds until the mod gives another, null (not known) or stops; while several mods give one, the last given wins, and \
+the one before it comes back when that mod stops. A count Longshot reads every 2 s (the pieces of heart) takes the \
+value given before its read: give it again when it changes, not every frame. ArgumentError outside the stat's range."""
+params = [
+  { name = "stat", type = "PlayerStat", doc = "Which number." },
+  { name = "value", type = "value", doc = "The number now, a whole number within the stat's range; null: not known." },
+]
+ts = "provideStat(stat: PlayerStat, value: number | null): void"
