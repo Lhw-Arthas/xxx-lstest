@@ -1,7 +1,7 @@
 name: Build Longshot Builder
 
 on:
-  workflow_dispatch: # 允许在 GitHub Actions 页面手动点击运行
+  workflow_dispatch:
 
 jobs:
   build:
@@ -16,13 +16,29 @@ jobs:
     - name: Checkout repository
       uses: actions/checkout@v4
       with:
-          submodules: recursive # 确保 third_party 等子模块一并拉取
+          submodules: recursive
 
-    - name: Setup mise (安装项目锁定的 Rust 与构建工具链)
-      uses: jdx/mise-action@v2
+    - name: Setup Python
+      uses: actions/setup-python@v5
+      with:
+          python-version: "3.12"
+
+    - name: Setup Rust toolchain
+      uses: dtolnay/rust-toolchain@master
+      with:
+          toolchain: "1.99.1"
+
+    - name: Rust Cache
+      uses: Swatinem/rust-cache@v2
+
+    - name: Install tools.lock dependencies (glslang, llvm-mingw, etc.)
+      run: python3 -I scripts/dev.py tools
+
+    - name: Compile built-in shaders into gen/shaders/
+      run: cargo run -q --locked -p gen-shaders -- all --pinned
 
     - name: Build longshot-builder
-      run: cargo build --release -p longshot-builder
+      run: cargo build --release --locked -p longshot-builder
 
     - name: Package Windows Builder
       if: runner.os == 'Windows'
