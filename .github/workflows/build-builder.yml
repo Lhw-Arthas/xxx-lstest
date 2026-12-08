@@ -1,0 +1,44 @@
+name: Build Longshot Builder
+
+on:
+  workflow_dispatch: # 允许在 GitHub Actions 页面手动点击运行
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+      with:
+          submodules: recursive # 确保 third_party 等子模块一并拉取
+
+    - name: Setup mise (安装项目锁定的 Rust 与构建工具链)
+      uses: jdx/mise-action@v2
+
+    - name: Build longshot-builder
+      run: cargo build --release -p longshot-builder
+
+    - name: Package Windows Builder
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        mkdir dist
+        Copy-Item target/release/longshot-builder.exe dist/
+
+    - name: Package Linux Builder
+      if: runner.os == 'Linux'
+      run: |
+        mkdir -p dist
+        cp target/release/longshot-builder dist/
+
+    - name: Upload Builder Artifact
+      uses: actions/upload-artifact@v4
+      with:
+          name: longshot-builder-${{ matrix.os }}
+          path: dist/
