@@ -572,10 +572,10 @@ void a64_svc(Ctx *c, uint32_t imm) {
         static uint32_t sm_handle = 0;
         uint8_t *tls = (uint8_t *)GP(c->tpidrro_el0);
         const uint32_t w0 = *(uint32_t *)tls, w1 = *(uint32_t *)(tls + 4);
-        /* find 'SFCI' (0x49434653) */
+        /* find 'SFCI' (0x49434653) up to 0x80 (covers X-buffer / domain headers) */
         uint32_t cmd = 0;
         int sfci_off = -1;
-        for (int off = 8; off < 0x40; off += 4) {
+        for (int off = 8; off < 0x80; off += 4) {
             if (*(uint32_t *)(tls + off) == 0x49434653u) {
                 cmd = *(uint32_t *)(tls + off + 8);
                 sfci_off = off;
@@ -583,12 +583,14 @@ void a64_svc(Ctx *c, uint32_t imm) {
             }
         }
         const uint32_t handle = (uint32_t)c->x[0];
-        /* Track sm: handle (first ConnectToNamedPort("sm:") is 0x7e000001, or check if w1 has no pid on cmd 0/1) */
         if (!sm_handle && handle == 0x7e000001u) sm_handle = handle;
-        /* If this is sm::GetService (cmd == 0 or 1 without PID descriptor 0x80000000 on sm: handle) */
-        if (handle == sm_handle && (cmd == 0 || cmd == 1) && !(w1 & 0x80000000u) && sfci_off >= 0) {
-            char srv_name[9] = {0};
-            memcpy(srv_name, tls + sfci_off + 16, 8);
+        /* sm::GetService (cmd 0 or 1 without PID descriptor 0x80000000 on sm: handle) */
+        if (handle == sm_handle && (cmd == 0 || cmd == 1) && !(w1 & 0x80000000u)) {
+            char srv_name[9] = "unknown";
+            if (sfci_off >= 0) {
+                memset(srv_name, 0, sizeof srv_name);
+                memcpy(srv_name, tls + sfci_off + 16, 8);
+            }
             uint32_t new_h = 0x7E000000u | (uint32_t)InterlockedIncrement(&next_srv);
             hos_log("ipc: sm::GetService(\"%s\") -> session %#x (lr %#llx)", srv_name, new_h, (unsigned long long)c->x[30]);
             memset(tls, 0, 0x100);
@@ -596,7 +598,6 @@ void a64_svc(Ctx *c, uint32_t imm) {
             *(uint32_t *)(tls + 4) = 0x80000000u | 16;   /* has handle descriptor + 16 raw data words */
             *(uint32_t *)(tls + 8) = (1u << 1);          /* 1 move handle, 0 copy handles */
             *(uint32_t *)(tls + 12) = new_h;             /* the returned service session handle */
-            /* 16-byte aligned SFCO after 16-byte header (offset 16) */
             *(uint32_t *)(tls + 16) = 0x4F434653u;       /* 'SFCO' */
             c->x[0] = R_OK;
             return;
