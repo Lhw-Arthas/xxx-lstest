@@ -1,0 +1,134 @@
+name: Build Standalone Release Builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "自定义版本号（留空则自动使用 git describe 生成）"
+        required: false
+        type: string
+        default: ""
+
+env:
+  LONGSHOT_REQUIRE_SHADERS: '1'
+
+jobs:
+  windows:
+    name: Build Windows Standalone Builder
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+    - name: Checkout source
+      uses: actions/checkout@v4
+      with:
+          fetch-depth: 0 # 拉取完整标签历史，确保 git describe 能识别到 v4.1.0
+          submodules: recursive
+
+    - name: Resolve dynamic version tag
+      run: |
+        if [ -n "${{ inputs.version }}" ]; then
+        TAG="${{ inputs.version }}"
+        else
+        TAG=$(git describe --tags --always --dirty 2>/dev/null || echo "dev-${GITHUB_SHA::8}")
+        fi
+        echo "Resolved build version: $TAG"
+        echo "TAG=$TAG" >> "$GITHUB_ENV"
+
+    - name: Install system packages (zstd, xz, build-essential)
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends git ca-certificates curl xz-utils zstd python3 build-essential
+        find scripts -type f -name '*.sh' -exec chmod +x {} +
+
+    - name: Restore downloads cache
+      id: downloads
+      uses: actions/cache/restore@v4
+      with:
+          path: |
+            ${{ runner.temp }}/rust/*.tar.xz
+            ${{ runner.temp }}/rust/*.tar.zst
+            ${{ runner.temp }}/rust/crates
+            ${{ runner.temp }}/build-tools
+            ${{ runner.temp }}/tools-cache
+            ${{ runner.temp }}/llvm/.cache
+          key: official-downloads-win-${{ hashFiles('Cargo.lock', 'builder/tools/pins.sh', 'tools.lock') }}
+
+    - name: Setup llvm-mingw (for Windows cross-compilation)
+      run: echo "LLVM_MINGW=$(python3 -I scripts/longshot_builder.py llvm-mingw "$RUNNER_TEMP/llvm" --host linux)" >> "$GITHUB_ENV"
+
+    - name: Generate built-in shaders (official ci_shaders.sh)
+      run: scripts/ci_shaders.sh
+
+    - name: Build longshot-packager
+      run: |
+        python3 -I scripts/longshot_builder.py packager \
+        --cache "$RUNNER_TEMP/rust" \
+        --out "$RUNNER_TEMP/host/longshot-packager" \
+        --jobs "$(nproc)"
+
+    - name: Install build tools (tools.lock, windows-x64)
+      run: |
+        "$RUNNER_TEMP/host/longshot-packager" tools install "$PWD" --system windows-x64 --cache "$RUNNER_TEMP/tools-cache"
+
+    - name: Build third-party objects
+      run: |
+        RX_TARGET=windows LONGSHOT_MINGW="$LLVM_MINGW" LONGSHOT_THIRD_PARTY_OBJECTS=0 \
+        "$RUNNER_TEMP/host/longshot-packager" compile \
+        --work "$RUNNER_TEMP/third-party-work" \
+        --store "$RUNNER_TEMP/third-party-work/store" \
+        --root "$PWD" \
+        --jobs "$(nproc)" \
+        --third-party-objects "$RUNNER_TEMP/third_party_objects"
+
+    - name: Build prebuilt game Rust (liblongshot_rs.a)
+      run: |
+        LONGSHOT_MINGW="$LLVM_MINGW" python3 -I scripts/longshot_builder.py game-rust \
+        --target windows \
+        --cache "$RUNNER_TEMP/rust" \
+        --out "$RUNNER_TEMP/longshot-rs/windows-x64"
+
+    - name: Build longshot-builder.exe (before pack)
+      env:
+          LONGSHOT_VERSION: ${{ env.TAG }}
+      run: |
+        python3 -I scripts/longshot_builder.py build \
+        --target windows \
+        --profile release \
+        --llvm-mingw "$LLVM_MINGW" \
+        --cache "$RUNNER_TEMP/rust" \
+        --out "$RUNNER_TEMP/longshot-builder.exe"
+
+    - name: Pack sources, tools, third-party objects & attach to exe
+      run: |
+        "$RUNNER_TEMP/host/longshot-packager" release sources \
+        --out "$RUNNER_TEMP/sources.pack" \
+        --version "$TAG" \
+        --third-party-objects "$RUNNER_TEMP/third_party_objects" \
+        --add "longshot-rs/prebuilt/windows-x64/liblongshot_rs.a=$RUNNER_TEMP/longshot-rs/windows-x64/liblongshot_rs.a" \
+        --tools "$PWD/tools"
+        mkdir -p dist
+        "$RUNNER_TEMP/host/longshot-packager" release attach \
+        "$RUNNER_TEMP/longshot-builder.exe" \
+        "$RUNNER_TEMP/sources.pack" \
+        --out "dist/longshot-builder-$TAG-windows-x64.exe"
+        python3 -I scripts/longshot_builder.py check "dist/longshot-builder-$TAG-windows-x64.exe"
+
+    - name: Save downloads cache
+      if: always() && steps.downloads.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+          path: |
+            ${{ runner.temp }}/rust/*.tar.xz
+            ${{ runner.temp }}/rust/*.tar.zst
+            ${{ runner.temp }}/rust/crates
+            ${{ runner.temp }}/build-tools
+            ${{ runner.temp }}/tools-cache
+            ${{ runner.temp }}/llvm/.cache
+          key: official-downloads-win-${{ hashFiles('Cargo.lock', 'builder/tools/pins.sh', 'tools.lock') }}
+
+    - name: Upload Standalone Windows Builder
+      uses: actions/upload-artifact@v4
+      with:
+          name: longshot-builder-${{ env.TAG }}-windows-x64
+          path: dist/longshot-builder-${{ env.TAG }}-windows-x64.exe
