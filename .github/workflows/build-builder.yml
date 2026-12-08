@@ -44,7 +44,7 @@ jobs:
         --target windows \
         --profile release \
         --llvm-mingw "$LONGSHOT_MINGW" \
-        --out dist/longshot-builder-windows-x64.exe
+        --out dist/longshot-builder-windows-x64-raw.exe
 
 #    - name: Build Linux longshot-builder
 #      run: |
@@ -83,10 +83,13 @@ jobs:
     - name: Pack sources & prebuilt Rust and attach to binaries
       run: |
         ./dist/longshot-packager release sources \
-        --root . \
         --out dist/sources.pack \
-        --add longshot-rs/prebuilt/windows-x64/liblongshot_rs.a=dist/prebuilt/windows-x64/liblongshot_rs.a
-        ./dist/longshot-packager release attach dist/longshot-builder-windows-x64.exe dist/sources.pack
+        --version "v4.1.0-custom" \
+        --add "longshot-rs/prebuilt/windows-x64/liblongshot_rs.a=dist/prebuilt/windows-x64/liblongshot_rs.a"
+        ./dist/longshot-packager release attach \
+        dist/longshot-builder-windows-x64-raw.exe \
+        dist/sources.pack \
+        --out dist/longshot-builder-windows-x64.exe
         python3 -I scripts/longshot_builder.py check dist/longshot-builder-windows-x64.exe
 
     - name: Upload Standalone Release Builders
