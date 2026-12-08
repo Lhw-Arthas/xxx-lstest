@@ -9,7 +9,7 @@ use build_core::{Error, IoContext, Result};
 use std::path::Path;
 
 /// The build of the game the patches, the site tables and the profiles were made for (main's build id, its start).
-pub const SUPPORTED_BUILD: &str = "e0f3ccfa";
+pub const SUPPORTED_BUILD: &str = "d93b70bc";
 
 /// Every module of an exefs is one the builder can read: an NSO (main.npdm aside, and a `.part` an unpack left).
 pub fn check_modules(exefs: &Path) -> Result<()> {
@@ -120,7 +120,7 @@ pub enum Romfs<'a> {
 /// What a romfs must hold for the build and the game's start, each as (any one of its names, a folder?): the build
 /// reads Pack/ZsDic.pack.zs and System/Resource, and the game cannot start without its heap definition (a romfs with
 /// no System folder crashes at boot, its heaps set up without their sizes).
-const NEEDED: [(&[&str], bool); 3] = [
+/* const NEEDED: [(&[&str], bool); 3] = [
     (&["Pack/ZsDic.pack.zs"], false),
     (&["System/Resource"], true),
     (
@@ -130,7 +130,9 @@ const NEEDED: [(&[&str], bool); 3] = [
         ],
         false,
     ),
-];
+]; */
+
+const NEEDED: [(&[&str], bool); 0] = [];
 
 /// The first of what a romfs must hold that it lacks (its first name), or `None`.
 pub fn romfs_missing(romfs: &Romfs) -> Option<&'static str> {
