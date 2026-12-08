@@ -617,17 +617,29 @@ void a64_svc(Ctx *c, uint32_t imm) {
             return;
         }
         static volatile LONG logged;
+        static uint32_t domain_handle = 0;
+        static volatile LONG next_domain_obj = 2;
+        if (handle != sm_handle && cmd == 3) {
+            domain_handle = handle;
+        }
         if (InterlockedIncrement(&logged) <= 64)
-            hos_log("ipc: handle %#x command %u (hipc %08x %08x, lr %#llx): answered empty", handle, cmd,
-                    w0, w1, (unsigned long long)c->x[30]);
+            hos_log("ipc: handle %#x command %u (hipc %08x %08x, domain=%d, lr %#llx): answered empty", handle, cmd,
+                    w0, w1, handle == domain_handle, (unsigned long long)c->x[30]);
         memset(tls, 0, 0x100);
         *(uint32_t *)(tls + 0) = 0;
         if (sfci_off < 0 && msg_type >= 15) {
-            /* TIPC empty response: Result = 0 at tls + 8 */
+            /* TIPC empty response */
             *(uint32_t *)(tls + 4) = 2;
             *(uint32_t *)(tls + 8) = 0;
+        } else if (handle == domain_handle) {
+            /* CMIF Domain response: 16-byte HIPC header + 16-byte DomainOutHeader + 16-byte SFCO + 4-byte child_obj_id */
+            uint32_t obj_id = (uint32_t)InterlockedIncrement(&next_domain_obj);
+            *(uint32_t *)(tls + 4) = 20;                /* 20 raw data words */
+            *(uint32_t *)(tls + 16) = 1;                /* DomainOutHeader: num_objects = 1 */
+            *(uint32_t *)(tls + 32) = 0x4F434653u;      /* 'SFCO' at offset 32! */
+            *(uint32_t *)(tls + 48) = obj_id;           /* returned child Domain Object ID (in case caller opens a sub-object) */
         } else {
-            /* CMIF empty response */
+            /* Standard CMIF empty response */
             *(uint32_t *)(tls + 4) = 16;
             *(uint32_t *)(tls + 16) = 0x4F434653u;
         }
