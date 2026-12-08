@@ -66,7 +66,7 @@ jobs:
         CARGO_BIN=$(find build/longshot-builder-rust -type f -name cargo | head -n 1)
         export PATH="$(dirname "$CARGO_BIN"):$PATH"
         export CARGO_HOME="$PWD/build/longshot-builder-rust-work/cargo-home"
-        scripts/ci_shaders.sh
+        bash scripts/ci_shaders.sh
 
     - name: Build prebuilt game Rust libraries (liblongshot_rs.a)
       run: |
