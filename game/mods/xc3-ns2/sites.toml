@@ -1,0 +1,12 @@
+format = 1
+
+[[site]]
+name = "sound.loadFilePackageNullGuard"
+doc = "Guards Wwise LoadFilePackage (0x813c08e0) against null streaming device pointer when AK::IOThread exited early"
+at = "wrap"
+wrapper = "hos_sound_load_file_package_guard"
+shape = "event"
+thread = "worker"
+args = ["x0:ptr:device"]
+signature_offset = 0x4
+signature = "a9be7bfd a9014ff4 910003fd aa0003f3 910a2000 aa0103f4"

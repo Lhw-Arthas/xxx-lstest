@@ -1,0 +1,9 @@
+id = "system/xc3-ns2"
+name = "XC3 Switch 2 Edition Compatibility"
+version = "1.0.0"
+description = "Compatibility hooks for Xenoblade Chronicles 3 Switch 2 Edition."
+author = "Longshot"
+license = "GPL-3.0-or-later"
+api = "0.1"
+permissions = []
+system = { enabled = "always", required = true }
