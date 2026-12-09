@@ -2546,7 +2546,6 @@ thread = "worker"
 args = ["x0:ptr:device"]
 signature_offset = 0x0
 signature = "d503237f a9be7bfd a9014ff4 910003fd aa0003f3 910a2000 aa0103f4"
-builds.d93b70bc = { fn = "f_813c08e0" }
 
 # ---- the mod API's sites that hand registers to the game side (game/crates/game-core: texts, rays, items, actors), placed
 # again from the C era's table
