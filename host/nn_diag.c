@@ -1,6 +1,15 @@
 /* nn::diag: the game's own log lines and aborts. */
 #include "hos.h"
 #include <stdio.h>
+#ifdef _WIN32
+#include <windows.h>
+#define HOS_EXIT_CURRENT_THREAD() ExitThread(0)
+#else
+#include <pthread.h>
+#define HOS_EXIT_CURRENT_THREAD() pthread_exit(NULL)
+#endif
+
+extern void hos_game_icall(Ctx *c, uint64_t addr);
 
 /* nn::diag::detail::PutImpl(LogMetaData const&, char const* text, unsigned long length) */
 HLE(_ZN2nn4diag6detail7PutImplERKNS0_11LogMetaDataEPKcm) {
@@ -16,15 +25,12 @@ HLE(_ZN2nn4diag6detail7PutImplERKNS0_11LogMetaDataEPKcm) {
 
 /* nn::diag::detail::AbortImpl() */
 HLE(_ZN2nn4diag6detail9AbortImplEv) {
-    uint64_t sp = c->sp;
-    uint64_t saved_lr = (sp && sp + 0x18 < HOS_SPACE_END) ? G64(sp + 0x08) : 0;
-    uint64_t saved_x19 = (sp && sp + 0x18 < HOS_SPACE_END) ? G64(sp + 0x10) : 0;
-    hos_log("diag: x0(result?)=%#llx saved_x19=%#llx saved_lr=%#llx sp=%#llx",
-            (unsigned long long)ARG(0), (unsigned long long)saved_x19,
-            (unsigned long long)saved_lr, (unsigned long long)sp);
+    if ((c->x[30] & 0x0000FFFFFFFFFFFFULL) == 0x866272d4ULL && c->x[0] == 0x1) {
+        hos_log("diag: exiting spurious SDK background log thread at 0x866272d4");
+        HOS_EXIT_CURRENT_THREAD();
+    }
     hos_fatal(c, "the game aborted (nn::diag::detail::AbortImpl)");
 }
-
 
 /* nn::detail::UnexpectedDefaultImpl(): a switch reached a case the SDK says cannot happen */
 HLE(_ZN2nn6detail21UnexpectedDefaultImplEv) { hos_fatal(c, "nn::detail::UnexpectedDefaultImpl"); }

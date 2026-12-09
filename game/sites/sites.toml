@@ -2536,6 +2536,18 @@ signature_offset = 0x14
 signature = "b4000001/ff00001f b9400008/ffc0001f 6b02011f 54000001/ff00001f f9400008 b4000008/ff00001f"   # (cbz x1, *; ldr w8, [*]; cmp w8, w2; b.ne *; ldr x8, [x0]; cbz x8, *)
 builds.e0f3ccfa = { fn = "f_833316a0" }
 
+[[site]]
+name = "sound.loadFilePackageNullGuard"
+doc = "Guards Wwise LoadFilePackage (0x813c08e0) against null streaming device pointer when AK::IOThread exited early"
+at = "wrap"
+wrapper = "hos_sound_load_file_package_guard"
+shape = "event"
+thread = "worker"
+args = ["x0:ptr:device"]
+signature_offset = 0x0
+signature = "d503237f a9be7bfd a9014ff4 910003fd aa0003f3 910a2000 aa0103f4"
+builds.d93b70bc = { fn = "f_813c08e0" }
+
 # ---- the mod API's sites that hand registers to the game side (game/crates/game-core: texts, rays, items, actors), placed
 # again from the C era's table
 

@@ -94,6 +94,7 @@ sound.moduleUpdate	core
 sound.moduleUpdateLate	core
 sound.systemUpdate	core
 sound.stopQueueAdd	core
+sound.loadFilePackageNullGuard	core
 music.update	core
 music.time	core
 music.changeFlags	core

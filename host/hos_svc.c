@@ -634,11 +634,12 @@ void a64_svc(Ctx *c, uint32_t imm) {
             *(uint32_t *)(tls + 8) = 0;
         } else if (is_domain_req) {
             /* True Domain Request (sfci_off >= 32):
-               16-byte HIPC header + 16-byte DomainOutHeader + 16-byte SFCO + 4-byte child_obj_id */
+                   HIPC header (16B) + DomainOutHeader (16B) + SFCO header (16B) + payload/obj_id (16B) */
             uint32_t obj_id = (uint32_t)InterlockedIncrement(&next_domain_obj);
-            *(uint32_t *)(tls + 4) = 20;                /* 20 raw data words */
+            *(uint32_t *)(tls + 4) = 16;                /* raw data words (incl. padding & domain obj ids) */
             *(uint32_t *)(tls + 16) = 1;                /* DomainOutHeader: num_objects = 1 */
             *(uint32_t *)(tls + 32) = 0x4F434653u;      /* 'SFCO' at offset 32 */
+            *(uint32_t *)(tls + 40) = 0;                /* Result = R_OK (0) at offset 40 */
             *(uint32_t *)(tls + 48) = obj_id;           /* returned child Domain Object ID */
         } else {
             /* Standard CMIF or Control response ('SFCO' at offset 16, return value at offset 32) */

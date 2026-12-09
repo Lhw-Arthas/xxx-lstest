@@ -1091,12 +1091,14 @@ HLE(_ZN2nn2os13FinalizeMutexEPNS0_9MutexTypeE) {
     drop(ARG(0));
 }
 HLE(_ZN2nn2os9LockMutexEPNS0_9MutexTypeE) {
+    if (ARG(0) < 0x10000) return;
     Obj *m = obj_mutex(ARG(0), K_MUTEX);
     if (watched(ARG(0))) watch_log("lock", ARG(0), 0, c, m);
     mutex_lock(m, ARG(0), c->x[30]);
     if (watched(ARG(0))) watch_log("locked", ARG(0), 0, c, m);
 }
 HLE(_ZN2nn2os11UnlockMutexEPNS0_9MutexTypeE) {
+    if (ARG(0) < 0x10000) return;
     Obj *m = obj_mutex(ARG(0), K_MUTEX);
     if (watched(ARG(0))) watch_log("unlock", ARG(0), 0, c, m);
     mutex_unlock(m);
@@ -2036,4 +2038,13 @@ HLE(_ZN2nn2os19GenerateRandomBytesEPvm) {
         const uint64_t x = (uint64_t)InterlockedAdd64(&state, 0x9E3779B97F4A7C15LL);
         p[i] = (uint8_t)((x ^ (x >> 29) ^ (x >> 47)) * 0xBF58476D1CE4E5B9ULL >> 56);
     }
+}
+/* 在 sdk 内部 LockMutex 包装函数解引用 [mutex - 0x10] 之前拦截低地址空指针 */
+ENTRY_HOOK_SYM(_ZN2nn2os9LockMutexEPNS0_9MutexTypeE) {
+    if (ARG(0) < 0x10000) return 1;
+    return 0;
+}
+ENTRY_HOOK_SYM(_ZN2nn2os11UnlockMutexEPNS0_9MutexTypeE) {
+    if (ARG(0) < 0x10000) return 1;
+    return 0;
 }

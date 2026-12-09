@@ -152,7 +152,12 @@ static const char *romfs_rel(const char *path) {
 const char *hos_fs_romfs_rel(const char *path) { return romfs_rel(path); }
 
 
-#define R_PATH_NOT_FOUND 0x202          /* fs::ResultPathNotFound */
+//#define R_PATH_NOT_FOUND 0x202          /* fs::ResultPathNotFound */
+static inline uint32_t log_path_not_found(const char *fn, int line) {
+    hos_log("fs-ERR: R_PATH_NOT_FOUND at %s:%d", fn, line);
+    return 0x202;
+}
+#define R_PATH_NOT_FOUND log_path_not_found(__func__, __LINE__)
 #define R_PATH_EXISTS 0x402             /* fs::ResultPathAlreadyExists */
 #define R_NOT_MOUNTED 0xCA02            /* fs::ResultInvalidMountName-ish: no such mount */
 #define R_TARGET_NOT_FOUND 0x7D402      /* fs::ResultTargetNotFound (save data) */
@@ -1249,8 +1254,10 @@ HLE(_ZN2nn2fs6CommitEPKc) {
     if (away) hos_vcore_back();
     RET(ok ? 0 : 0x2EE202);
 }
-HLE(_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE) {}
-HLE(_ZN2nn2fs26GetPriorityOnCurrentThreadEv) { RET(1); }
+HLE(_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE) { RET(0); }
+HLE(_ZN2nn2fs26GetPriorityOnCurrentThreadEv) { RET(0); }
+HLE(_ZN2nn2fs29SetPriorityRawOnCurrentThreadENS0_11PriorityRawE) { RET(0); }
+HLE(_ZN2nn2fs29GetPriorityRawOnCurrentThreadEv) { RET(0); }
 
 /* ---- files ---------------------------------------------------------------------------------------------------- */
 int hos_blank_cached_icon(const char *guest, const char *host);   /* (totk_icon_cache.c: TOTK's fused weapon icons) */
@@ -1932,3 +1939,36 @@ HLE(_ZN2nn3aoc31GetAddOnContentListChangedEventEPNS_2os15SystemEventTypeE) {
 HLE(_ZN2nn3aoc35DestroyAddOnContentListChangedEventEPNS_2os15SystemEventTypeE) {}
 HLE(_ZN2nn3aoc29CheckAddOnContentMountStatusEv) { RET(0); }
 
+/* 跳过 sdk 内部 nn::fs 后台访问日志/错误上报线程的未实现状态检查 */
+ENTRY_HOOK(0x06578c60) {
+    hos_log("fs: bypassed sdk background log check at 0x86578c60");
+    RET(0);
+    return 1;
+}
+
+/* 补齐《异度神剑3》Switch 2 版调用的 nn::fs 缺失重载 */
+HLE(_ZN2nn2fs22GetGlobalAccessLogModeEPj) { if (ARG(0)) *(uint32_t *)GP(ARG(0)) = 0; RET(0); }
+HLE(_ZN2nn2fs22SetGlobalAccessLogModeEj) { RET(0); }
+
+HLE(_ZN2nn2fs8ReadFileENS0_10FileHandleElPvmRKNS0_10ReadOptionE) {
+    int oom = 0;
+    uint64_t n = read_at(c, ARG(0), (int64_t)ARG(1), ARG(2), ARG(3), &oom);
+    RET(oom ? R_OUT_OF_MEMORY : n == ARG(3) ? 0 : 0x2EE202);
+}
+
+HLE(_ZN2nn2fs18IsSaveDataExistingEPbRKNS_7account3UidE) {
+    if (ARG(0)) *(uint8_t *)GP(ARG(0)) = 1;
+    RET(0);
+}
+
+HLE(_ZN2nn2fs18IsSaveDataExistingEPbNS_13ApplicationIdERKNS_7account3UidE) {
+    if (ARG(0)) *(uint8_t *)GP(ARG(0)) = 1;
+    RET(0);
+}
+
+/* nn::err::ShowUnacceptableAddOnContentForUpgradeVersionError() */
+HLE(_ZN2nn3err50ShowUnacceptableAddOnContentForUpgradeVersionErrorEv) {
+    hos_log("err: bypassed ShowUnacceptableAddOnContentForUpgradeVersionError");
+    *(uint32_t *)GP(0x01000F00ULL + 0x0c) = 0;
+    RET(0x01000F00ULL);
+}

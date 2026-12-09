@@ -383,3 +383,16 @@ mod tests {
         assert_eq!(s, [32767, 0]);
     }
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hos_sound_load_file_package_guard(c: *mut Ctx, orig: GameGuestUpdate) {
+    let Some(orig) = orig else { return };
+    if let Some(ctx) = unsafe { c.as_mut() } {
+        if ctx.x[0] < 0x10000 {
+            // Device pointer is null; return AK_Fail (2) safely without dereferencing mutex at +0x288
+            ctx.x[0] = 2;
+            return;
+        }
+    }
+    unsafe { orig(c) };
+}
