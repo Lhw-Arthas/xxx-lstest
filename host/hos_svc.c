@@ -619,9 +619,6 @@ void a64_svc(Ctx *c, uint32_t imm) {
         static volatile LONG logged;
         static uint32_t domain_handle = 0;
         static volatile LONG next_domain_obj = 2;
-        if (handle != sm_handle && cmd == 3) {
-            domain_handle = handle;
-        }
         if (InterlockedIncrement(&logged) <= 64)
             hos_log("ipc: handle %#x command %u (hipc %08x %08x, domain=%d, lr %#llx): answered empty", handle, cmd,
                     w0, w1, handle == domain_handle, (unsigned long long)c->x[30]);
@@ -632,16 +629,23 @@ void a64_svc(Ctx *c, uint32_t imm) {
             *(uint32_t *)(tls + 4) = 2;
             *(uint32_t *)(tls + 8) = 0;
         } else if (handle == domain_handle) {
-            /* CMIF Domain response: 16-byte HIPC header + 16-byte DomainOutHeader + 16-byte SFCO + 4-byte child_obj_id */
+            /* Subsequent requests on an already-converted Domain session:
+               16-byte HIPC header + 16-byte DomainOutHeader + 16-byte SFCO + 4-byte child_obj_id */
             uint32_t obj_id = (uint32_t)InterlockedIncrement(&next_domain_obj);
             *(uint32_t *)(tls + 4) = 20;                /* 20 raw data words */
             *(uint32_t *)(tls + 16) = 1;                /* DomainOutHeader: num_objects = 1 */
-            *(uint32_t *)(tls + 32) = 0x4F434653u;      /* 'SFCO' at offset 32! */
-            *(uint32_t *)(tls + 48) = obj_id;           /* returned child Domain Object ID (in case caller opens a sub-object) */
+            *(uint32_t *)(tls + 32) = 0x4F434653u;      /* 'SFCO' at offset 32 */
+            *(uint32_t *)(tls + 48) = obj_id;           /* returned child Domain Object ID */
         } else {
-            /* Standard CMIF empty response */
+            /* Standard CMIF response ('SFCO' at offset 16, return value at offset 32) */
             *(uint32_t *)(tls + 4) = 16;
             *(uint32_t *)(tls + 16) = 0x4F434653u;
+            if (handle != sm_handle && cmd == 3) {
+                /* ConvertSessionToDomain returns the root domain object ID (1) at offset 32,
+                   and marks this handle as Domain for all SUBSEQUENT commands! */
+                *(uint32_t *)(tls + 32) = 1;
+                domain_handle = handle;
+            }
         }
         c->x[0] = R_OK;
         return;
