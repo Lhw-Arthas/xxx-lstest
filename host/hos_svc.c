@@ -633,14 +633,13 @@ void a64_svc(Ctx *c, uint32_t imm) {
             *(uint32_t *)(tls + 4) = 2;
             *(uint32_t *)(tls + 8) = 0;
         } else if (is_domain_req) {
-            /* True Domain Request (sfci_off >= 32):
-                   HIPC header (16B) + DomainOutHeader (16B) + SFCO header (16B) + payload/obj_id (16B) */
-            uint32_t obj_id = (uint32_t)InterlockedIncrement(&next_domain_obj);
-            *(uint32_t *)(tls + 4) = 16;                /* raw data words (incl. padding & domain obj ids) */
-            *(uint32_t *)(tls + 16) = 1;                /* DomainOutHeader: num_objects = 1 */
-            *(uint32_t *)(tls + 32) = 0x4F434653u;      /* 'SFCO' at offset 32 */
-            *(uint32_t *)(tls + 40) = 0;                /* Result = R_OK (0) at offset 40 */
-            *(uint32_t *)(tls + 48) = obj_id;           /* returned child Domain Object ID */
+            /* True Domain Request: 替换 InterlockedIncrement 为跨平台原子操作 */
+            uint32_t obj_id = __atomic_add_fetch(&next_domain_obj, 1, __ATOMIC_RELAXED);
+            *(uint32_t *)(tls + 4) = 16;
+            *(uint32_t *)(tls + 16) = 1;
+            *(uint32_t *)(tls + 32) = 0x4F434653u; /* 'SFCO' */
+            *(uint32_t *)(tls + 40) = 0;
+            *(uint32_t *)(tls + 48) = obj_id;
         } else {
             /* Standard CMIF or Control response ('SFCO' at offset 16, return value at offset 32) */
             *(uint32_t *)(tls + 4) = 16;
