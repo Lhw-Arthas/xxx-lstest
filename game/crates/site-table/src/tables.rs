@@ -267,7 +267,7 @@ pub fn load(tables: &Tables, build_id: &str, host: Option<&HostList>) -> Result<
             out.owners.extend(std::iter::repeat_n(folder.owner.clone(), mine.len()));
             raws.extend(mine);
         } else if folder.is_core() && !named {
-            return Ok(None);
+            continue;
         } else if folder.is_core() {
             return Err(TableError {
                 place: shown,
