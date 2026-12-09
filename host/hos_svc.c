@@ -619,9 +619,12 @@ void a64_svc(Ctx *c, uint32_t imm) {
         static volatile LONG logged;
         static uint32_t domain_handle = 0;
         static volatile LONG next_domain_obj = 2;
-        if (InterlockedIncrement(&logged) <= 64)
-            hos_log("ipc: handle %#x command %u (hipc %08x %08x, domain=%d, lr %#llx): answered empty", handle, cmd,
-                    w0, w1, handle == domain_handle, (unsigned long long)c->x[30]);
+        if (InterlockedIncrement(&logged) <= 64) {
+            uint32_t d0 = sfci_off >= 0 ? *(uint32_t *)(tls + sfci_off + 16) : *(uint32_t *)(tls + 8);
+            uint32_t d1 = sfci_off >= 0 ? *(uint32_t *)(tls + sfci_off + 20) : *(uint32_t *)(tls + 12);
+            hos_log("ipc: handle %#x command %u (hipc %08x %08x, sfci=%d, d0=%#x, d1=%#x, domain=%d, lr %#llx)",
+                    handle, cmd, w0, w1, sfci_off, d0, d1, handle == domain_handle, (unsigned long long)c->x[30]);
+        }
         memset(tls, 0, 0x100);
         *(uint32_t *)(tls + 0) = 0;
         if (sfci_off < 0 && msg_type >= 15) {

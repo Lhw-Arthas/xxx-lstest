@@ -1909,3 +1909,14 @@ HLE(_ZN2nn3aoc16ListAddOnContentEPiii) {
     }
     RET(written);
 }
+/* Additional nn::aoc functions used by Xenoblade Chronicles 3 */
+HLE(_ZN2nn3aoc21GetAddOnContentBaseIdEv) { RET(0x010074F013263000ULL); }
+HLE(_ZN2nn3aoc19PrepareAddOnContentEi) { RET(0); }
+HLE(_ZN2nn3aoc23GetAddOnContentListHashEPNS0_23AddOnContentListHash_tE) { memset(GP(ARG(0)), 0, 0x20); RET(0); }
+HLE(_ZN2nn3aoc31GetAddOnContentListChangedEventEPNS_2os15SystemEventTypeE) {
+    memset(GP(ARG(0)), 0, 0x40);
+    RET(0);
+}
+HLE(_ZN2nn3aoc35DestroyAddOnContentListChangedEventEPNS_2os15SystemEventTypeE) {}
+HLE(_ZN2nn3aoc29CheckAddOnContentMountStatusEv) { RET(0); }
+
