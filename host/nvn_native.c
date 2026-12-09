@@ -3450,6 +3450,86 @@ NV(nvnCommandBufferSetStencilCullCriteria) {}
 /* images share the texture pool's ids: the replay finds an image's texture as it finds a texture's */
 NV(nvnTexturePoolRegisterImage) { rx_nvn_register_texture(I(1), (const nvn_tex *)P(2), (const nvn_view *)P(3)); }
 
+/* ---- DLSS 直通拷贝（Switch 2 版无原生 DLSS 时，直接将 InputColor 拷贝到 OutputColor） ---- */
+static struct {
+    uint64_t params;
+    uint64_t in_tex, in_view;
+    uint64_t out_tex, out_view;
+} dlss_slots[16];
+static SRWLOCK dlss_lock = SRWLOCK_INIT;
+
+static int dlss_slot_for(uint64_t params, int create) {
+    int free_idx = -1;
+    for (int i = 0; i < 16; i++) {
+        if (dlss_slots[i].params == params) return i;
+        if (free_idx < 0 && !dlss_slots[i].params) free_idx = i;
+    }
+    if (create && free_idx >= 0) {
+        memset(&dlss_slots[free_idx], 0, sizeof(dlss_slots[free_idx]));
+        dlss_slots[free_idx].params = params;
+        return free_idx;
+    }
+    return create ? 0 : -1;
+}
+
+NV(nvnDlssParametersSetDefaults) {
+    const uint64_t p = U64(0);
+    if (!p) return;
+    AcquireSRWLockExclusive(&dlss_lock);
+    const int idx = dlss_slot_for(p, 1);
+    memset(&dlss_slots[idx], 0, sizeof(dlss_slots[idx]));
+    dlss_slots[idx].params = p;
+    ReleaseSRWLockExclusive(&dlss_lock);
+}
+
+NV(nvnDlssParametersSetInputColor) {
+    const uint64_t p = U64(0);
+    if (!p) return;
+    AcquireSRWLockExclusive(&dlss_lock);
+    const int idx = dlss_slot_for(p, 1);
+    dlss_slots[idx].in_tex = U64(1);
+    dlss_slots[idx].in_view = U64(2);
+    ReleaseSRWLockExclusive(&dlss_lock);
+}
+
+NV(nvnDlssParametersSetOutputColor) {
+    const uint64_t p = U64(0);
+    if (!p) return;
+    AcquireSRWLockExclusive(&dlss_lock);
+    const int idx = dlss_slot_for(p, 1);
+    dlss_slots[idx].out_tex = U64(1);
+    dlss_slots[idx].out_view = U64(2);
+    ReleaseSRWLockExclusive(&dlss_lock);
+}
+
+NV(nvnCommandBufferEvaluateDlss) {
+    const uint64_t p = U64(2);
+    uint64_t in_tex = 0, in_view = 0, out_tex = 0, out_view = 0;
+    AcquireSRWLockShared(&dlss_lock);
+    const int idx = dlss_slot_for(p, 0);
+    if (idx >= 0) {
+        in_tex = dlss_slots[idx].in_tex;
+        in_view = dlss_slots[idx].in_view;
+        out_tex = dlss_slots[idx].out_tex;
+        out_view = dlss_slots[idx].out_view;
+    }
+    ReleaseSRWLockShared(&dlss_lock);
+    if (!in_tex || !out_tex) return;
+
+    const nvn_tex *src = CTX(gw(in_tex, sizeof(nvn_tex)));
+    const nvn_tex *dst = CTX(gw(out_tex, sizeof(nvn_tex)));
+    if (!src->serial || !dst->serial) return;
+
+    nvn_p_copy_tt *r = REC(CB(P(0)), NOP_COPY_T2T, nvn_p_copy_tt);
+    tex_copy(&r->src, in_tex);
+    set_view(&r->sv, &r->has_sv, in_view);
+    r->sr = (NVNcopyRegion){0, 0, 0, (int)src->d.width, (int)src->d.height, 1};
+    tex_copy(&r->dst, out_tex);
+    set_view(&r->dv, &r->has_dv, out_view);
+    r->dr = (NVNcopyRegion){0, 0, 0, (int)dst->d.width, (int)dst->d.height, 1};
+    r->flags = (src->d.width != dst->d.width || src->d.height != dst->d.height) ? 4 : 0;
+}
+
 /* ---- the procs ---- */
 typedef struct { const char *name; void (*fn)(Ctx *, void *); } nvn_impl;
 static const nvn_impl impls[] = {
@@ -3883,6 +3963,10 @@ static const nvn_impl impls[] = {
     {"nvnCommandBufferSetGeometryProcessingMode", n_nvnCommandBufferSetGeometryProcessingMode},
     {"nvnCommandBufferSetStencilCullCriteria", n_nvnCommandBufferSetStencilCullCriteria},
     {"nvnTexturePoolRegisterImage", n_nvnTexturePoolRegisterImage},
+    {"nvnDlssParametersSetDefaults", n_nvnDlssParametersSetDefaults},
+    {"nvnDlssParametersSetInputColor", n_nvnDlssParametersSetInputColor},
+    {"nvnDlssParametersSetOutputColor", n_nvnDlssParametersSetOutputColor},
+    {"nvnCommandBufferEvaluateDlss", n_nvnCommandBufferEvaluateDlss},
 /* end of table */
 };
 
