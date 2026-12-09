@@ -27,6 +27,7 @@ HLE(_ZN2nn4diag6detail7PutImplERKNS0_11LogMetaDataEPKcm) {
 HLE(_ZN2nn4diag6detail9AbortImplEv) {
     if ((c->x[30] & 0x0000FFFFFFFFFFFFULL) == 0x866272d4ULL && c->x[0] == 0x1) {
         hos_log("diag: exiting spurious SDK background log thread at 0x866272d4");
+        hos_vcore_away();
         HOS_EXIT_CURRENT_THREAD();
     }
     hos_fatal(c, "the game aborted (nn::diag::detail::AbortImpl)");
