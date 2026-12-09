@@ -1775,6 +1775,21 @@ HLE(_ZN2nn3hid13GetNpadStatesEPNS0_17NpadHandheldStateEiRKj) { npad_states(c); }
 HLE(_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyDualStateEiRKj) { npad_states(c); }
 HLE(_ZN2nn3hid13GetNpadStatesEPNS0_16NpadJoyLeftStateEiRKj) { npad_states(c); }
 HLE(_ZN2nn3hid13GetNpadStatesEPNS0_17NpadJoyRightStateEiRKj) { npad_states(c); }
+
+/* Single-state overload: GetNpadState(State* out, unsigned int const& npadId) -> void */
+static void npad_state_single(Ctx *c) {
+    uint64_t out = ARG(0), id_ptr = ARG(1);
+    c->x[0] = out;
+    c->x[1] = 1;
+    c->x[2] = id_ptr;
+    npad_states(c);
+}
+HLE(_ZN2nn3hid12GetNpadStateEPNS0_16NpadFullKeyStateERKj) { npad_state_single(c); }
+HLE(_ZN2nn3hid12GetNpadStateEPNS0_17NpadHandheldStateERKj) { npad_state_single(c); }
+HLE(_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyDualStateERKj) { npad_state_single(c); }
+HLE(_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyLeftStateERKj) { npad_state_single(c); }
+HLE(_ZN2nn3hid12GetNpadStateEPNS0_17NpadJoyRightStateERKj) { npad_state_single(c); }
+
 /* GetNpadStyleSet(unsigned int const&) -> BitFlagSet<32, NpadStyleTag> */
 HLE(_ZN2nn3hid15GetNpadStyleSetERKj) { RET(G32(ARG(0)) == NPAD_NO1 ? STYLE_FULLKEY : 0); }
 
@@ -2006,6 +2021,11 @@ HLE(_ZN2nn3hid6detail25EndPermitVibrationSessionEv) { RET(0); }
 HLE(_ZN2nn3hid6detail25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE) { RET(0); }
 /* GetVibrationDeviceInfo(VibrationDeviceInfo* {u32 type; u32 position}, handle const&): LRA (1), left 1 / right 2 */
 HLE(_ZN2nn3hid6detail22GetVibrationDeviceInfoEPNS0_19VibrationDeviceInfoERKNS0_21VibrationDeviceHandleE) {
+    G32(ARG(0)) = 1;
+    G32(ARG(0) + 4) = ((G32(ARG(1)) >> 16) & 1) + 1;
+    RET(0);
+}
+HLE(_ZN2nn3hid22GetVibrationDeviceInfoEPNS0_19VibrationDeviceInfoERKNS0_21VibrationDeviceHandleE) {
     G32(ARG(0)) = 1;
     G32(ARG(0) + 4) = ((G32(ARG(1)) >> 16) & 1) + 1;
     RET(0);
