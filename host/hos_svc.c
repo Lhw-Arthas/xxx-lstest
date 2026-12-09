@@ -619,11 +619,12 @@ void a64_svc(Ctx *c, uint32_t imm) {
         static volatile LONG logged;
         static uint32_t domain_handle = 0;
         static volatile LONG next_domain_obj = 2;
+        const int is_domain_req = (handle == domain_handle && sfci_off >= 32);
         if (InterlockedIncrement(&logged) <= 64) {
             uint32_t d0 = sfci_off >= 0 ? *(uint32_t *)(tls + sfci_off + 16) : *(uint32_t *)(tls + 8);
             uint32_t d1 = sfci_off >= 0 ? *(uint32_t *)(tls + sfci_off + 20) : *(uint32_t *)(tls + 12);
             hos_log("ipc: handle %#x command %u (hipc %08x %08x, sfci=%d, d0=%#x, d1=%#x, domain=%d, lr %#llx)",
-                    handle, cmd, w0, w1, sfci_off, d0, d1, handle == domain_handle, (unsigned long long)c->x[30]);
+                    handle, cmd, w0, w1, sfci_off, d0, d1, is_domain_req, (unsigned long long)c->x[30]);
         }
         memset(tls, 0, 0x100);
         *(uint32_t *)(tls + 0) = 0;
@@ -631,8 +632,8 @@ void a64_svc(Ctx *c, uint32_t imm) {
             /* TIPC empty response */
             *(uint32_t *)(tls + 4) = 2;
             *(uint32_t *)(tls + 8) = 0;
-        } else if (handle == domain_handle) {
-            /* Subsequent requests on an already-converted Domain session:
+        } else if (is_domain_req) {
+            /* True Domain Request (sfci_off >= 32):
                16-byte HIPC header + 16-byte DomainOutHeader + 16-byte SFCO + 4-byte child_obj_id */
             uint32_t obj_id = (uint32_t)InterlockedIncrement(&next_domain_obj);
             *(uint32_t *)(tls + 4) = 20;                /* 20 raw data words */
@@ -640,18 +641,23 @@ void a64_svc(Ctx *c, uint32_t imm) {
             *(uint32_t *)(tls + 32) = 0x4F434653u;      /* 'SFCO' at offset 32 */
             *(uint32_t *)(tls + 48) = obj_id;           /* returned child Domain Object ID */
         } else {
-            /* Standard CMIF response ('SFCO' at offset 16, return value at offset 32) */
+            /* Standard CMIF or Control response ('SFCO' at offset 16, return value at offset 32) */
             *(uint32_t *)(tls + 4) = 16;
             *(uint32_t *)(tls + 16) = 0x4F434653u;
-            if (handle != sm_handle && cmd == 3) {
-                /* ConvertSessionToDomain returns the root domain object ID (1) at offset 32,
-                   and marks this handle as Domain for all SUBSEQUENT commands! */
-                *(uint32_t *)(tls + 32) = 1;
-                domain_handle = handle;
+            if (handle != sm_handle && (msg_type == 5 || msg_type == 7)) {
+                if (cmd == 3) {
+                    /* Control::ConvertSessionToDomain -> returns root domain object ID (1) */
+                    *(uint32_t *)(tls + 32) = 1;
+                    domain_handle = handle;
+                } else if (cmd == 0) {
+                    /* Control::QueryPointerBufferSize -> returns 0x1000 bytes */
+                    *(uint32_t *)(tls + 32) = 0x1000;
+                }
             }
         }
         c->x[0] = R_OK;
         return;
+
     }
     case 0x29: { /* GetInfo(id0, handle, id1) -> (result, value) */
         int ok;
