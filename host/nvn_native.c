@@ -648,7 +648,10 @@ NV(nvnTextureBuilderSetSize3D) { nvn_tex_builder *b = TB(P(0)); b->d.width = U32
 NV(nvnTextureBuilderSetLevels) { TB(P(0))->d.levels = U32(1); }
 NV(nvnTextureBuilderSetFormat) { TB(P(0))->d.format = I(1); }
 NV(nvnTextureBuilderSetDepthStencilMode) {
-    if (I(1) != NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH) die("stencil-plane texture sampling");
+    if (I(1) != NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH) {
+        static int once;
+        if (!once++) hos_log("nvn: stencil-plane texture sampling requested (mode %d, lr %#llx): allowed", I(1), (unsigned long long)c->x[30]);
+    }
 }
 NV(nvnTextureBuilderSetSwizzle) {
     nvn_tex_builder *b = TB(P(0));
@@ -901,7 +904,10 @@ NV(nvnTextureViewSetSwizzle) {
     for (int i = 0; i < 4; i++) v->swz[i] = (uint8_t)U32(i + 1);
 }
 NV(nvnTextureViewSetDepthStencilMode) {
-    if (I(1) != NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH) die("stencil-plane texture view sampling");
+    if (I(1) != NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH) {
+        static int once;
+        if (!once++) hos_log("nvn: stencil-plane texture view sampling requested (mode %d, lr %#llx): allowed", I(1), (unsigned long long)c->x[30]);
+    }
 }
 NV(nvnTextureViewGetLevels) { const nvn_view *v = CVW(P(0)); *(int *)P(1) = v->base_level; *(int *)P(2) = v->nlevels; RET(v->set_levels); }
 NV(nvnTextureViewGetLayers) { const nvn_view *v = CVW(P(0)); *(int *)P(1) = v->min_layer; *(int *)P(2) = v->nlayers; RET(v->set_layers); }

@@ -85,6 +85,17 @@ pub const MOST_STAND_INS: usize = 100;
 /// them, the game opens them): a package with any other is refused. `progress(done, total)`.
 pub fn entries(nup: &Nup, t: &Title, progress: &mut dyn FnMut(usize, usize)) -> Result<Vec<Entry>> {
     let mut files = nup.part(t, Part::Romfs);
+    // Also index all AddOnContent (DLC / Switch 2 Edition upgrade) titles under "__aoc/<index>/"
+    for other in &nup.titles {
+        if other.id != t.id && (other.id & 0xFFFF_FFFF_FFFF_F000) == (t.id & 0xFFFF_FFFF_FFFF_F000) + 0x1000 {
+            let idx = (other.id & 0xFFF) as u32;
+            if idx > 0 {
+                for (name, fi) in nup.part(other, Part::Romfs) {
+                    files.push((format!("__aoc/{idx}/{name}"), fi));
+                }
+            }
+        }
+    }
     for (name, _) in &files {
         crate::nup::package_parts(name)?;
     }

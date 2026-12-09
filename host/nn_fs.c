@@ -1868,31 +1868,40 @@ HLE(_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE) {
     free(dh);
 }
 
-/* ---- DLC / Add-On Content (nn::fs::MountAddOnContent & nn::aoc) ---------------------------------------------- */
-/* QueryMountAddOnContentCacheSize(unsigned long* outSize, int index) */
+/* ---- DLC / Add-On Content (in-place from .nup via hos_romfs_index "__aoc/<idx>", or fallback to <user>/aoc/<idx>) ---- */
+static int aoc_exists_in_nup(int idx) {
+    if (!hos_romfs_index) return 0;
+    char rel[64];
+    snprintf(rel, sizeof rel, "__aoc/%d", idx);
+    return hos_romfs_stat(rel, NULL) == 2;
+}
 HLE(_ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmi) {
     G64(ARG(0)) = 0x10000;
     RET(0);
 }
-/* MountAddOnContent(char const* name, int index, void* cacheBuffer, unsigned long cacheSize) */
-HLE(_ZN2nn2fs17MountAddOnContentEPKciPvm) {
+static int mount_aoc_impl(const char *name, int idx) {
+    if (aoc_exists_in_nup(idx) && hos_romfs_dir) {
+        char root[HOS_FS_PATH];
+        snprintf(root, sizeof root, "%s\\__aoc\\%d", hos_romfs_dir, idx);
+        return mount(name, root, 0) ? 0 : R_NOT_MOUNTED;
+    }
     char sub[32];
-    snprintf(sub, sizeof sub, "aoc\\%d", (int)ARG(1));
-    RET(user_mount(gstr(ARG(0)), sub) ? 0 : R_NOT_MOUNTED);
+    snprintf(sub, sizeof sub, "aoc\\%d", idx);
+    return user_mount(name, sub) ? 0 : R_NOT_MOUNTED;
 }
-/* MountAddOnContent(char const* name, int index) — cacheless overload (SDK 20+) */
-HLE(_ZN2nn2fs17MountAddOnContentEPKci) {
-    char sub[32];
-    snprintf(sub, sizeof sub, "aoc\\%d", (int)ARG(1));
-    RET(user_mount(gstr(ARG(0)), sub) ? 0 : R_NOT_MOUNTED);
+HLE(_ZN2nn2fs17MountAddOnContentEPKciPvm) { RET(mount_aoc_impl(gstr(ARG(0)), (int)ARG(1))); }
+HLE(_ZN2nn2fs17MountAddOnContentEPKci) { RET(mount_aoc_impl(gstr(ARG(0)), (int)ARG(1))); }
+
+static int aoc_slot_present(int idx) {
+    if (aoc_exists_in_nup(idx)) return 1;
+    char dir[HOS_FS_PATH];
+    snprintf(dir, sizeof dir, "%s\\aoc\\%d", hos_user_dir, idx);
+    return GetFileAttributesA(dir) != INVALID_FILE_ATTRIBUTES;
 }
 HLE(_ZN2nn3aoc17CountAddOnContentEv) {
     int count = 0;
-    for (int idx = 1; idx <= 32; idx++) {
-        char dir[HOS_FS_PATH];
-        snprintf(dir, sizeof dir, "%s\\aoc\\%d", hos_user_dir, idx);
-        if (GetFileAttributesA(dir) != INVALID_FILE_ATTRIBUTES) count++;
-    }
+    for (int idx = 1; idx <= 32; idx++)
+        if (aoc_slot_present(idx)) count++;
     RET(count);
 }
 HLE(_ZN2nn3aoc16ListAddOnContentEPiii) {
@@ -1900,16 +1909,13 @@ HLE(_ZN2nn3aoc16ListAddOnContentEPiii) {
     int offset = (int)ARG(1), max_count = (int)ARG(2);
     int found = 0, written = 0;
     for (int idx = 1; idx <= 32 && written < max_count; idx++) {
-        char dir[HOS_FS_PATH];
-        snprintf(dir, sizeof dir, "%s\\aoc\\%d", hos_user_dir, idx);
-        if (GetFileAttributesA(dir) != INVALID_FILE_ATTRIBUTES) {
+        if (aoc_slot_present(idx)) {
             if (found >= offset) out[written++] = idx;
             found++;
         }
     }
     RET(written);
 }
-/* Additional nn::aoc functions used by Xenoblade Chronicles 3 */
 HLE(_ZN2nn3aoc21GetAddOnContentBaseIdEv) { RET(0x010074F013263000ULL); }
 HLE(_ZN2nn3aoc19PrepareAddOnContentEi) { RET(0); }
 HLE(_ZN2nn3aoc23GetAddOnContentListHashEPNS0_23AddOnContentListHash_tE) { memset(GP(ARG(0)), 0, 0x20); RET(0); }
