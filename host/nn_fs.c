@@ -269,6 +269,11 @@ static int host_path(const char *guest_mem, char *out, size_t cap, int *writable
     }
     ReleaseSRWLockShared(&mount_lock);
     for (char *p = out; ok && *p; p++) if (*p == '/') *p = '\\';
+    /* 去除末尾多余的反斜杠（避免 rom:/sound/ 传给 hos_romfs_stat 时因末尾斜杠匹配失败） */
+    if (ok) {
+        size_t len = strlen(out);
+        while (len > 3 && out[len - 1] == '\\') out[--len] = 0;
+    }
     return ok;
 }
 
@@ -1245,6 +1250,7 @@ HLE(_ZN2nn2fs6CommitEPKc) {
     RET(ok ? 0 : 0x2EE202);
 }
 HLE(_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE) {}
+HLE(_ZN2nn2fs26GetPriorityOnCurrentThreadEv) { RET(1); }
 
 /* ---- files ---------------------------------------------------------------------------------------------------- */
 int hos_blank_cached_icon(const char *guest, const char *host);   /* (totk_icon_cache.c: TOTK's fused weapon icons) */
