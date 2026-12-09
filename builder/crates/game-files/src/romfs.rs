@@ -84,15 +84,30 @@ pub const MOST_STAND_INS: usize = 100;
 /// (older dumpers) is decoded once here to find its frame's end. Every name is a safe path (the assets write files by
 /// them, the game opens them): a package with any other is refused. `progress(done, total)`.
 pub fn entries(nup: &Nup, t: &Title, progress: &mut dyn FnMut(usize, usize)) -> Result<Vec<Entry>> {
-    let mut files = nup.part(t, Part::Romfs);
-    // Also index all AddOnContent (DLC / Switch 2 Edition upgrade) titles under "__aoc/<index>/"
+    let mut files = Vec::new();
+    let _ = t;
+    let mut has_base = false;
     for other in &nup.titles {
-        if other.id != t.id && (other.id & 0xFFFF_FFFF_FFFF_F000) == (t.id & 0xFFFF_FFFF_FFFF_F000) + 0x1000 {
-            let idx = (other.id & 0xFFF) as u32;
-            if idx > 0 {
-                for (name, fi) in nup.part(other, Part::Romfs) {
-                    files.push((format!("__aoc/{idx}/{name}"), fi));
-                }
+        if other.romfs == crate::nup::NONE {
+            continue;
+        }
+        let idx = (other.id & 0xFFF) as u32;
+        if idx == 0 {
+            has_base = true;
+            for (name, fi) in nup.part(other, Part::Romfs) {
+                files.push((name, fi));
+            }
+        } else {
+            for (name, fi) in nup.part(other, Part::Romfs) {
+                files.push((format!("__aoc/{idx}/{name}"), fi));
+            }
+        }
+    }
+    // 如果 .nup 中没有基础本体 (idx == 0)，则将 aoc9 (Switch 2 独立完整资源包) 同时映射到 rom: 根目录
+    if !has_base {
+        if let Some(aoc9) = nup.titles.iter().find(|other| other.romfs != crate::nup::NONE && (other.id & 0xFFF) == 9) {
+            for (name, fi) in nup.part(aoc9, Part::Romfs) {
+                files.push((name, fi));
             }
         }
     }
