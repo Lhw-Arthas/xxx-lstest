@@ -511,6 +511,13 @@ void a64_svc(Ctx *c, uint32_t imm) {
         return;
     }
     case 0x26: { /* Break(reason, info, size) */
+        const char *tname = hos_thread_name(hos_self());
+        if (tname && strcmp(tname, "AK::IOThread") == 0) {
+            hos_log("svc: exiting spurious AK::IOThread at svcBreak (lr %#llx)", (unsigned long long)c->x[30]);
+            hos_vcore_away();
+            ExitThread(0);
+            return;
+        }
         hos_fatal(c, "svcBreak(reason %#llx, info %#llx, size %#llx)", (unsigned long long)c->x[0],
                   (unsigned long long)c->x[1], (unsigned long long)c->x[2]);
         return;

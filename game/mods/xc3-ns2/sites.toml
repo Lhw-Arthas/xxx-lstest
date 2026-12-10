@@ -2,14 +2,14 @@ format = 1
 
 [[site]]
 name = "sound.loadFilePackageNullGuard"
-doc = "Guards Wwise LoadFilePackage (0x813c08e0) against null streaming device pointer when AK::IOThread exited early"
+doc = "Prevents null pointer dereference at 0x813c08e0 (LoadFilePackage) when Wwise device pointer [x0+0x278] is null"
 at = "wrap"
 wrapper = "hos_sound_load_file_package_guard"
 shape = "event"
-thread = "worker"
-args = ["x0:ptr:device"]
-signature_offset = 0x4
-signature = "a9be7bfd a9014ff4 910003fd aa0003f3 910a2000 aa0103f4"
+thread = "serial"
+args = ["x0:ptr:ctx"]
+signature_offset = 0x0
+signature = "7f 23 03 d5 fd 7b be a9 f4 4f 01 a9 fd 03 00 91 f3 03 00 aa 00 20 0a 91"
 
 [[site]]
 name = "fs.upgradeAocCheckBypass"
@@ -20,15 +20,15 @@ shape = "event"
 thread = "serial"
 args = ["x0:ptr:ctx"]
 signature_offset = 0x4
-signature = "d10743ff a91a7bfd f900dbfc a91c4ff4 910683fd aa0003f3"
+signature = "ff 43 07 d1 fd 7b 1a a9 fc db 00 f9 f4 4f 1c a9 fd 83 06 91 f3 03 00 aa"
 
 [[site]]
 name = "sound.waitSyncNullGuard"
-doc = "Prevents MainThread deadlock at 0x813c6f40 when Wwise audio device pointer is null"
+doc = "Prevents MainThread deadlock at 0x813c6f20 when Wwise audio device pointer is null"
 at = "wrap"
 wrapper = "hos_sound_wait_sync_guard"
 shape = "event"
 thread = "serial"
 args = ["x0:ptr:ctx"]
 signature_offset = 0x4
-signature = "d10083ff a9014ff4 910003fd aa0003f3 f0007a88 f941a508"
+signature = "fd 7b be a9 f4 4f 01 a9 fd 03 00 91 f3 03 00 aa 00 a0 07 91 aa af 03 94"
