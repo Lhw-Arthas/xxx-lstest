@@ -1906,6 +1906,7 @@ HLE(_ZN2nn2fs17MountAddOnContentEPKciPvm) { RET(mount_aoc_impl(gstr(ARG(0)), (in
 HLE(_ZN2nn2fs17MountAddOnContentEPKci) { RET(mount_aoc_impl(gstr(ARG(0)), (int)ARG(1))); }
 
 static int aoc_slot_present(int idx) {
+    if (idx >= 1 && idx <= 4) return 0;   /* 屏蔽 Switch 1 占位 DLC，全部内容已由 aoc9 提供 */
     if (aoc_exists_in_nup(idx)) return 1;
     char dir[HOS_FS_PATH];
     snprintf(dir, sizeof dir, "%s\\aoc\\%d", hos_user_dir, idx);
@@ -1968,7 +1969,24 @@ HLE(_ZN2nn2fs18IsSaveDataExistingEPbNS_13ApplicationIdERKNS_7account3UidE) {
 
 /* nn::err::ShowUnacceptableAddOnContentForUpgradeVersionError() */
 HLE(_ZN2nn3err50ShowUnacceptableAddOnContentForUpgradeVersionErrorEv) {
-    hos_log("err: bypassed ShowUnacceptableAddOnContentForUpgradeVersionError");
-    *(uint32_t *)GP(0x01000F00ULL + 0x0c) = 0;
+    hos_log("err: bypassed ShowUnacceptableAddOnContentForUpgradeVersionError (lr %#llx)", (unsigned long long)ARG(30));
+    *(uint32_t *)GP(0x01000F00ULL + 0x0c) = 1;
     RET(0x01000F00ULL);
+}
+
+/* 跳过《异度神剑3》Switch 2 版启动时的升级与 DLC 版本校验函数 (0x80342700 -> 文件偏移 0x00342700)，直接返回通过 (1) */
+ENTRY_HOOK(0x00342700) {
+    hos_log("fs: bypassed upgrade & DLC version check at 0x80342700 -> 1");
+    RET(1);
+    return 1;
+}
+
+/* 测试：当 LoadFilePackage (0x813c08e0) 的设备指针为空时，直接返回 AK_Success (1) 推进主线程初始化 */
+ENTRY_HOOK(0x013c08e0) {
+    if (ARG(0) < 0x10000) {
+        hos_log("sound: LoadFilePackage(x0=%#llx) -> returning AK_Success (1)", (unsigned long long)ARG(0));
+        RET(1);
+        return 1;
+    }
+    return 0;
 }
