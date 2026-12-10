@@ -395,8 +395,9 @@ pub unsafe extern "C" fn hos_sound_load_file_package_guard(c: *mut Ctx, orig: Ga
             0
         };
         if this_ptr < 0x10000 || dev_ptr == 0 {
-            if ctx.x[1] >= 0x10000 {
-                unsafe { core::ptr::write_volatile(ctx.x[1] as *mut u32, 1) };
+            // 真正的 outPackageID 输出指针在 x2（x1 是内部对象指针，其头部为只读虚表）
+            if ctx.x[2] >= 0x10000 {
+                unsafe { core::ptr::write_volatile(ctx.x[2] as *mut u32, 1) };
             }
             ctx.x[0] = 1;
             return;
