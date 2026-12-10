@@ -2103,6 +2103,12 @@ NV(nvnCommandBufferClearColor) {
     memcpy(r->rgba, PN(2, 16), 16);
     r->mask = I(3);
 }
+NV(nvnCommandBufferClearColori) {
+    nvn_p_clear_color *r = REC(CB(P(0)), NOP_CLEAR_COLOR, nvn_p_clear_color);
+    r->index = I(1);
+    memcpy(r->rgba, PN(2, 16), 16);
+    r->mask = I(3);
+}
 NV(nvnCommandBufferClearDepthStencil) {
     nvn_p_clear_ds *r = REC(CB(P(0)), NOP_CLEAR_DS, nvn_p_clear_ds);
     r->depth = F(0);
@@ -3450,29 +3456,25 @@ NV(nvnCommandBufferSetStencilCullCriteria) {}
 /* images share the texture pool's ids: the replay finds an image's texture as it finds a texture's */
 NV(nvnTexturePoolRegisterImage) { rx_nvn_register_texture(I(1), (const nvn_tex *)P(2), (const nvn_view *)P(3)); }
 
-/* ---- DLSS 直通拷贝（Switch 2 版无原生 DLSS 时，直接将 InputColor 拷贝到 OutputColor） ---- */
-static struct {
-    uint64_t params;
-    uint64_t in_tex, in_view;
-    uint64_t out_tex, out_view;
-} dlss_slots[16];
-static SRWLOCK dlss_lock = SRWLOCK_INIT;
-
-static int dlss_slot_for(uint64_t params, int create) {
-    int free_idx = -1;
-    for (int i = 0; i < 16; i++) {
-        if (dlss_slots[i].params == params) return i;
-        if (free_idx < 0 && !dlss_slots[i].params) free_idx = i;
-    }
-    if (create && free_idx >= 0) {
-        memset(&dlss_slots[free_idx], 0, sizeof(dlss_slots[free_idx]));
-        dlss_slots[free_idx].params = params;
-        return free_idx;
-    }
-    return create ? 0 : -1;
-}
-
+/* ---- DLSS 占位构建器与直通拷贝（将 InputColor 直接拷贝到 OutputColor） ---- */
 static uint32_t dlss_out_w = 2560, dlss_out_h = 1440;
+
+NV(nvnDlssNetworkBuilderSetDefaults) {
+    if (U32(1) >= 320 && U32(1) <= 7680) dlss_out_w = U32(1);
+    if (U32(2) >= 180 && U32(2) <= 4320) dlss_out_h = U32(2);
+}
+NV(nvnDlssNetworkBuilderSetDevice) {}
+NV(nvnDlssNetworkBuilderSetMethod) {}
+NV(nvnDlssNetworkBuilderSetPreset) {}
+NV(nvnDlssNetworkBuilderSetTextureIDs) {}
+NV(nvnDlssNetworkBuilderSetFlags) {}
+NV(nvnDlssNetworkBuilderSetMaxEvaluationEntries) {}
+NV(nvnDlssNetworkBuilderGetStorageSize) {
+    if (U64(1)) *(uint64_t *)gw(U64(1), 8) = 0x10000;
+    if (U64(2)) *(uint64_t *)gw(U64(2), 8) = 0x10000;
+    RET(0x10000);
+}
+NV(nvnDlssNetworkBuilderSetStorage) {}
 
 NV(nvnDlssNetworkBuilderSetOutputResolution) {
     if (U32(1)) dlss_out_w = U32(1);
@@ -3486,8 +3488,8 @@ NV(nvnDlssNetworkBuilderGetOptimalSettings) {
 }
 
 NV(nvnDlssNetworkInitialize) {
-    hos_log("nvn: nvnDlssNetworkInitialize -> 0 (forcing native non-DLSS path)");
-    RET(0);
+    hos_log("nvn: nvnDlssNetworkInitialize -> 1 (enabling passthrough blit path)");
+    RET(1);
 }
 
 NV(nvnDlssNetworkFinalize) {}
@@ -3991,6 +3993,16 @@ static const nvn_impl impls[] = {
     {"nvnDlssNetworkBuilderGetOptimalSettings", n_nvnDlssNetworkBuilderGetOptimalSettings},
     {"nvnDlssNetworkInitialize", n_nvnDlssNetworkInitialize},
     {"nvnDlssNetworkFinalize", n_nvnDlssNetworkFinalize},
+    {"nvnCommandBufferClearColori", n_nvnCommandBufferClearColori},
+    {"nvnDlssNetworkBuilderSetDefaults", n_nvnDlssNetworkBuilderSetDefaults},
+    {"nvnDlssNetworkBuilderSetDevice", n_nvnDlssNetworkBuilderSetDevice},
+    {"nvnDlssNetworkBuilderSetMethod", n_nvnDlssNetworkBuilderSetMethod},
+    {"nvnDlssNetworkBuilderSetPreset", n_nvnDlssNetworkBuilderSetPreset},
+    {"nvnDlssNetworkBuilderSetTextureIDs", n_nvnDlssNetworkBuilderSetTextureIDs},
+    {"nvnDlssNetworkBuilderSetFlags", n_nvnDlssNetworkBuilderSetFlags},
+    {"nvnDlssNetworkBuilderSetMaxEvaluationEntries", n_nvnDlssNetworkBuilderSetMaxEvaluationEntries},
+    {"nvnDlssNetworkBuilderGetStorageSize", n_nvnDlssNetworkBuilderGetStorageSize},
+    {"nvnDlssNetworkBuilderSetStorage", n_nvnDlssNetworkBuilderSetStorage},
 /* end of table */
 };
 

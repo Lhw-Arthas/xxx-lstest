@@ -10,3 +10,14 @@ thread = "worker"
 args = ["x0:ptr:device"]
 signature_offset = 0x4
 signature = "a9be7bfd a9014ff4 910003fd aa0003f3 910a2000 aa0103f4"
+
+[[site]]
+name = "fs.upgradeAocCheckBypass"
+doc = "Bypasses Switch 2 upgrade and DLC version check at 0x80342700"
+at = "wrap"
+wrapper = "hos_upgrade_aoc_check_bypass"
+shape = "event"
+thread = "main"
+args = ["x0:ptr:ctx"]
+signature_offset = 0x4
+signature = "d10743ff a91a7bfd f900dbfc a91c4ff4 910683fd aa0003f3"

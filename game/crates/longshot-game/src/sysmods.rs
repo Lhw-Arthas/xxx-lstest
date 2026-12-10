@@ -396,3 +396,11 @@ pub unsafe extern "C" fn hos_sound_load_file_package_guard(c: *mut Ctx, orig: Ga
     }
     unsafe { orig(c) };
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hos_upgrade_aoc_check_bypass(c: *mut Ctx, _orig: GameGuestUpdate) {
+    if let Some(ctx) = unsafe { c.as_mut() } {
+        // 直接返回通过，跳过 ShowUnacceptableAddOnContentForUpgradeVersionError
+        ctx.x[0] = 1;
+    }
+}
