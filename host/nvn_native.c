@@ -3472,6 +3472,19 @@ static int dlss_slot_for(uint64_t params, int create) {
     return create ? 0 : -1;
 }
 
+static uint32_t dlss_out_w = 2560, dlss_out_h = 1440;
+
+NV(nvnDlssNetworkBuilderSetOutputResolution) {
+    if (U32(1)) dlss_out_w = U32(1);
+    if (U32(2)) dlss_out_h = U32(2);
+}
+
+NV(nvnDlssNetworkBuilderGetOptimalSettings) {
+    if (U64(1)) *(uint32_t *)gw(U64(1), 4) = dlss_out_w;
+    if (U64(2)) *(uint32_t *)gw(U64(2), 4) = dlss_out_h;
+    RET(1);
+}
+
 NV(nvnDlssParametersSetDefaults) {
     const uint64_t p = U64(0);
     if (!p) return;
@@ -3967,6 +3980,8 @@ static const nvn_impl impls[] = {
     {"nvnDlssParametersSetInputColor", n_nvnDlssParametersSetInputColor},
     {"nvnDlssParametersSetOutputColor", n_nvnDlssParametersSetOutputColor},
     {"nvnCommandBufferEvaluateDlss", n_nvnCommandBufferEvaluateDlss},
+    {"nvnDlssNetworkBuilderSetOutputResolution", n_nvnDlssNetworkBuilderSetOutputResolution},
+    {"nvnDlssNetworkBuilderGetOptimalSettings", n_nvnDlssNetworkBuilderGetOptimalSettings},
 /* end of table */
 };
 
