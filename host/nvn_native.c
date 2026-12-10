@@ -3482,7 +3482,7 @@ NV(nvnDlssNetworkBuilderSetTextureIDs) {}
 NV(nvnDlssNetworkBuilderSetFlags) {}
 NV(nvnDlssNetworkBuilderSetMaxEvaluationEntries) {}
 NV(nvnDlssNetworkBuilderGetStorageSize) {
-    if (U64(1)) *(uint64_t *)gw(U64(1), 8) = 0x10000;
+    /* x0 = builder, x1 = method/entries (值为 2，非指针), x2 = size_t* outStorageSize */
     if (U64(2)) *(uint64_t *)gw(U64(2), 8) = 0x10000;
     RET(0x10000);
 }
@@ -3517,6 +3517,8 @@ NV(nvnDlssParametersSetDefaults) {
 }
 
 NV(nvnDlssParametersSetInputColor) {
+    static int once;
+    if (!once++) hos_log("nvn: DlssParametersSetInputColor(p=%#llx, tex=%#llx)", (unsigned long long)U64(0), (unsigned long long)U64(1));
     const uint64_t p = U64(0);
     if (!p) return;
     AcquireSRWLockExclusive(&dlss_lock);
@@ -3527,6 +3529,8 @@ NV(nvnDlssParametersSetInputColor) {
 }
 
 NV(nvnDlssParametersSetOutputColor) {
+    static int once;
+    if (!once++) hos_log("nvn: DlssParametersSetOutputColor(p=%#llx, tex=%#llx)", (unsigned long long)U64(0), (unsigned long long)U64(1));
     const uint64_t p = U64(0);
     if (!p) return;
     AcquireSRWLockExclusive(&dlss_lock);
@@ -3548,6 +3552,14 @@ NV(nvnCommandBufferEvaluateDlss) {
         out_view = dlss_slots[idx].out_view;
     }
     ReleaseSRWLockShared(&dlss_lock);
+    {
+        static int logged;
+        if (logged++ < 5)
+            hos_log("nvn: EvaluateDlss(cmd=%#llx, net=%#llx, params=%#llx) -> idx=%d in=%#llx out=%#llx",
+                    (unsigned long long)U64(0), (unsigned long long)U64(1), (unsigned long long)p,
+                    idx, (unsigned long long)in_tex, (unsigned long long)out_tex);
+    }
+
     if (!in_tex || !out_tex) return;
 
     const nvn_tex *src = CTX(gw(in_tex, sizeof(nvn_tex)));

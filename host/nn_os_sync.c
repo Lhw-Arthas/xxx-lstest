@@ -1232,7 +1232,16 @@ HLE(_ZN2nn2os21WaitConditionVariableEPNS0_21ConditionVariableTypeEPNS0_9MutexTyp
     HOS_CHAIN(HOS_CHAIN_WAIT, cv->key);
     /* (a waiter from an earlier life comes out at its next wake: gen was cleared under it, and only a wake that
        reaches it ends its wait now) */
-    while (cv->gen == gen && cv_same_life(cv, life)) hos_cv_sleep(&cv->cv, &cv->lk, INFINITE);
+    {
+        int stuck_logged = 0;
+        while (cv->gen == gen && cv_same_life(cv, life)) {
+            hos_cv_sleep(&cv->cv, &cv->lk, 3000);
+            if (cv->gen == gen && cv_same_life(cv, life) && !stuck_logged++)
+                hos_log("STUCK cv wait: thread=%s cv=%#llx mutex=%#llx lr=%#llx",
+                        hos_thread_name(hos_self()), (unsigned long long)cv->key,
+                        (unsigned long long)m->key, (unsigned long long)c->x[30]);
+        }
+    }
     const int owed = cv_leave(cv, m, gen, life);
     ReleaseSRWLockExclusive(&cv->lk);
 #ifdef TRACY_ENABLE
@@ -1570,7 +1579,18 @@ static void sema_acquire(Obj *s) {
     if (chain) hos_chain_note(HOS_CHAIN_WAIT, s->key, 0);
     spin_until_set(s, &s->sem);
     AcquireSRWLockExclusive(&s->lk);
-    while (s->sem <= 0) hos_cv_sleep(&s->cv, &s->lk, INFINITE);
+    {
+        int stuck_logged = 0;
+        while (s->sem <= 0) {
+            hos_cv_sleep(&s->cv, &s->lk, 3000);
+            if (s->sem <= 0 && !stuck_logged++) {
+                Ctx *gc = hos_ctx();
+                hos_log("STUCK sema wait: thread=%s sema=%#llx lr=%#llx",
+                        hos_thread_name(hos_self()), (unsigned long long)s->key,
+                        (unsigned long long)(gc ? gc->x[30] : 0));
+            }
+        }
+    }
     __atomic_store_n(&s->sem, s->sem - 1, __ATOMIC_RELEASE);
     ReleaseSRWLockExclusive(&s->lk);
     if (chain) hos_chain_note(HOS_CHAIN_WOKE, s->key, 0);
@@ -1676,7 +1696,7 @@ static int queue_get_impl(Obj *q, uint64_t *out, int take, int64_t timeout_ns, i
 #endif
     if (chain) hos_chain_note(HOS_CHAIN_WAIT, q->key, 0);
     if (timeout_ns != 0) spin_until_set(q, &q->qlen);
-    int slept = 0;
+    int slept = 0, stuck_logged = 0;
     AcquireSRWLockExclusive(&q->lk);
     const int spun = !was_set && q->qlen;
     while (!q->qlen) {
@@ -1687,8 +1707,14 @@ static int queue_get_impl(Obj *q, uint64_t *out, int take, int64_t timeout_ns, i
         }
         if (timeout_ns < 0) {
             if (observe_idle) nvn_detached_present_wait(&q->qlen, &q->lk, &q->life);
-            hos_cv_sleep(&q->cv, &q->lk, INFINITE);
+            hos_cv_sleep(&q->cv, &q->lk, 3000);
             if (observe_idle) nvn_detached_present_wait(NULL, NULL, NULL);
+            if (!q->qlen && !stuck_logged++) {
+                Ctx *gc = hos_ctx();
+                hos_log("STUCK queue wait: thread=%s queue=%#llx observe_idle=%d lr=%#llx",
+                        hos_thread_name(hos_self()), (unsigned long long)q->key,
+                        observe_idle, (unsigned long long)(gc ? gc->x[30] : 0));
+            }
         }
         slept = 1;
     }
@@ -1880,6 +1906,8 @@ static uint64_t wait_any(uint64_t multiwait, int64_t timeout_ns) {
     AcquireSRWLockExclusive(&mw_lock);
     InterlockedIncrement(&mw_waiting);
     uint64_t found = 0, found_watch = 0;
+    const int64_t wait_start = hos_now_ns();
+    int stuck_logged = 0;
     for (;;) {
         int64_t wake = deadline ? deadline : INT64_MAX;
         for (int i = 0; i < mw->nlinks && !found; i++) {
@@ -1892,6 +1920,15 @@ static uint64_t wait_any(uint64_t multiwait, int64_t timeout_ns) {
         if (found) break;
         const int64_t now = hos_now_ns();
         if (timeout_ns == 0 || (timeout_ns > 0 && now >= deadline)) break;
+        if (!stuck_logged && now - wait_start > 3000000000LL) {
+            stuck_logged = 1;
+            Ctx *gc = hos_ctx();
+            hos_log("STUCK WaitAny: thread=%s mw=%#llx nlinks=%d first_kind=%d first_target=%#llx lr=%#llx",
+                    hos_thread_name(hos_self()), (unsigned long long)multiwait, mw->nlinks,
+                    mw->nlinks > 0 ? mw->links[0]->sem_max : -1,
+                    (unsigned long long)(mw->nlinks > 0 ? mw->links[0]->event : 0),
+                    (unsigned long long)(gc ? gc->x[30] : 0));
+        }
         const int64_t left = wake - now;
         hos_cv_sleep(&mw_cv, &mw_lock, left < 1000000 ? 1 : left < 5000000 ? (DWORD)((left + 999999) / 1000000) : 5);
     }

@@ -21,3 +21,14 @@ thread = "serial"
 args = ["x0:ptr:ctx"]
 signature_offset = 0x4
 signature = "d10743ff a91a7bfd f900dbfc a91c4ff4 910683fd aa0003f3"
+
+[[site]]
+name = "sound.waitSyncNullGuard"
+doc = "Prevents MainThread deadlock at 0x813c6f40 when Wwise audio device pointer is null"
+at = "wrap"
+wrapper = "hos_sound_wait_sync_guard"
+shape = "event"
+thread = "serial"
+args = ["x0:ptr:ctx"]
+signature_offset = 0x4
+signature = "d10083ff a9014ff4 910003fd aa0003f3 f0007a88 f941a508"

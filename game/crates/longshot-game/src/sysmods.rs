@@ -404,3 +404,25 @@ pub unsafe extern "C" fn hos_upgrade_aoc_check_bypass(c: *mut Ctx, _orig: GameGu
         ctx.x[0] = 1;
     }
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hos_sound_wait_sync_guard(c: *mut Ctx, orig: GameGuestUpdate) {
+    let Some(ctx) = (unsafe { c.as_mut() }) else {
+        return;
+    };
+    let this_ptr = ctx.x[0];
+    // 检查 Wwise 全局设备指针 [0x82315348] 是否为空
+    let dev_ptr = unsafe { guest_read_u64(0x82315348).unwrap_or(0) };
+    if dev_ptr == 0 {
+        // 将等待标志 [this + 0x18] 清零并直接返回，避免 MainThread 死等 cv=0x240
+        if this_ptr >= 0x10000 {
+            if let Some(flag_ptr) = unsafe { guest_mut_ptr::<u8>(this_ptr + 0x18, 1) } {
+                unsafe { *flag_ptr = 0; }
+            }
+        }
+        return;
+    }
+    if let Some(orig) = orig {
+        unsafe { orig(c) };
+    }
+}
