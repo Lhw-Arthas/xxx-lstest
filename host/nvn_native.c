@@ -3456,6 +3456,18 @@ NV(nvnCommandBufferSetStencilCullCriteria) {}
 /* images share the texture pool's ids: the replay finds an image's texture as it finds a texture's */
 NV(nvnTexturePoolRegisterImage) { rx_nvn_register_texture(I(1), (const nvn_tex *)P(2), (const nvn_view *)P(3)); }
 
+static struct { uint64_t params, in_tex, in_view, out_tex, out_view; } dlss_slots[16];
+static SRWLOCK dlss_lock = SRWLOCK_INIT;
+static int dlss_slot_for(uint64_t p, int add) {
+    int free_i = -1;
+    for (int i = 0; i < 16; i++) {
+        if (dlss_slots[i].params == p) return i;
+        if (free_i < 0 && !dlss_slots[i].params) free_i = i;
+    }
+    if (add && free_i >= 0) { memset(&dlss_slots[free_i], 0, sizeof dlss_slots[0]); dlss_slots[free_i].params = p; return free_i; }
+    return add ? 0 : -1;
+}
+
 /* ---- DLSS 占位构建器与直通拷贝（将 InputColor 直接拷贝到 OutputColor） ---- */
 static uint32_t dlss_out_w = 2560, dlss_out_h = 1440;
 
