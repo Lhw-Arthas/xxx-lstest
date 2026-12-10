@@ -388,8 +388,16 @@ mod tests {
 pub unsafe extern "C" fn hos_sound_load_file_package_guard(c: *mut Ctx, orig: GameGuestUpdate) {
     let Some(orig) = orig else { return };
     if let Some(ctx) = unsafe { c.as_mut() } {
-        if ctx.x[0] < 0x10000 {
-            // Device pointer is null; return AK_Success (1) so boot state machine proceeds
+        let this_ptr = ctx.x[0];
+        let dev_ptr = if this_ptr >= 0x10000 {
+            unsafe { core::ptr::read_volatile((this_ptr as usize + 0x278) as *const u64) }
+        } else {
+            0
+        };
+        if this_ptr < 0x10000 || dev_ptr == 0 {
+            if ctx.x[1] >= 0x10000 {
+                unsafe { core::ptr::write_volatile(ctx.x[1] as *mut u32, 1) };
+            }
             ctx.x[0] = 1;
             return;
         }
