@@ -1601,7 +1601,14 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             emit(base(0x5c08000000000000ULL) | (u64{source} << 20) | (u64{insn.Bits(63, 1)} << 40));
             break;
         }
-        case 0x324:
+        case 0x324: { // OUT (Geometry Shader emit vertex / end primitive)
+            // Ampere: Ra at bits 24-31, bit 78 = cut/end primitive (bit 77 = emit; default emit=1).
+            const bool cut = insn.Bits(78, 1) != 0;
+            const bool emit_vtx = !insn.Bits(77, 1);
+            emit(0xf6e00000000000ffULL | predicate | (u64{insn.Bits(24, 8)} << 8) |
+                 (u64{emit_vtx} << 39) | (u64{cut} << 40));
+            break;
+        }
         case 0x34e:
         case 0x357:
             emit(0x50b0000000000f00ULL | predicate);

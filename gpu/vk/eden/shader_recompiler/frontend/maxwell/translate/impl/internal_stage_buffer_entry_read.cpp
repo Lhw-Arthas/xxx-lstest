@@ -141,6 +141,12 @@ void TranslatorVisitor::ISBE_nx2(u64 insn) {
     } const isbe{insn};
 
     const Stage stage{env.ShaderStage()};
+    if (stage == Stage::Geometry) {
+        if (isbe.write == 0) {
+            X(isbe.reg, ir.Imm32(0U));
+        }
+        return;
+    }
     if (stage != Stage::Task && stage != Stage::Mesh) {
         throw NotImplementedException("Stage buffer access outside task and mesh programs");
     }
