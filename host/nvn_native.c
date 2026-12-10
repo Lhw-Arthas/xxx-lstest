@@ -3485,6 +3485,13 @@ NV(nvnDlssNetworkBuilderGetOptimalSettings) {
     RET(1);
 }
 
+NV(nvnDlssNetworkInitialize) {
+    hos_log("nvn: nvnDlssNetworkInitialize -> 0 (forcing native non-DLSS path)");
+    RET(0);
+}
+
+NV(nvnDlssNetworkFinalize) {}
+
 NV(nvnDlssParametersSetDefaults) {
     const uint64_t p = U64(0);
     if (!p) return;
@@ -3982,6 +3989,8 @@ static const nvn_impl impls[] = {
     {"nvnCommandBufferEvaluateDlss", n_nvnCommandBufferEvaluateDlss},
     {"nvnDlssNetworkBuilderSetOutputResolution", n_nvnDlssNetworkBuilderSetOutputResolution},
     {"nvnDlssNetworkBuilderGetOptimalSettings", n_nvnDlssNetworkBuilderGetOptimalSettings},
+    {"nvnDlssNetworkInitialize", n_nvnDlssNetworkInitialize},
+    {"nvnDlssNetworkFinalize", n_nvnDlssNetworkFinalize},
 /* end of table */
 };
 
