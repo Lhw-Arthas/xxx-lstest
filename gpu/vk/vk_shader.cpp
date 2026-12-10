@@ -1321,8 +1321,8 @@ std::shared_ptr<const program_hooks::Curve> curve_for(const Code* fs) {
     return t && !t->curves.empty() ? t->curve_for(fs->words) : nullptr;
 }
 uint64_t graphics_key(const Code& vs, const Code* fs, const uint32_t vattr[16], const uint8_t color_types[8],
-                      const program_hooks::Curve* curve = nullptr) {
-    uint64_t key = vs.key ^ (fs ? fs->key * 31 : 0);
+                      const program_hooks::Curve* curve = nullptr, const Code* gs = nullptr) {
+    uint64_t key = vs.key ^ (fs ? fs->key * 31 : 0) ^ (gs ? gs->key * 131 : 0);
     if (curve) key = hash_bytes(&curve->hash, sizeof curve->hash, hash_bytes("curve", 5, key));
     for (int i = 0; i < 16; i++) {
         const auto used = header_of(vs).vtg.InputGeneric((size_t)i);
@@ -1690,7 +1690,7 @@ static std::string left_out_path() {
 namespace {
 
 void translate_into(Program& p, const NvnState& s, const Code* vsc, const Code* fsc, const Code* csc,
-                    const uint8_t color_types[8], bool actor_turf = false) {
+                    const uint8_t color_types[8], bool actor_turf = false, const Code* gsc = nullptr) {
     const auto t0 = std::chrono::steady_clock::now();
     QuestionsNoted noted{p};
     ptr_diag_reset();
@@ -1802,6 +1802,12 @@ void translate_into(Program& p, const NvnState& s, const Code* vsc, const Code* 
             Env vs_env{s, *vsc, Shader::Stage::VertexB};
             auto vs = translate(vs_env, true);
             questions += vs_env.texture_questions;
+            std::unique_ptr<Translation> gs;
+            if (gsc) {
+                Env gs_env{s, *gsc, Shader::Stage::Geometry};
+                gs = translate(gs_env, true);
+                questions += gs_env.texture_questions;
+            }
             std::unique_ptr<Translation> fs;
             if (fsc) {
                 Env fs_env{s, *fsc, Shader::Stage::Fragment};
@@ -1863,8 +1869,24 @@ void translate_into(Program& p, const NvnState& s, const Code* vsc, const Code* 
             v.vk_stage = VK_SHADER_STAGE_VERTEX_BIT;
             v.c1 = vsc->c1;
             p.stages.push_back(std::move(v));
+            if (gs) {
+                Shader::RuntimeInfo grt{};
+                grt.previous_stage_stores = vs->program.info.stores;
+                grt.convert_depth_mode = host->depth_minus_w() != 0;
+                const std::vector<uint32_t> gspirv = Shader::Backend::SPIRV::EmitSPIRV(
+                    profile_graphics(VK_SHADER_STAGE_GEOMETRY_BIT), grt, gs->program, bindings);
+                dump_ir(p, "geometry", gs->program);
+                Stage g;
+                g.nvn_stage = 2;
+                g.info = gs->program.info;
+                g.module = make_module(gspirv);
+                kept.push_back(gspirv);
+                g.vk_stage = VK_SHADER_STAGE_GEOMETRY_BIT;
+                g.c1 = gsc->c1;
+                p.stages.push_back(std::move(g));
+            }
             if (fs) {
-                frt.previous_stage_stores = vs->program.info.stores;
+                frt.previous_stage_stores = gs ? gs->program.info.stores : vs->program.info.stores;
                 frt.force_early_z = fragment_tests_early(*fsc, fs->program.info.stores_frag_depth);
                 for (int i = 0; i < 8; i++) frt.color_output_types[i] = static_cast<Shader::AttributeType>(color_types[i]);
                 if (p.curve && p.curve->find.size() >= 2) {   // (a mod's CURVE hook; before the NaN guard, which then guards it)
@@ -2443,7 +2465,7 @@ const Program* program_pick(const NvnState& s, ProgramKind kind, const uint8_t c
     for (const auto& c : cs)
         if (!c->header_only) stage_code[c->stage] = c;
     if (compute ? !stage_code[5] : !stage_code[0]) return nullptr;
-    if (!compute && (stage_code[2] || stage_code[3] || stage_code[4])) {   // (geometry/tessellation: not translated)
+    if (!compute && (stage_code[3] || stage_code[4])) {   // (tessellation: not translated)
         static int logged;
         if (logged++ < 40) log_program_stages(s, "dropped stages");
     }
@@ -2451,10 +2473,13 @@ const Program* program_pick(const NvnState& s, ProgramKind kind, const uint8_t c
     auto curve = compute ? nullptr : curve_for(stage_code[1].get());
     actor_turf = actor_turf && compute && Shader::Optimization::IsSimTurfPoolProducer(stage_code[5]->key);
     const uint64_t key = compute ? turf_program_key(stage_code[5]->key, actor_turf) :
-                                  graphics_key(*stage_code[0], stage_code[1].get(), s.vattr, color_types, curve.get());
+    graphics_key(*stage_code[0], stage_code[1].get(), s.vattr, color_types, curve.get(),
+                 stage_code[2].get());
     auto& variants = programs[key];
     program_cache_load(key, variants);
-    const uint64_t codes[4] = {stage_code[compute ? 5 : 0]->key, !compute && stage_code[1] ? stage_code[1]->key : 0, 0, 0};
+    const uint64_t codes[4] = {stage_code[compute ? 5 : 0]->key,
+                               !compute && stage_code[1] ? stage_code[1]->key : 0,
+                               !compute && stage_code[2] ? stage_code[2]->key : 0, 0};
     for (auto& p : variants)
         if (!p->codes[0]) std::memcpy(p->codes, codes, sizeof codes);
     for (auto& p : variants) {
@@ -2475,22 +2500,23 @@ const Program* program_pick(const NvnState& s, ProgramKind kind, const uint8_t c
     if (compute || sync) {   // (compute: dispatches are never left out, so they are translated where they are)
         const auto t0 = std::chrono::steady_clock::now();
         translate_into(*raw, s, stage_code[0].get(), stage_code[1].get(), compute ? stage_code[5].get() : nullptr, color_types,
-                       actor_turf);
+                       actor_turf, compute ? nullptr : stage_code[2].get());
         st_translate_wait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
         return raw->failed ? nullptr : raw;
     }
     struct Job {
         Program* p;
         NvnState s;
-        SharedCode vs, fs;
+        SharedCode vs, gs, fs;
         uint8_t ct[8];
     };
     auto job = std::make_shared<Job>();
     job->p = raw, job->s = s;
     job->vs = std::move(stage_code[0]);
+    job->gs = std::move(stage_code[2]);
     job->fs = std::move(stage_code[1]);
     std::memcpy(job->ct, color_types, 8);
-    jobs_push([job] { translate_into(*job->p, job->s, job->vs.get(), job->fs.get(), nullptr, job->ct); }, false,
+    jobs_push([job] { translate_into(*job->p, job->s, job->vs.get(), job->fs.get(), nullptr, job->ct, false, job->gs.get()); }, false,
               &raw->ready, [job]() noexcept {
                   job->p->failed = true;
                   job->p->ready.store(true, std::memory_order_release);
@@ -3018,7 +3044,7 @@ Code read_code_head(const nvn_stage_data& sd) {
     return c;
 }
 struct CreatedStages {
-    const Code *vs = nullptr, *fs = nullptr, *task = nullptr, *mesh = nullptr, *prim = nullptr, *compute = nullptr;
+    const Code *vs = nullptr, *gs = nullptr, *fs = nullptr, *task = nullptr, *mesh = nullptr, *prim = nullptr, *compute = nullptr;
 };
 CreatedStages created_stages(const std::vector<Code>& cs) {
     CreatedStages o;
@@ -3026,6 +3052,7 @@ CreatedStages created_stages(const std::vector<Code>& cs) {
         if (c.header_only) o.prim = &c;
         else if (c.stage == 0) o.vs = &c;
         else if (c.stage == 1) o.fs = &c;
+        else if (c.stage == 2) o.gs = &c;
         else if (c.stage == 5) o.compute = &c;
         else if (c.stage == 6) o.task = &c;
         else if (c.stage == 7) o.mesh = &c;
@@ -3049,7 +3076,7 @@ CreatedProgram program_created_read(const nvn_prog& prog) {
         out.mesh = true, out.codes[0] = st.mesh->key, out.codes[1] = st.fs ? st.fs->key : 0;
         out.codes[2] = st.task ? st.task->key : 0, out.codes[3] = st.prim ? st.prim->key : 0;
     } else if (st.vs) {
-        out.codes[0] = st.vs->key, out.codes[1] = st.fs ? st.fs->key : 0;
+        out.codes[0] = st.vs->key, out.codes[1] = st.fs ? st.fs->key : 0, out.codes[2] = st.gs ? st.gs->key : 0;
     } else {
         return out;
     }
@@ -3067,7 +3094,7 @@ uint64_t program_created_key(uint64_t serial, const uint32_t vattr[16], const ui
     if (st.mesh) return mesh_key(st.task, *st.mesh, st.fs, st.prim, color_types);
     if (!st.vs) return 0;
     const auto curve = curve_for(st.fs);
-    return graphics_key(*st.vs, st.fs, vattr, color_types, curve.get());
+    return graphics_key(*st.vs, st.fs, vattr, color_types, curve.get(), st.gs);
 }
 void program_created_forget(uint64_t serial) {
     std::lock_guard lk(created_mu);
