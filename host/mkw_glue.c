@@ -200,7 +200,25 @@ static LONG CALLBACK commit_on_touch(EXCEPTION_POINTERS *info) {
     const uint8_t *p = (const uint8_t *)rec->ExceptionInformation[1];
     if (p < A64_MEM || p >= A64_MEM + HOS_GUEST_SPACE) return EXCEPTION_CONTINUE_SEARCH;
     const uint64_t guest = (uint64_t)(p - A64_MEM);
-    if (guest < 0x100000) return EXCEPTION_CONTINUE_SEARCH;   /* (a null pointer: the game's own fault) */
+    if (guest < 0x100000) {
+        static int null_guard = -1;
+        if (null_guard < 0) null_guard = env_on("HOS_NULL_GUARD");
+        if (!null_guard || rec->ExceptionInformation[0] == 8) return EXCEPTION_CONTINUE_SEARCH;
+        static volatile LONG ng_hits;
+        const LONG hit = InterlockedIncrement(&ng_hits);
+        if (hit <= 32) {
+            Ctx *c = hos_ctx();
+            uint64_t lr = c ? c->x[30] : 0, fp = c ? c->x[29] : 0;
+            uint64_t c1 = fp ? peek_guest(fp + 8) : 0, fp1 = fp ? peek_guest(fp) : 0;
+            uint64_t c2 = fp1 ? peek_guest(fp1 + 8) : 0;
+            hos_log("null-guard: #%ld %s guest %#llx (lr %#llx < %#llx < %#llx) -> committing zero page",
+                    (long)hit, rec->ExceptionInformation[0] == 1 ? "write" : "read",
+                    (unsigned long long)guest, (unsigned long long)lr, (unsigned long long)c1, (unsigned long long)c2);
+        }
+        if (VirtualAlloc(GP(guest & ~0xFFFFULL), 0x10000, MEM_COMMIT, PAGE_READWRITE))
+            return EXCEPTION_CONTINUE_EXECUTION;
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     MEMORY_BASIC_INFORMATION mbi;
     if (!VirtualQuery(p, &mbi, sizeof mbi)) return EXCEPTION_CONTINUE_SEARCH;
 #ifdef _WIN32
