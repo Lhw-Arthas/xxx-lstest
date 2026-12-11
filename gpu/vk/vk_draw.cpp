@@ -11652,8 +11652,6 @@ void game_xfb_end(VkCommandBuffer cmd, NvnState& s) {
     s.xfb_active = 0;
 }
 
-}
-
 
 static bool writes_memory(const Program& p) {
     for (const Stage& st : p.stages) {
