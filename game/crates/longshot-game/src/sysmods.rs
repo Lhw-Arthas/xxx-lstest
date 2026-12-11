@@ -412,3 +412,17 @@ pub unsafe extern "C" fn hos_sound_init_wait_bypass(c: *mut Ctx, _orig: GameGues
         ctx.x[0] = 1;
     }
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hos_ui_font_cleanup_guard(c: *mut Ctx, orig: GameGuestUpdate) {
+    if let Some(ctx) = unsafe { c.as_mut() } {
+        if ctx.x[0] < 0x10000 {
+            // 字体加载失败导致传入的 this 指针为空，直接安全返回 0，避免解引用 [x0+0x50] 崩溃
+            ctx.x[0] = 0;
+            return;
+        }
+    }
+    if let Some(orig) = orig {
+        unsafe { orig(c) };
+    }
+}

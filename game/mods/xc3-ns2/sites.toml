@@ -10,6 +10,7 @@ thread = "serial"
 args = ["x0:ptr:ctx"]
 signature_offset = 0x0
 signature = "d503237f a9be7bfd a9014ff4 910003fd aa0003f3 910a2000"
+builds.d93b70bc = { fn = "f_813c08e0" }
 
 [[site]]
 name = "fs.upgradeAocCheckBypass"
@@ -21,6 +22,7 @@ thread = "serial"
 args = ["x0:ptr:ctx"]
 signature_offset = 0x4
 signature = "d10743ff a91a7bfd f900dbfc a91c4ff4 910683fd aa0003f3"
+builds.d93b70bc = { fn = "f_80342700" }
 
 [[site]]
 name = "sound.waitSyncNullGuard"
@@ -32,6 +34,7 @@ thread = "serial"
 args = ["x0:ptr:ctx"]
 signature_offset = 0x4
 signature = "a9be7bfd a9014ff4 910003fd aa0003f3 9107a000 9403afaa"
+builds.d93b70bc = { fn = "f_813c6f20" }
 
 [[site]]
 name = "sound.initWaitLoopBypass"
@@ -42,4 +45,17 @@ shape = "event"
 thread = "serial"
 args = ["x0:ptr:ctx"]
 signature_offset = 0x0
-signature = "d503237f a9be7bfd f9000bf3 910003fd 52800048 aa0003f3"
+signature = "d503237f a9be7bfd f9000bf3 910003fd 52800048 aa0003f3 2a1f03e3 b900c808 97fffd58 7100041f 540000a0"
+builds.d93b70bc = { fn = "f_813c1e90" }
+
+[[site]]
+name = "ui.fontCleanupNullGuard"
+doc = "Prevents null pointer dereference at 0x8116da20 ([x0+0x50]) when font resource failed to load"
+at = "wrap"
+wrapper = "hos_ui_font_cleanup_guard"
+shape = "event"
+thread = "serial"
+args = ["x0:ptr:ctx"]
+signature_offset = 0x0
+signature = "d503237f a9bd7bfd f9000bf5 a9024ff4 910003fd f9402815 2a0103f4 aa0003f3 b40000f5 aa1503e0"
+builds.d93b70bc = { fn = "f_8116da20" }
