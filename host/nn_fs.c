@@ -1906,7 +1906,6 @@ HLE(_ZN2nn2fs17MountAddOnContentEPKciPvm) { RET(mount_aoc_impl(gstr(ARG(0)), (in
 HLE(_ZN2nn2fs17MountAddOnContentEPKci) { RET(mount_aoc_impl(gstr(ARG(0)), (int)ARG(1))); }
 
 static int aoc_slot_present(int idx) {
-    if (idx >= 1 && idx <= 4) return 0;   /* 屏蔽 Switch 1 占位 DLC，全部内容已由 aoc9 提供 */
     if (aoc_exists_in_nup(idx)) return 1;
     char dir[HOS_FS_PATH];
     snprintf(dir, sizeof dir, "%s\\aoc\\%d", hos_user_dir, idx);
@@ -1979,6 +1978,12 @@ ENTRY_HOOK(0x00342700) {
     hos_log("fs: bypassed upgrade & DLC version check at 0x80342700 -> 1");
     RET(1);
     return 1;
+}
+
+/* 绕过 DLC 槽位授权票据校验 (0x80f9188c: cbz w8, +0x4c)，强制使全部 DLC 1~4 写入 0x005f 激活标记 */
+ENTRY_HOOK(0x00f9188c) {
+    c->x[8] = 0;
+    return 0;
 }
 
 /* 测试：当 LoadFilePackage (0x813c08e0) 的设备指针为空时，直接返回 AK_Success (1) 推进主线程初始化 */

@@ -11627,29 +11627,33 @@ VkPipeline game_xfb_pipeline(const Program& p, const NvnState& s, const Targets&
 }
 } // namespace
 
-void game_xfb_begin(VkCommandBuffer cmd, NvnState& s) {
-    if (s.xfb_active == 2) return;
+struct GlobalXfb { int active = 0; uint64_t counter_addr = 0; struct { uint64_t addr = 0; uint64_t size = 0; } buf[4]; };
+GlobalXfb g_xfb;
+void game_xfb_bind_buf(uint32_t idx, uint64_t addr, uint64_t size) { if (idx < 4) { g_xfb.buf[idx].addr = addr; g_xfb.buf[idx].size = size; if (addr && size) { static int blog = 0; if (blog++ < 5) logf("vk: XFB_BIND_BUF idx=%u addr=%#llx size=%llu", idx, (unsigned long long)addr, (unsigned long long)size); } } }
+void game_xfb_arm(uint64_t counter_addr) { g_xfb.active = 1; g_xfb.counter_addr = counter_addr; }
+void game_xfb_begin(VkCommandBuffer cmd, NvnState&) {
+    if (g_xfb.active == 2) return;
     ensure_game_xfb_procs(); if (!game_xfb_bind || !game_xfb_begin_fn) return;
     VkBuffer bufs[4]{}; VkDeviceSize offsets[4]{}, sizes[4]{}; uint32_t count = 0;
     for (uint32_t i = 0; i < 4; i++) {
-        if (!s.xfb_buf[i].addr || !s.xfb_buf[i].size) break;
-        BufferRef r = gpu_buffer_bind(s.xfb_buf[i].addr, s.xfb_buf[i].size, true); if (!r) break;
-        bufs[i] = r.buffer; offsets[i] = r.offset; sizes[i] = s.xfb_buf[i].size; count++;
+        if (!g_xfb.buf[i].addr || !g_xfb.buf[i].size) break;
+        BufferRef r = gpu_buffer_bind(g_xfb.buf[i].addr, g_xfb.buf[i].size, true); if (!r) break;
+        bufs[i] = r.buffer; offsets[i] = r.offset; sizes[i] = g_xfb.buf[i].size; count++;
     }
     if (!count) return;
     ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT); game_xfb_bind(cmd, 0, count, bufs, offsets, sizes);
     ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT); game_xfb_begin_fn(cmd, 0, 0, nullptr, nullptr);
-    s.xfb_active = 2;
+    g_xfb.active = 2;
 }
 
 void game_xfb_end(VkCommandBuffer cmd, NvnState& s) {
-    if (s.xfb_active == 2 && game_xfb_end_fn) {
+    if (g_xfb.active == 2 && game_xfb_end_fn) {
         ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT); game_xfb_end_fn(cmd, 0, 0, nullptr, nullptr);
     }
     for (uint32_t i = 0; i < 4; i++)
-        if (s.xfb_buf[i].addr && s.xfb_buf[i].size)
-            if (const uint64_t g = host->gpu_guest(s.xfb_buf[i].addr)) memory_stamp_gpu(g, s.xfb_buf[i].size);
-    s.xfb_active = 0;
+        if (g_xfb.buf[i].addr && g_xfb.buf[i].size)
+            if (const uint64_t g = host->gpu_guest(g_xfb.buf[i].addr)) memory_stamp_gpu(g, g_xfb.buf[i].size);
+    g_xfb.active = 0;
 }
 
 
@@ -11747,8 +11751,9 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         static int logged;
         if (logged++ < 5) logf("vk: a draw with patches");
     }
+    if (g_xfb.active) { static int xentry = 0; if (xentry++ < 6) logf("vk: XFB_ENTRY active=%d has_prog=%d serial=%#llx discard=%d mesh=%d", g_xfb.active, (int)s.has_prog, (unsigned long long)s.prog.serial, (int)s.raster_discard, (int)d.mesh); }
     Targets at = bare_targets(s, targets(s));
-    if (!at.width || !at.height) SKIP_HERE();
+    if (!at.width || !at.height) { if (g_xfb.active) { at.width = 1; at.height = 1; } else SKIP_HERE(); }
     // (longshot) the scene's camera and depth for the temporal upscalers: NVIDIA DLSS and AMD FSR 4 (vk_temporal.cpp) and AMD
     // FSR 3.1 (vk_fsr3_inputs.cpp). The vertex stage's uniform buffer 3 (NVN's binding 0)
     static const bool kEnvTemporalOrFg =
@@ -11826,6 +11831,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         cp = program_for(s, d.mesh ? ProgramKind::Mesh : ProgramKind::Graphics, types, actor_turf);
     }
     if (use.on) use.program(cp, cp && cp->ready.load(std::memory_order_acquire));
+    if (g_xfb.active) { static int xplog = 0; if (xplog++ < 8) logf("vk: XFB draw! active=%d prog=%016llx cp=%p ready=%d at=%ux%u mesh=%d", g_xfb.active, cp ? (unsigned long long)cp->key : 0ull, (void*)cp, cp ? (int)cp->ready.load() : 0, at.width, at.height, (int)d.mesh); }
     {   // (longshot, a test) RX_VK_NO_MESH=1: task / mesh draws left out, to see what they draw; =2: the others left out
         static const int no_mesh = getenv("RX_VK_NO_MESH") ? atoi(getenv("RX_VK_NO_MESH")) : 0;
         if ((no_mesh == 1 && d.mesh) || (no_mesh == 2 && !d.mesh)) return;
@@ -12078,7 +12084,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     }
     if (use.on) use.pipeline_made(pe->how.load(std::memory_order_relaxed));
     VkPipeline pl = pe->pipeline;
-    if (s.xfb_active && !p.fallback) {
+    if (g_xfb.active) {
         if (const VkPipeline xpl = game_xfb_pipeline(p, s, at, topo)) pl = xpl;
     }
     if (!pl) SKIP_HERE();
@@ -12468,6 +12474,48 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     }
     ps.sampled_targets |= samples;
     ps.written |= writes;
+    static Texture* g_xc3_scene_tex = nullptr;
+    static uint64_t g_xc3_blit_frame = ~0ull;
+    if (p.key == 0x17e6ee638a343aa9ull && at.n > 0 && at.color[0]) {
+        g_xc3_scene_tex = at.color[0];
+    }
+    if (p.key == 0xf1c6d3670584432aull && g_xc3_scene_tex && at.n > 0 && at.color[0] && g_xc3_scene_tex != at.color[0] && g_xc3_blit_frame != texture_frame_no()) {
+        g_xc3_blit_frame = texture_frame_no();
+        Texture* src = g_xc3_scene_tex;
+        Texture* dst = at.color[0];
+        end_pass(cmd);
+        VkImageMemoryBarrier b[2]{};
+        b[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b[0].oldLayout = src->layout;
+        b[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        b[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+        b[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        b[0].image = src->image;
+        b[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        b[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b[1].oldLayout = dst->layout;
+        b[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+        b[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b[1].image = dst->image;
+        b[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        full_barrier(cmd, "xc3_blit_pre");
+        VkImageBlit reg{};
+        reg.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        reg.srcOffsets[1] = {(int32_t)src->width, (int32_t)src->height, 1};
+        reg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        reg.dstOffsets[1] = {(int32_t)dst->width, (int32_t)dst->height, 1};
+        vkCmdBlitImage(cmd, src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg, VK_FILTER_LINEAR);
+        b[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        b[0].newLayout = src->layout;
+        b[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        b[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        b[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b[1].newLayout = dst->layout;
+        b[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b[1].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+        full_barrier(cmd, "xc3_blit_post");
+    }
     if (pl != cb.pipeline) {
         FINE_SCOPE(FT_BINDPL);
         FINE_N(FC_BIND_PIPE, 1);
@@ -12480,7 +12528,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
             cb.vertex_set.on = false;
         }
     }
-    if (s.xfb_active == 1 && !p.fallback) game_xfb_begin(cmd, s);
+    if (g_xfb.active == 1) game_xfb_begin(cmd, s);
     if (!same_desc || pre_recorded) {   // (longshot: after DLAA's commands, its pushes are gone: temporal_pre_bloom)
         FINE_SCOPE(FT_BINDDESC);
         if (ubo_delta && !pre_recorded) {
@@ -12526,6 +12574,8 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         FINE_SCOPE(FT_DYN);
         dynamic_state(cmd, s, at, topo, d.mesh && !p.fallback, p);
     }
+    if (p.key == 0xc2af664cf280cafaull) { vkCmdSetDepthTestEnable(cmd, VK_FALSE); cb.dyn_valid = false; }
+    if (p.key == 0x8e6e104c927ecaefull || p.key == 0x4ea878a90ad2a5bbull || p.key == 0xa6c216547fd47aadull || p.key == 0x589577b2d7c36e95ull || p.key == 0x2768006207cf4b37ull) { vkCmdSetDepthBiasEnable(cmd, VK_TRUE); vkCmdSetDepthBias(cmd, 16.0f, 0.0f, 8.0f); cb.dyn_valid = false; }
     if (trace_tex_hit && texture_frame_no() % 30 == 0) {
         static std::atomic<int> told{0};
         if (told++ < 600) {

@@ -95,6 +95,8 @@
 namespace mkwvk {
 extern std::recursive_mutex settings_mu;
 extern std::atomic<bool> movie_networks_slow;   // (vk_draw.cpp: the movie networks left out)
+void game_xfb_bind_buf(uint32_t idx, uint64_t addr, uint64_t size);
+void game_xfb_arm(uint64_t counter_addr);
 void game_xfb_begin(VkCommandBuffer cmd, NvnState& s);
 void game_xfb_end(VkCommandBuffer cmd, NvnState& s);
 int64_t presents_now;   // (the presents so far, for SlowWatch)
@@ -2019,7 +2021,7 @@ void mesh_conv_at_barrier(VkCommandBuffer cmd, const uint8_t* next, const uint8_
                                             NOP_DRAW_IDX, NOP_SET_TEX_POOL, NOP_SET_SAMP_POOL, NOP_COPY_STRIDE, NOP_BLEND_COLOR,
                                             NOP_BIND_IMG, NOP_RESET_COUNTER, NOP_DEPTH_CLAMP, NOP_RENDER_ENABLE,
                                             NOP_RASTER_DISCARD, NOP_RENDER_COND, NOP_PRIMITIVE_RESTART, NOP_BIND_BUFS,
-                                            NOP_DRAW_INDIRECT, NOP_PUSH_CONST};
+                                            NOP_DRAW_INDIRECT, NOP_PUSH_CONST, NOP_BIND_XFB, NOP_BEGIN_XFB, NOP_END_XFB};
     // (each op's kind in a table made from the list at compile time: the scan looks an op up, it does not walk the list)
     static_assert(NOP_COUNT_ <= mesh_conv::kOpTable, "mesh_conv.h kOpTable: an op past it would be Stop");
     static constexpr mesh_conv::Ops ops =
@@ -2053,7 +2055,7 @@ bool fallback_batch_goes_on(uint32_t op, const uint8_t* a, uint32_t avail) {
         NOP_BIND_PROGRAM, NOP_BIND_STATE, NOP_BIND_VATTR, NOP_BIND_VSTREAM, NOP_BIND_VBUF, NOP_BIND_BUFS, NOP_BIND_UBO,
         NOP_BIND_SSBO, NOP_BIND_TEX, NOP_BIND_SAMP, NOP_BIND_IMG, NOP_STENCIL, NOP_POLY_OFFSET, NOP_BLEND_COLOR,
         NOP_PRIMITIVE_RESTART, NOP_DEPTH_CLAMP, NOP_RASTER_DISCARD, NOP_RENDER_ENABLE, NOP_COPY_STRIDE, NOP_PUSH_CONST,
-        NOP_RENDER_COND};
+        NOP_RENDER_COND, NOP_BIND_XFB, NOP_BEGIN_XFB, NOP_END_XFB};
     for (const uint32_t s : kState)
         if (op == s) return true;
     if (op != NOP_DRAW_MESH) return false;
@@ -2288,7 +2290,7 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
         }
         // ---- state ----
         case NOP_SET_RT:
-            if (s.xfb_active) {
+            if (false) {
                 game_xfb_end(cmd, s);
                 s.xfb_active = 0;
             }
@@ -2598,19 +2600,18 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
         case NOP_BIND_XFB: {
             const auto r = payload<nvn_p_bind_xfb>(a, avail);
             if (r.index < 4) {
-                s.xfb_buf[r.index].addr = r.addr;
-                s.xfb_buf[r.index].size = r.size;
+                game_xfb_bind_buf(r.index, r.addr, r.size);
             }
             break;
         }
         case NOP_BEGIN_XFB: {
             const auto r = payload<nvn_p_xfb>(a, avail);
-            s.xfb_active = 1;
+            game_xfb_arm(r.counter_addr); static int xlog = 0; if (xlog++ < 5) logf("vk: NOP_BEGIN_XFB hit! buf0=%#llx size0=%llu", (unsigned long long)s.xfb_buf[0].addr, (unsigned long long)s.xfb_buf[0].size);
             s.xfb_counter_addr = r.counter_addr;
             break;
         }
         case NOP_END_XFB: {
-            if (s.xfb_active) {
+            if (true) {
                 game_xfb_end(cmd, s);
                 s.xfb_active = 0;
             }

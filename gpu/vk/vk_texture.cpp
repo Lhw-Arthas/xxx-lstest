@@ -5937,11 +5937,12 @@ VkImageView texture_view(Texture* tex, const nvn_tex* t, const nvn_view* v, VkIm
         if (type == VK_IMAGE_VIEW_TYPE_2D) nlayers = 1;
         break;
     case VK_IMAGE_VIEW_TYPE_3D:
-        if (tex->type != VK_IMAGE_TYPE_3D) return VK_NULL_HANDLE;
+        if (tex->type != VK_IMAGE_TYPE_3D) { if (tex->type == VK_IMAGE_TYPE_2D && use == ViewUse::Sample) { type = VK_IMAGE_VIEW_TYPE_2D; layer0 = 0; nlayers = 1; break; } return VK_NULL_HANDLE; }
         layer0 = 0, nlayers = 1;
         break;
     case VK_IMAGE_VIEW_TYPE_CUBE: case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY:
         if (!tex->cube) {
+            if (tex->type == VK_IMAGE_TYPE_2D && use == ViewUse::Sample && tex->layers < 6) { type = VK_IMAGE_VIEW_TYPE_2D; layer0 = 0; nlayers = 1; break; }
             if (dev.policy.bc_array_no_cube && tex->layers >= 6) {   // (a draw asking for a cube of an image made without the bit, as a BC array: no view)
                 static std::atomic<unsigned> logged{0};
                 if (logged++ < 8)

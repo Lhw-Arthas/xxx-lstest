@@ -832,6 +832,7 @@ NV(nvnTextureInitialize) {
     nvn_tex_layout(&o->d, &o->L);
     o->gpu = b->pool ? POOL(b->pool)->gpu + (uint64_t)b->off : 0;
     if (b->pkg_data) {   /* packaged data: copied into the storage (a CPU write the dirty tracking sees) */
+        if (o->d.levels == 1 && o->d.format == 0x42 && o->d.width >= 512 && !o->has_layout) o->L.tileH = 2;
         if (!o->gpu || !nvn_gpu_write(o->gpu, gw(b->pkg_data, o->L.size), o->L.size)) die("packaged texture data without storage");
     }
     o->serial = new_serial();
@@ -3494,8 +3495,19 @@ NV(nvnDlssNetworkBuilderSetOutputResolution) {
 }
 
 NV(nvnDlssNetworkBuilderGetOptimalSettings) {
-    if (U64(1)) *(uint32_t *)gw(U64(1), 4) = dlss_out_w;
-    if (U64(2)) *(uint32_t *)gw(U64(2), 4) = dlss_out_h;
+    hos_log("nvn: GetOptimalSettings x1=%#llx x2=%#llx x3=%#llx x4=%#llx x5=%#llx x6=%#llx x7=%#llx (out=%ux%u)",
+            (unsigned long long)U64(1), (unsigned long long)U64(2), (unsigned long long)U64(3),
+            (unsigned long long)U64(4), (unsigned long long)U64(5), (unsigned long long)U64(6),
+            (unsigned long long)U64(7), dlss_out_w, dlss_out_h);
+    const uint32_t rw = dlss_out_w ? dlss_out_w : 1920;
+    const uint32_t rh = dlss_out_h ? dlss_out_h : 1080;
+    if (U64(1) >= 0x10000) *(uint32_t *)gw(U64(1), 4) = rw;
+    if (U64(2) >= 0x10000) *(uint32_t *)gw(U64(2), 4) = rh;
+    if (U64(3) >= 0x10000) *(uint32_t *)gw(U64(3), 4) = rw;
+    if (U64(4) >= 0x10000) *(uint32_t *)gw(U64(4), 4) = rh;
+    if (U64(5) >= 0x10000) *(uint32_t *)gw(U64(5), 4) = rw;
+    if (U64(6) >= 0x10000) *(uint32_t *)gw(U64(6), 4) = rh;
+    if (U64(7) >= 0x10000) *(float *)gw(U64(7), 4) = 0.0f;
     RET(1);
 }
 
