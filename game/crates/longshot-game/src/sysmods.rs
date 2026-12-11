@@ -385,25 +385,11 @@ mod tests {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hos_sound_load_file_package_guard(c: *mut Ctx, orig: GameGuestUpdate) {
-    let Some(orig) = orig else { return };
+pub unsafe extern "C" fn hos_sound_load_file_package_guard(c: *mut Ctx, _orig: GameGuestUpdate) {
     if let Some(ctx) = unsafe { c.as_mut() } {
-        let this_ptr = ctx.x[0];
-        let dev_ptr = if this_ptr >= 0x10000 {
-            unsafe { core::ptr::read_volatile((this_ptr as usize + 0x278) as *const u64) }
-        } else {
-            0
-        };
-        if this_ptr < 0x10000 || dev_ptr == 0 {
-            // 真正的 outPackageID 输出指针在 x2（x1 是内部对象指针，其头部为只读虚表）
-            if ctx.x[2] >= 0x10000 {
-                unsafe { core::ptr::write_volatile(ctx.x[2] as *mut u32, 1) };
-            }
-            ctx.x[0] = 1;
-            return;
-        }
+        // 直接返回 AK_Fail (2)，调用方在返回非 1 时不会读取 outPackageID，彻底避免访问空设备指针 [x0+0x278]
+        ctx.x[0] = 2;
     }
-    unsafe { orig(c) };
 }
 
 #[unsafe(no_mangle)]
@@ -415,21 +401,6 @@ pub unsafe extern "C" fn hos_upgrade_aoc_check_bypass(c: *mut Ctx, _orig: GameGu
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hos_sound_wait_sync_guard(c: *mut Ctx, orig: GameGuestUpdate) {
-    let Some(ctx) = (unsafe { c.as_mut() }) else {
-        return;
-    };
-    let this_ptr = ctx.x[0];
-    // 读取 Wwise 全局设备指针 [0x82315348]（Longshot 中 guest 地址直接位于低 64GB 线性映射窗口）
-    let dev_ptr = unsafe { core::ptr::read_volatile(0x82315348usize as *const u64) };
-    if dev_ptr == 0 {
-        // 将等待标志 [this + 0x18] 清零并直接返回，避免 MainThread 死等 cv=0x240
-        if this_ptr >= 0x10000 {
-            unsafe { core::ptr::write_volatile((this_ptr as usize + 0x18) as *mut u8, 0) };
-        }
-        return;
-    }
-    if let Some(orig) = orig {
-        unsafe { orig(c) };
-    }
+pub unsafe extern "C" fn hos_sound_wait_sync_guard(_c: *mut Ctx, _orig: GameGuestUpdate) {
+    // 直接跳过空音频设备的同步等待循环，避免访问未映射的裸地址或死锁
 }
