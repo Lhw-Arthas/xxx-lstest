@@ -11539,6 +11539,142 @@ static void rt_xfb_capture(VkCommandBuffer cmd, const Program& p, const NvnState
     rt::scene_xfb_end(cmd);
 }
 
+namespace {
+PFN_vkCmdBindTransformFeedbackBuffersEXT game_xfb_bind = nullptr;
+PFN_vkCmdBeginTransformFeedbackEXT game_xfb_begin_fn = nullptr;
+PFN_vkCmdEndTransformFeedbackEXT game_xfb_end_fn = nullptr;
+bool game_xfb_inited = false;
+
+void ensure_game_xfb_procs() {
+    if (game_xfb_inited) return;
+    game_xfb_inited = true;
+    game_xfb_bind = (PFN_vkCmdBindTransformFeedbackBuffersEXT)vkGetDeviceProcAddr(dev.device, "vkCmdBindTransformFeedbackBuffersEXT");
+    game_xfb_begin_fn = (PFN_vkCmdBeginTransformFeedbackEXT)vkGetDeviceProcAddr(dev.device, "vkCmdBeginTransformFeedbackEXT");
+    game_xfb_end_fn = (PFN_vkCmdEndTransformFeedbackEXT)vkGetDeviceProcAddr(dev.device, "vkCmdEndTransformFeedbackEXT");
+    if (game_xfb_bind && game_xfb_begin_fn && game_xfb_end_fn)
+        logf("vk: VK_EXT_transform_feedback enabled for 3D skinned vertex output");
+}
+
+bool patch_game_xfb_spirv(std::vector<uint32_t>& w) {
+    if (w.size() < 6 || w[0] != 0x07230203) return false;
+    size_t caps_end = 5, modes_at = 0, dec_end = 0;
+    uint32_t entry = 0;
+    bool has_cap = false;
+    std::unordered_map<uint32_t, uint32_t> out_locs;
+    std::unordered_set<uint32_t> output_vars;
+
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xffff, n = w[i] >> 16;
+        if (!n || i + n > w.size()) return false;
+        if (op == 17) { has_cap |= (w[i + 1] == 53); caps_end = i + n; }
+        else if (op == 15) { if (w[i + 1] == 0) entry = w[i + 2]; modes_at = i + n; }
+        else if (op == 16 || op == 331) { modes_at = i + n; }
+        else if (op == 71 && n >= 4 && w[i + 2] == 30) { out_locs[w[i + 1]] = w[i + 3]; dec_end = i + n; }
+        else if (op == 71 || op == 72) { dec_end = i + n; }
+        else if (op == 59 && n >= 4 && w[i + 3] == 3) { output_vars.insert(w[i + 2]); }
+        else if (op == 54) { break; }
+        i += n;
+    }
+    if (!entry || !modes_at || output_vars.empty()) return false;
+    if (!dec_end) dec_end = modes_at;
+
+    std::vector<std::pair<uint32_t, uint32_t>> sorted_outs;
+    for (uint32_t vid : output_vars) {
+        auto it = out_locs.find(vid);
+        if (it != out_locs.end()) sorted_outs.push_back({it->second, vid});
+    }
+    if (sorted_outs.empty()) return false;
+    std::sort(sorted_outs.begin(), sorted_outs.end());
+
+    const uint32_t stride = (uint32_t)sorted_outs.size() * 16u;
+    std::vector<uint32_t> dec;
+    uint32_t offset = 0;
+    for (const auto& [loc, vid] : sorted_outs) {
+        dec.insert(dec.end(), {(4u << 16) | 71u, vid, 35u, offset});
+        dec.insert(dec.end(), {(4u << 16) | 71u, vid, 36u, 0u});
+        dec.insert(dec.end(), {(4u << 16) | 71u, vid, 37u, stride});
+        offset += 16u;
+    }
+    w.insert(w.begin() + (ptrdiff_t)dec_end, dec.begin(), dec.end());
+    const uint32_t mode[3] = {(3u << 16) | 16u, entry, 11u};
+    w.insert(w.begin() + (ptrdiff_t)modes_at, mode, mode + 3);
+    if (!has_cap) {
+        const uint32_t cap[2] = {(2u << 16) | 17u, 53u};
+        w.insert(w.begin() + (ptrdiff_t)caps_end, cap, cap + 2);
+    }
+    return true;
+}
+
+VkPipeline game_xfb_pipeline(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo) {
+    static std::mutex mu;
+    static std::unordered_map<uint64_t, VkPipeline> cache;
+    const uint64_t key = pipeline_key(p, s, at, topo) ^ 0x58464247414d45ull;
+    {
+        std::lock_guard lk(mu);
+        if (auto it = cache.find(key); it != cache.end()) return it->second;
+    }
+    if (!program_cache_complete_graphics(p)) return VK_NULL_HANDLE;
+    VkShaderModule xfb_mod = VK_NULL_HANDLE;
+    for (const Stage& st : p.stages) {
+        if (st.vk_stage == VK_SHADER_STAGE_VERTEX_BIT && !st.spirv.empty()) {
+            std::vector<uint32_t> spv = st.spirv;
+            if (patch_game_xfb_spirv(spv)) {
+                VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+                mi.codeSize = spv.size() * 4;
+                mi.pCode = spv.data();
+                guarded_shader_module(&mi, &xfb_mod);
+            }
+            break;
+        }
+    }
+    if (!xfb_mod) return VK_NULL_HANDLE;
+    rt_xfb_vertex = xfb_mod;
+    const VkPipeline pl = build_graphics(p, s, at, topo);
+    rt_xfb_vertex = VK_NULL_HANDLE;
+    vkDestroyShaderModule(dev.device, xfb_mod, nullptr);
+    std::lock_guard lk(mu);
+    cache[key] = pl;
+    return pl;
+}
+} // namespace
+
+void game_xfb_begin(VkCommandBuffer cmd, NvnState& s) {
+    ensure_game_xfb_procs();
+    if (!game_xfb_bind || !game_xfb_begin_fn) return;
+    VkBuffer bufs[4]{};
+    VkDeviceSize offsets[4]{}, sizes[4]{};
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < 4; i++) {
+        if (!s.xfb_buf[i].addr || !s.xfb_buf[i].size) break;
+        BufferRef r = gpu_buffer_bind(s.xfb_buf[i].addr, s.xfb_buf[i].size, true);
+        if (!r) break;
+        bufs[i] = r.buffer;
+        offsets[i] = r.offset;
+        sizes[i] = s.xfb_buf[i].size;
+        count++;
+    }
+    if (!count) return;
+    Targets at = bare_targets(s, targets(s));
+    if (!at.width) at.width = 16;
+    if (!at.height) at.height = 16;
+    begin_pass(cmd, at);
+    ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);
+    game_xfb_bind(cmd, 0, count, bufs, offsets, sizes);
+    ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);
+    game_xfb_begin_fn(cmd, 0, 0, nullptr, nullptr);
+}
+
+void game_xfb_end(VkCommandBuffer cmd, NvnState& s) {
+    if (!game_xfb_end_fn) return;
+    ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);
+    game_xfb_end_fn(cmd, 0, 0, nullptr, nullptr);
+    for (uint32_t i = 0; i < 4; i++) {
+        if (s.xfb_buf[i].addr && s.xfb_buf[i].size)
+            gpu_buffer_wrote(s.xfb_buf[i].addr, s.xfb_buf[i].size);
+    }
+}
+
+
 static bool writes_memory(const Program& p) {
     for (const Stage& st : p.stages) {
         const auto& info = st.info;
@@ -11963,7 +12099,10 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         }
     }
     if (use.on) use.pipeline_made(pe->how.load(std::memory_order_relaxed));
-    const VkPipeline pl = pe->pipeline;
+    VkPipeline pl = pe->pipeline;
+    if (s.xfb_active && !d.mesh && !p.fallback) {
+        if (const VkPipeline xpl = game_xfb_pipeline(p, s, at, topo)) pl = xpl;
+    }
     if (!pl) SKIP_HERE();
     static const bool kHasDlssTrace = getenv("RX_VK_DLSS_TRACE") && atoi(getenv("RX_VK_DLSS_TRACE")) > 0;
     if (lean_mode != 1 || kHasDlssTrace) [[unlikely]]

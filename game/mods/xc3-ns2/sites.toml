@@ -69,5 +69,5 @@ shape = "event"
 thread = "serial"
 args = ["x0:ptr:ctx"]
 signature_offset = 0x0
-signature = "d503237f a9ba7bfd f9000bfb a90267fa a9035ff8 a90457f6 a9054ff4 910003fd a9402809 d291c72b"
+signature = "d503237f a9ba7bfd f9000bfb a90267fa a9035ff8 a90457f6 a9054ff4 910003fd a9402809 d291c72b d298e388 aa0003f3 f2a71c6b f2a38e28 f2dc71cb f2ce38e8"
 builds.d93b70bc = { fn = "f_80f92480" }

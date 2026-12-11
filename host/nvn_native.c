@@ -3500,6 +3500,13 @@ NV(nvnDlssNetworkBuilderGetOptimalSettings) {
 }
 
 NV(nvnDlssNetworkInitialize) {
+    static int native_res = -1;
+    if (native_res < 0) native_res = env_on("HOS_NO_DLSS");
+    if (native_res) {
+        hos_log("nvn: nvnDlssNetworkInitialize -> 0 (HOS_NO_DLSS=1: forcing native high-res rendering)");
+        RET(0);
+        return;
+    }
     hos_log("nvn: nvnDlssNetworkInitialize -> 1 (enabling passthrough blit path)");
     RET(1);
 }
@@ -3574,6 +3581,28 @@ NV(nvnCommandBufferEvaluateDlss) {
     set_view(&r->dv, &r->has_dv, out_view);
     r->dr = (NVNcopyRegion){0, 0, 0, (int)dst->d.width, (int)dst->d.height, 1};
     r->flags = (src->d.width != dst->d.width || src->d.height != dst->d.height) ? 4 : 0;
+}
+
+/* ---- Transform Feedback (3D Skinned Vertex Output) ---- */
+NV(nvnCommandBufferBindTransformFeedbackBuffer) {
+    const int idx = I(1);
+    if (idx < 0 || idx >= 4) return;
+    nvn_p_bind_xfb *r = REC(CB(P(0)), NOP_BIND_XFB, nvn_p_bind_xfb);
+    r->index = (uint32_t)idx;
+    r->addr = U64(2);
+    r->size = U64(3);
+}
+
+NV(nvnCommandBufferBeginTransformFeedback) {
+    nvn_p_xfb *r = REC(CB(P(0)), NOP_BEGIN_XFB, nvn_p_xfb);
+    r->counter_addr = U64(1);
+    r->mode = I(2);
+}
+
+NV(nvnCommandBufferEndTransformFeedback) {
+    nvn_p_xfb *r = REC(CB(P(0)), NOP_END_XFB, nvn_p_xfb);
+    r->counter_addr = U64(1);
+    r->mode = 0;
 }
 
 /* ---- the procs ---- */
@@ -4027,6 +4056,9 @@ static const nvn_impl impls[] = {
     {"nvnDlssNetworkBuilderSetMaxEvaluationEntries", n_nvnDlssNetworkBuilderSetMaxEvaluationEntries},
     {"nvnDlssNetworkBuilderGetStorageSize", n_nvnDlssNetworkBuilderGetStorageSize},
     {"nvnDlssNetworkBuilderSetStorage", n_nvnDlssNetworkBuilderSetStorage},
+    {"nvnCommandBufferBindTransformFeedbackBuffer", n_nvnCommandBufferBindTransformFeedbackBuffer},
+    {"nvnCommandBufferBeginTransformFeedback", n_nvnCommandBufferBeginTransformFeedback},
+    {"nvnCommandBufferEndTransformFeedback", n_nvnCommandBufferEndTransformFeedback},
 /* end of table */
 };
 

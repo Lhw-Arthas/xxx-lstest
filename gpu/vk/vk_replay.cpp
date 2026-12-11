@@ -95,6 +95,8 @@
 namespace mkwvk {
 extern std::recursive_mutex settings_mu;
 extern std::atomic<bool> movie_networks_slow;   // (vk_draw.cpp: the movie networks left out)
+void game_xfb_begin(VkCommandBuffer cmd, NvnState& s);
+void game_xfb_end(VkCommandBuffer cmd, NvnState& s);
 int64_t presents_now;   // (the presents so far, for SlowWatch)
 /// (longshot) The last present confirmed *shown* by VK_KHR_present_wait, in microseconds from vkQueuePresentKHR to the
 /// frame reaching the screen: written by the presenter thread, taken by the frame trace. -1 when no present was waited
@@ -2285,7 +2287,13 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
             break;
         }
         // ---- state ----
-        case NOP_SET_RT: s.rt = payload<nvn_p_set_rt>(a, avail), s.rt_serial++; break;
+        case NOP_SET_RT:
+            if (s.xfb_active) {
+                game_xfb_end(cmd, s);
+                s.xfb_active = 0;
+            }
+            s.rt = payload<nvn_p_set_rt>(a, avail), s.rt_serial++;
+            break;
         case NOP_VIEWPORTS: {
             const auto v = payload<nvn_p_viewports>(a, avail);
             for (int i = 0; i < v.n && v.first + i < 16; i++) std::memcpy(s.viewport[v.first + i], v.v[i], 16);
@@ -2584,6 +2592,28 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
             if (s.render_enabled) {
                 skip_tail_before_dispatch(cmd, s);
                 dispatch(cmd, s, 1, 1, 1, d.addr, turf_actor);
+            }
+            break;
+        }
+        case NOP_BIND_XFB: {
+            const auto r = payload<nvn_p_bind_xfb>(a, avail);
+            if (r.index < 4) {
+                s.xfb_buf[r.index].addr = r.addr;
+                s.xfb_buf[r.index].size = r.size;
+            }
+            break;
+        }
+        case NOP_BEGIN_XFB: {
+            const auto r = payload<nvn_p_xfb>(a, avail);
+            s.xfb_active = 1;
+            s.xfb_counter_addr = r.counter_addr;
+            game_xfb_begin(cmd, s);
+            break;
+        }
+        case NOP_END_XFB: {
+            if (s.xfb_active) {
+                game_xfb_end(cmd, s);
+                s.xfb_active = 0;
             }
             break;
         }

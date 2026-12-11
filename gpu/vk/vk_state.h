@@ -55,6 +55,10 @@ struct NvnState {
     bool occ_overflow = false;   // (the run's count is not known: too many draws, a colour draw, or split by another queue's
                                  // queries: its report stays "visible")
     bool occ_color = false;      // (a draw of the run writes colour: the game counts a real draw, not a depth-only box)
+    /* Transform Feedback (3D Skinned Mesh Output) */
+    struct { uint64_t addr, size; } xfb_buf[4];
+    int xfb_active = 0;
+    uint64_t xfb_counter_addr = 0;
 };
 
 // texture / sampler pool registrations (by handle id), as nvn_register_* keep them in the WebGPU renderer

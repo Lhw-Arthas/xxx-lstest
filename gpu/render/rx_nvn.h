@@ -168,6 +168,9 @@ enum {
     NOP_WAIT_EVENT,                             /* (mkw-recomp: a wait for an event another queue's work signals) */
     NOP_PUSH_CONST,                             /* (longshot: nvnCommandBufferPushComputeConstants) */
     NOP_CLEAR_BUF,                              /* (longshot: nvnCommandBufferClearBuffer) */
+    NOP_BIND_XFB,
+    NOP_BEGIN_XFB,
+    NOP_END_XFB,
     NOP_COUNT_
 };
 typedef struct { int32_t n; const nvn_tex *color[8]; nvn_view cview[8]; uint8_t has_cview[8]; const nvn_tex *depth; nvn_view dview; uint8_t has_dview; } nvn_p_set_rt;
@@ -218,6 +221,9 @@ typedef struct { uint64_t addr; } nvn_p_dispatch_indirect;   /* three 32-bit gro
 /* DrawMeshTasks (x, y, z: the call's arguments as they are), DrawMeshTasksIndirect (indirect, max 1),
    MultiDrawMeshTasksIndirectCount (indirect, count_addr, max, stride) */
 typedef struct { int32_t x, y, z, max, stride, kind; uint64_t indirect, count_addr; } nvn_p_draw_mesh;
+
+typedef struct { uint32_t index, pad; uint64_t addr, size; } nvn_p_bind_xfb; 
+typedef struct { int32_t mode, pad; uint64_t counter_addr; } nvn_p_xfb;
 
 /* ---- the API layer's services the replay uses (hos/nvn_native.c) ---- */
 /* host pointer of a GPU address (virtual pools resolved through their page table); null when not mapped */

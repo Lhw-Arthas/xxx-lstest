@@ -202,12 +202,32 @@ static void set_host(uint64_t obj, uint32_t magic, void *p) {
 }
 
 /* ---- the service ---- */
+static volatile LONG movie_initialized;
+
 HLE(_ZN2nn5codec5video10InitializeEv) {
     static int logged;
     if (!logged++) hos_log("video: nn::codec::video on libavcodec");
     RET(0);
 }
 HLE(_ZN2nn5codec5video8FinalizeEv) { RET(0); }
+
+/* nn::movie::Initialize() -> Result (0 = Success) */
+HLE(_ZN2nn5movie10InitializeEv) {
+    InterlockedExchange(&movie_initialized, 1);
+    static int logged;
+    if (!logged++) hos_log("movie: nn::movie::Initialize -> 0");
+    RET(0);
+}
+
+/* nn::movie::Finalize() -> void */
+HLE(_ZN2nn5movie8FinalizeEv) {
+    InterlockedExchange(&movie_initialized, 0);
+}
+
+/* nn::movie::IsInitialized() -> bool */
+HLE(_ZN2nn5movie13IsInitializedEv) {
+    RET(InterlockedCompareExchange(&movie_initialized, 0, 0) != 0 ? 1 : 0);
+}
 
 /* ---- image pools ---- */
 /* MakeDecodeImagePreference(u16 w, u16 h, OutputFormat, TilingMode) -> the preference (returned through x8) */
