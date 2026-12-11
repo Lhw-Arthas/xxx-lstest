@@ -250,5 +250,6 @@ CreatedProgram program_created_read(const nvn_prog& prog);   // (the game's thre
 uint64_t program_created_key(uint64_t serial, const uint32_t vattr[16], const uint8_t color_types[8]);
 void program_created_forget(uint64_t serial);
 int64_t shader_translated();   // (programs translated so far, by any thread)
+bool get_vertex_spirv(uint64_t key, uint64_t variant, std::vector<uint32_t>& out);
 
 } // namespace mkwvk

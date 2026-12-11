@@ -1687,6 +1687,8 @@ static std::string left_out_path() {
     return cache_path(name);
 }
 
+void keep_vertex_spirv(uint64_t key, uint64_t variant, const std::vector<uint32_t>& spv);
+
 namespace {
 
 void translate_into(Program& p, const NvnState& s, const Code* vsc, const Code* fsc, const Code* csc,
@@ -1924,6 +1926,7 @@ void translate_into(Program& p, const NvnState& s, const Code* vsc, const Code* 
         if (questions || answers_in) record_answers(p, s);
         st_translated++;
         ptr_diag_log(p.key, csc ? "compute" : fsc ? "graphics" : "vertex");
+        if (!csc && !kept.empty()) keep_vertex_spirv(p.key, p.variant, kept[0]);
         if (seed_capture) *seed_capture = std::move(kept);
         else program_cache_save(p, kept);
     } catch (const std::exception& e) {
@@ -3102,6 +3105,25 @@ void program_created_forget(uint64_t serial) {
 }
 int64_t shader_translated() {
     return st_translated.load();
+}
+
+namespace {
+std::mutex vspv_mu;
+std::unordered_map<uint64_t, std::vector<uint32_t>> vspv_map;
+uint64_t vspv_id(uint64_t key, uint64_t variant) { return key ^ (variant * 0x9e3779b97f4a7c15ull); }
+} // namespace
+
+void keep_vertex_spirv(uint64_t key, uint64_t variant, const std::vector<uint32_t>& spv) {
+    std::lock_guard lk(vspv_mu);
+    vspv_map[vspv_id(key, variant)] = spv;
+}
+
+bool get_vertex_spirv(uint64_t key, uint64_t variant, std::vector<uint32_t>& out) {
+    std::lock_guard lk(vspv_mu);
+    const auto it = vspv_map.find(vspv_id(key, variant));
+    if (it == vspv_map.end()) return false;
+    out = it->second;
+    return true;
 }
 
 } // namespace mkwvk

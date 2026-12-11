@@ -11613,18 +11613,17 @@ VkPipeline game_xfb_pipeline(const Program& p, const NvnState& s, const Targets&
         std::lock_guard lk(mu);
         if (auto it = cache.find(key); it != cache.end()) return it->second;
     }
-    if (!program_cache_complete_graphics(p)) return VK_NULL_HANDLE;
     VkShaderModule xfb_mod = VK_NULL_HANDLE;
-    for (const Stage& st : p.stages) {
-        if (st.vk_stage == VK_SHADER_STAGE_VERTEX_BIT && !st.spirv.empty()) {
-            std::vector<uint32_t> spv = st.spirv;
-            if (patch_game_xfb_spirv(spv)) {
-                VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-                mi.codeSize = spv.size() * 4;
-                mi.pCode = spv.data();
-                guarded_shader_module(&mi, &xfb_mod);
-            }
-            break;
+    std::vector<uint32_t> spv;
+    if (get_vertex_spirv(p.key, p.variant, spv) && patch_game_xfb_spirv(spv)) {
+        VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        mi.codeSize = spv.size() * 4;
+        mi.pCode = spv.data();
+        guarded_shader_module(&mi, &xfb_mod);
+        if (xfb_mod) {
+            static std::atomic<int> patched_logged{0};
+            if (patched_logged++ < 8)
+                logf("vk: XFB vertex shader patched in memory for program %016llx", (unsigned long long)p.key);
         }
     }
     if (!xfb_mod) return VK_NULL_HANDLE;
@@ -11654,10 +11653,6 @@ void game_xfb_begin(VkCommandBuffer cmd, NvnState& s) {
         count++;
     }
     if (!count) return;
-    Targets at = bare_targets(s, targets(s));
-    if (!at.width) at.width = 16;
-    if (!at.height) at.height = 16;
-    begin_pass(cmd, at);
     ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);
     game_xfb_bind(cmd, 0, count, bufs, offsets, sizes);
     ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);
@@ -11670,7 +11665,8 @@ void game_xfb_end(VkCommandBuffer cmd, NvnState& s) {
     game_xfb_end_fn(cmd, 0, 0, nullptr, nullptr);
     for (uint32_t i = 0; i < 4; i++) {
         if (s.xfb_buf[i].addr && s.xfb_buf[i].size)
-            gpu_buffer_wrote(s.xfb_buf[i].addr, s.xfb_buf[i].size);
+            if (const uint64_t g = host->gpu_guest(s.xfb_buf[i].addr))
+                memory_stamp_gpu(g, s.xfb_buf[i].size);
     }
 }
 
