@@ -404,3 +404,11 @@ pub unsafe extern "C" fn hos_upgrade_aoc_check_bypass(c: *mut Ctx, _orig: GameGu
 pub unsafe extern "C" fn hos_sound_wait_sync_guard(_c: *mut Ctx, _orig: GameGuestUpdate) {
     // 直接跳过空音频设备的同步等待循环，避免访问未映射的裸地址或死锁
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hos_sound_init_wait_bypass(c: *mut Ctx, _orig: GameGuestUpdate) {
+    if let Some(ctx) = unsafe { c.as_mut() } {
+        // 直接返回 1，跳过 0x813c1e90 -> 0x813c14f4 -> 0x813c6f94 音频同步死循环
+        ctx.x[0] = 1;
+    }
+}

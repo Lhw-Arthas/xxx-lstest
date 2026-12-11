@@ -1209,6 +1209,24 @@ HLE(_ZN2nn2os26BroadcastConditionVariableEPNS0_21ConditionVariableTypeE) {
     WakeAllConditionVariable(&cv->cv);
 }
 HLE(_ZN2nn2os21WaitConditionVariableEPNS0_21ConditionVariableTypeEPNS0_9MutexTypeE) {
+    if (ARG(0) < 0x10000 || ARG(1) < 0x10000) {
+        static int logged;
+        if (!logged++) {
+            uint64_t fp = c->x[29];
+            uint64_t caller_lr = (fp >= 0x10000 && fp < HOS_GUEST_SPACE) ? *(uint64_t *)GP(fp + 8) : 0;
+            uint64_t fp2 = (fp >= 0x10000 && fp < HOS_GUEST_SPACE) ? *(uint64_t *)GP(fp) : 0;
+            uint64_t caller_lr2 = (fp2 >= 0x10000 && fp2 < HOS_GUEST_SPACE) ? *(uint64_t *)GP(fp2 + 8) : 0;
+            hos_log("CV_CALLERS: lr0=%#llx lr1=%#llx lr2=%#llx obj_0x00=%#llx obj_0x10=%#llx obj_0x20=%#llx",
+                    (unsigned long long)c->x[30], (unsigned long long)caller_lr, (unsigned long long)caller_lr2,
+                    *(uint64_t *)GP(c->x[20]), *(uint64_t *)GP(c->x[20] + 0x10), *(uint64_t *)GP(c->x[20] + 0x20));
+        }
+        if (c->x[20] >= 0x10000 && c->x[20] < HOS_GUEST_SPACE) {
+            *(uint8_t *)GP(c->x[20] + 0x18) = 0;
+        }
+        Sleep(1);
+        RET(0);
+        return;
+    }
     Obj *cv = obj(ARG(0), K_COND), *m = obj(ARG(1), K_MUTEX);
     const int w = watched(ARG(1));
     if (w) {

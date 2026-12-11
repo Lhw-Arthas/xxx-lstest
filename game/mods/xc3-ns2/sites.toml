@@ -32,3 +32,14 @@ thread = "serial"
 args = ["x0:ptr:ctx"]
 signature_offset = 0x4
 signature = "a9be7bfd a9014ff4 910003fd aa0003f3 9107a000 9403afaa"
+
+[[site]]
+name = "sound.initWaitLoopBypass"
+doc = "Bypasses Wwise audio init wait loop at 0x813c1e90 (lr2) when audio device is unavailable"
+at = "wrap"
+wrapper = "hos_sound_init_wait_bypass"
+shape = "event"
+thread = "serial"
+args = ["x0:ptr:ctx"]
+signature_offset = 0x0
+signature = "d503237f a9be7bfd f9000bf3 910003fd 52800048 aa0003f3"
