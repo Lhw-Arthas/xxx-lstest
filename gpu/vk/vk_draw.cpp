@@ -11557,117 +11557,101 @@ void ensure_game_xfb_procs() {
 
 bool patch_game_xfb_spirv(std::vector<uint32_t>& w) {
     if (w.size() < 6 || w[0] != 0x07230203) return false;
-    size_t caps_end = 5, modes_at = 0, dec_end = 0;
-    uint32_t entry = 0;
-    bool has_cap = false;
-    std::unordered_map<uint32_t, uint32_t> out_locs;
-    std::unordered_set<uint32_t> output_vars;
-
+    size_t caps_end = 5, modes_at = 0, dec_end = 0; uint32_t entry = 0; bool has_cap = false;
+    struct XT { uint32_t loc, id, mem; bool is_mem; };
+    std::vector<XT> locs, poss;
+    std::unordered_map<uint32_t, uint32_t> p2t;
+    std::unordered_set<uint32_t> out_types, out_vars;
     for (size_t i = 5; i < w.size();) {
         const uint32_t op = w[i] & 0xffff, n = w[i] >> 16;
         if (!n || i + n > w.size()) return false;
         if (op == 17) { has_cap |= (w[i + 1] == 53); caps_end = i + n; }
         else if (op == 15) { if (w[i + 1] == 0) entry = w[i + 2]; modes_at = i + n; }
         else if (op == 16 || op == 331) { modes_at = i + n; }
-        else if (op == 71 && n >= 4 && w[i + 2] == 30) { out_locs[w[i + 1]] = w[i + 3]; dec_end = i + n; }
-        else if (op == 71 || op == 72) { dec_end = i + n; }
-        else if (op == 59 && n >= 4 && w[i + 3] == 3) { output_vars.insert(w[i + 2]); }
-        else if (op == 54) { break; }
+        else if (op == 32 && n >= 4 && w[i + 2] == 3) { p2t[w[i + 1]] = w[i + 3]; }
+        else if (op == 59 && n >= 4 && w[i + 3] == 3) {
+            out_vars.insert(w[i + 2]);
+            if (auto it = p2t.find(w[i + 1]); it != p2t.end()) out_types.insert(it->second);
+        } else if (op == 71 && n >= 4) {
+            dec_end = i + n;
+            if (w[i + 2] == 30) locs.push_back({w[i + 3], w[i + 1], 0, false});
+            else if (w[i + 2] == 11 && w[i + 3] == 0) poss.push_back({0, w[i + 1], 0, false});
+        } else if (op == 72 && n >= 5) {
+            dec_end = i + n;
+            if (w[i + 3] == 30) locs.push_back({w[i + 4], w[i + 1], w[i + 2], true});
+            else if (w[i + 3] == 11 && w[i + 4] == 0) poss.push_back({0, w[i + 1], w[i + 2], true});
+        } else if (op == 54) { break; }
         i += n;
     }
-    if (!entry || !modes_at || output_vars.empty()) return false;
+    if (!entry || !modes_at || out_vars.empty()) return false;
     if (!dec_end) dec_end = modes_at;
-
-    std::vector<std::pair<uint32_t, uint32_t>> sorted_outs;
-    for (uint32_t vid : output_vars) {
-        auto it = out_locs.find(vid);
-        if (it != out_locs.end()) sorted_outs.push_back({it->second, vid});
-    }
-    if (sorted_outs.empty()) return false;
-    std::sort(sorted_outs.begin(), sorted_outs.end());
-
-    const uint32_t stride = (uint32_t)sorted_outs.size() * 16u;
-    std::vector<uint32_t> dec;
-    uint32_t offset = 0;
-    for (const auto& [loc, vid] : sorted_outs) {
-        dec.insert(dec.end(), {(4u << 16) | 71u, vid, 35u, offset});
-        dec.insert(dec.end(), {(4u << 16) | 71u, vid, 36u, 0u});
-        dec.insert(dec.end(), {(4u << 16) | 71u, vid, 37u, stride});
-        offset += 16u;
+    std::vector<XT> ch;
+    for (const auto& t : locs) if ((!t.is_mem && out_vars.count(t.id)) || (t.is_mem && out_types.count(t.id))) ch.push_back(t);
+    if (ch.empty()) for (const auto& t : poss) if ((!t.is_mem && out_vars.count(t.id)) || (t.is_mem && out_types.count(t.id))) ch.push_back(t);
+    if (ch.empty()) return false;
+    std::sort(ch.begin(), ch.end(), [](const XT& a, const XT& b) { return a.loc != b.loc ? a.loc < b.loc : a.mem < b.mem; });
+    const uint32_t stride = (uint32_t)ch.size() * 16u;
+    std::vector<uint32_t> dec; uint32_t off = 0;
+    for (const auto& t : ch) {
+        for (const uint32_t d : {35u, 36u, 37u}) {
+            const uint32_t val = (d == 35u) ? off : (d == 36u) ? 0u : stride;
+            if (t.is_mem) dec.insert(dec.end(), {(5u << 16) | 72u, t.id, t.mem, d, val});
+            else dec.insert(dec.end(), {(4u << 16) | 71u, t.id, d, val});
+        }
+        off += 16u;
     }
     w.insert(w.begin() + (ptrdiff_t)dec_end, dec.begin(), dec.end());
     const uint32_t mode[3] = {(3u << 16) | 16u, entry, 11u};
     w.insert(w.begin() + (ptrdiff_t)modes_at, mode, mode + 3);
-    if (!has_cap) {
-        const uint32_t cap[2] = {(2u << 16) | 17u, 53u};
-        w.insert(w.begin() + (ptrdiff_t)caps_end, cap, cap + 2);
-    }
+    if (!has_cap) { const uint32_t cap[2] = {(2u << 16) | 17u, 53u}; w.insert(w.begin() + (ptrdiff_t)caps_end, cap, cap + 2); }
     return true;
 }
 
 VkPipeline game_xfb_pipeline(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo) {
-    static std::mutex mu;
-    static std::unordered_map<uint64_t, VkPipeline> cache;
+    static std::mutex mu; static std::unordered_map<uint64_t, VkPipeline> cache;
     const uint64_t key = pipeline_key(p, s, at, topo) ^ 0x58464247414d45ull;
-    {
-        std::lock_guard lk(mu);
-        if (auto it = cache.find(key); it != cache.end()) return it->second;
-    }
-    VkShaderModule xfb_mod = VK_NULL_HANDLE;
-    std::vector<uint32_t> spv;
-    if (get_vertex_spirv(p.key, p.variant, spv) && patch_game_xfb_spirv(spv)) {
+    { std::lock_guard lk(mu); if (auto it = cache.find(key); it != cache.end()) return it->second; }
+    VkShaderModule xfb_mod = VK_NULL_HANDLE; std::vector<uint32_t> spv;
+    const bool got = get_vertex_spirv(p.key, p.variant, spv), ok = got && patch_game_xfb_spirv(spv);
+    if (ok) {
         VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        mi.codeSize = spv.size() * 4;
-        mi.pCode = spv.data();
-        guarded_shader_module(&mi, &xfb_mod);
-        if (xfb_mod) {
-            static std::atomic<int> patched_logged{0};
-            if (patched_logged++ < 8)
-                logf("vk: XFB vertex shader patched in memory for program %016llx", (unsigned long long)p.key);
-        }
+        mi.codeSize = spv.size() * 4; mi.pCode = spv.data(); guarded_shader_module(&mi, &xfb_mod);
+        if (xfb_mod) { static std::atomic<int> n{0}; if (n++ < 8) logf("vk: XFB vertex shader patched in memory for program %016llx", (unsigned long long)p.key); }
+    } else {
+        static std::atomic<int> fn{0}; if (fn++ < 8) logf("vk: XFB patch failed for program %016llx (got=%d words=%zu)", (unsigned long long)p.key, (int)got, spv.size());
     }
     if (!xfb_mod) return VK_NULL_HANDLE;
-    rt_xfb_vertex = xfb_mod;
-    const VkPipeline pl = build_graphics(p, s, at, topo);
-    rt_xfb_vertex = VK_NULL_HANDLE;
+    rt_xfb_vertex = xfb_mod; const VkPipeline pl = build_graphics(p, s, at, topo); rt_xfb_vertex = VK_NULL_HANDLE;
     vkDestroyShaderModule(dev.device, xfb_mod, nullptr);
-    std::lock_guard lk(mu);
-    cache[key] = pl;
-    return pl;
+    std::lock_guard lk(mu); cache[key] = pl; return pl;
 }
 } // namespace
 
 void game_xfb_begin(VkCommandBuffer cmd, NvnState& s) {
-    ensure_game_xfb_procs();
-    if (!game_xfb_bind || !game_xfb_begin_fn) return;
-    VkBuffer bufs[4]{};
-    VkDeviceSize offsets[4]{}, sizes[4]{};
-    uint32_t count = 0;
+    if (s.xfb_active == 2) return;
+    ensure_game_xfb_procs(); if (!game_xfb_bind || !game_xfb_begin_fn) return;
+    VkBuffer bufs[4]{}; VkDeviceSize offsets[4]{}, sizes[4]{}; uint32_t count = 0;
     for (uint32_t i = 0; i < 4; i++) {
         if (!s.xfb_buf[i].addr || !s.xfb_buf[i].size) break;
-        BufferRef r = gpu_buffer_bind(s.xfb_buf[i].addr, s.xfb_buf[i].size, true);
-        if (!r) break;
-        bufs[i] = r.buffer;
-        offsets[i] = r.offset;
-        sizes[i] = s.xfb_buf[i].size;
-        count++;
+        BufferRef r = gpu_buffer_bind(s.xfb_buf[i].addr, s.xfb_buf[i].size, true); if (!r) break;
+        bufs[i] = r.buffer; offsets[i] = r.offset; sizes[i] = s.xfb_buf[i].size; count++;
     }
     if (!count) return;
-    ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);
-    game_xfb_bind(cmd, 0, count, bufs, offsets, sizes);
-    ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);
-    game_xfb_begin_fn(cmd, 0, 0, nullptr, nullptr);
+    ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT); game_xfb_bind(cmd, 0, count, bufs, offsets, sizes);
+    ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT); game_xfb_begin_fn(cmd, 0, 0, nullptr, nullptr);
+    s.xfb_active = 2;
 }
 
 void game_xfb_end(VkCommandBuffer cmd, NvnState& s) {
-    if (!game_xfb_end_fn) return;
-    ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);
-    game_xfb_end_fn(cmd, 0, 0, nullptr, nullptr);
-    for (uint32_t i = 0; i < 4; i++) {
-        if (s.xfb_buf[i].addr && s.xfb_buf[i].size)
-            if (const uint64_t g = host->gpu_guest(s.xfb_buf[i].addr))
-                memory_stamp_gpu(g, s.xfb_buf[i].size);
+    if (s.xfb_active == 2 && game_xfb_end_fn) {
+        ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT); game_xfb_end_fn(cmd, 0, 0, nullptr, nullptr);
     }
+    for (uint32_t i = 0; i < 4; i++)
+        if (s.xfb_buf[i].addr && s.xfb_buf[i].size)
+            if (const uint64_t g = host->gpu_guest(s.xfb_buf[i].addr)) memory_stamp_gpu(g, s.xfb_buf[i].size);
+    s.xfb_active = 0;
+}
+
 }
 
 
@@ -12497,6 +12481,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
             cb.vb_valid = false;
             cb.vertex_set.on = false;
         }
+    if (s.xfb_active == 1 && !d.mesh && !p.fallback) game_xfb_begin(cmd, s);
     }
     if (!same_desc || pre_recorded) {   // (longshot: after DLAA's commands, its pushes are gone: temporal_pre_bloom)
         FINE_SCOPE(FT_BINDDESC);

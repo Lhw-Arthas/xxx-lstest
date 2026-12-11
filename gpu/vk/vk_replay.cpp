@@ -2607,7 +2607,6 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
             const auto r = payload<nvn_p_xfb>(a, avail);
             s.xfb_active = 1;
             s.xfb_counter_addr = r.counter_addr;
-            game_xfb_begin(cmd, s);
             break;
         }
         case NOP_END_XFB: {
