@@ -12078,7 +12078,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     }
     if (use.on) use.pipeline_made(pe->how.load(std::memory_order_relaxed));
     VkPipeline pl = pe->pipeline;
-    if (s.xfb_active && !d.mesh && !p.fallback) {
+    if (s.xfb_active && !p.fallback) {
         if (const VkPipeline xpl = game_xfb_pipeline(p, s, at, topo)) pl = xpl;
     }
     if (!pl) SKIP_HERE();
@@ -12479,8 +12479,8 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
             cb.vb_valid = false;
             cb.vertex_set.on = false;
         }
-    if (s.xfb_active == 1 && !d.mesh && !p.fallback) game_xfb_begin(cmd, s);
     }
+    if (s.xfb_active == 1 && !p.fallback) game_xfb_begin(cmd, s);
     if (!same_desc || pre_recorded) {   // (longshot: after DLAA's commands, its pushes are gone: temporal_pre_bloom)
         FINE_SCOPE(FT_BINDDESC);
         if (ubo_delta && !pre_recorded) {
