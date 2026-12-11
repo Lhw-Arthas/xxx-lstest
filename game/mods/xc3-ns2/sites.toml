@@ -59,3 +59,15 @@ args = ["x0:ptr:ctx"]
 signature_offset = 0x0
 signature = "d503237f a9bd7bfd f9000bf5 a9024ff4 910003fd f9402815 2a0103f4 aa0003f3 b40000f5 aa1503e0"
 builds.d93b70bc = { fn = "f_8116da20" }
+
+[[site]]
+name = "ui.tutorialLookupGuard"
+doc = "Prevents null pointer dereference at 0x80f92480 when lookup table/movie interface is null"
+at = "wrap"
+wrapper = "hos_ui_tutorial_lookup_guard"
+shape = "event"
+thread = "serial"
+args = ["x0:ptr:ctx"]
+signature_offset = 0x0
+signature = "d503237f a9ba7bfd f9000bfb a90267fa a9035ff8 a90457f6 a9054ff4 910003fd a9402809 d291c72b"
+builds.d93b70bc = { fn = "f_80f92480" }

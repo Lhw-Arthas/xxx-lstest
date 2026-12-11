@@ -426,3 +426,16 @@ pub unsafe extern "C" fn hos_ui_font_cleanup_guard(c: *mut Ctx, orig: GameGuestU
         unsafe { orig(c) };
     }
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hos_ui_tutorial_lookup_guard(c: *mut Ctx, orig: GameGuestUpdate) {
+    if let Some(ctx) = unsafe { c.as_mut() } {
+        if ctx.x[0] < 0x10000 {
+            ctx.x[0] = 0;
+            return;
+        }
+    }
+    if let Some(orig) = orig {
+        unsafe { orig(c) };
+    }
+}

@@ -194,6 +194,8 @@ DWORD WINAPI hos_out_of_memory_box(LPVOID closing) {
     return 0;
 }
 
+static uint64_t peek_guest(uint64_t a);
+
 static LONG CALLBACK commit_on_touch(EXCEPTION_POINTERS *info) {
     EXCEPTION_RECORD *rec = info->ExceptionRecord;
     if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || rec->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
