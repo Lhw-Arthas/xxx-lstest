@@ -12575,7 +12575,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         dynamic_state(cmd, s, at, topo, d.mesh && !p.fallback, p);
     }
     if (p.key == 0xc2af664cf280cafaull) { vkCmdSetDepthTestEnable(cmd, VK_FALSE); cb.dyn_valid = false; }
-    if (p.key == 0x8e6e104c927ecaefull || p.key == 0x4ea878a90ad2a5bbull || p.key == 0xa6c216547fd47aadull || p.key == 0x589577b2d7c36e95ull || p.key == 0x2768006207cf4b37ull) { vkCmdSetDepthBiasEnable(cmd, VK_TRUE); vkCmdSetDepthBias(cmd, 16.0f, 0.0f, 8.0f); cb.dyn_valid = false; }
+    if (p.key == 0x8e6e104c927ecaefull || p.key == 0x4ea878a90ad2a5bbull || p.key == 0xa6c216547fd47aadull || p.key == 0x589577b2d7c36e95ull || p.key == 0x2768006207cf4b37ull) { vkCmdSetDepthBiasEnable(cmd, VK_TRUE); vkCmdSetDepthBias(cmd, 8.0f, 0.0f, 4.0f); cb.dyn_valid = false; }
     if (trace_tex_hit && texture_frame_no() % 30 == 0) {
         static std::atomic<int> told{0};
         if (told++ < 600) {

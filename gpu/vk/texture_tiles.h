@@ -1,4 +1,6 @@
-// CPU upload of complete 64-byte by 8-row Switch 2 GOBs.
+// CPU upload of complete 64-byte by 8-row Switch 1 GOBs (Tegra X1 order).
+// XC3 Switch 2 Edition runs the Switch 1 graphics stack (Maxwell shaders) on Switch 2
+// hardware, so its pre-tiled texture data uses the legacy GOB byte order (bits 5/6 NOT swapped).
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -16,20 +18,22 @@ inline bool unswizzle(std::span<uint8_t> dest, std::span<const uint8_t> src,
     const std::size_t padded_rows = (rows + rows_per_block - 1) / rows_per_block * rows_per_block;
     if (columns > src.size() / padded_rows / 512) return false;
 
-    // Finish eight destination rows before moving down. A taller strip repeatedly
-    // evicts its own destination cache lines when the pitch is a power of two.
+    // Switch 1 (Tegra X1) GOB row layout (matches XC3-PC-PORT GPU untile shader for sw2=0):
+    // row_offset(y) = (y/2)*64 + (y%2)*16
+    // four 16-byte segments per row at: base, base+32, base+256, base+288
     for (std::size_t y = 0; y < rows; ++y) {
         const std::size_t top = y & ~(rows_per_block - 1);
         for (std::size_t x = 0; x < columns; ++x) {
             const uint8_t* in = src.data() + (top * columns + x * rows_per_block + (y - top)) * 512;
             uint8_t* out = dest.data() + y * 8 * pitch + x * 64;
             for (std::size_t line = 0; line < 8; ++line) {
-                const uint8_t* row = in + (line & 3) * 16 + (line >> 2) * 128;
+                const std::size_t base = (line >> 1) * 64 + (line & 1) * 16;
+                const uint8_t* row = in + base;
                 auto* d = out + line * pitch;
                 std::memcpy(d, row, 16);
-                std::memcpy(d + 16, row + 64, 16);
+                std::memcpy(d + 16, row + 32, 16);
                 std::memcpy(d + 32, row + 256, 16);
-                std::memcpy(d + 48, row + 320, 16);
+                std::memcpy(d + 48, row + 288, 16);
             }
         }
     }

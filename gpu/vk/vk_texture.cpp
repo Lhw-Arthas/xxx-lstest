@@ -2490,7 +2490,10 @@ bool upload_unswizzle_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
         pc.block_size = gobs_x << pc.x_shift;
         pc.block_height = g.tile_h;
         pc.block_height_mask = (1u << g.tile_h) - 1;
-        pc.native_tiling = 1;
+        // XC3 Switch 2 Edition runs Maxwell shaders (NVN 3.5.0), so pre-tiled texture data uses
+        // Switch 1 (Tegra X1) GOB byte order. The GPU untile shader (from yuzu) expects
+        // native_tiling = 0 for Switch 1 order, 1 for Switch 2 native order.
+        pc.native_tiling = 0;
         VkDescriptorBufferInfo bi{src.buffer, src.offset + g.offset, (tex.layers - 1ull) * tex.L.layer_size + g.swizzled};
         VkDescriptorImageInfo ii{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
         VkWriteDescriptorSet w[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
@@ -3854,9 +3857,12 @@ void texdecode_refused(const char* what, const char* then) {
 }
 void unswizzle_upload(std::span<uint8_t> dest, std::span<const uint8_t> src, uint32_t bpb,
                       uint32_t width, uint32_t height, uint32_t depth, uint32_t tile_h, uint32_t tile_d) {
+    // XC3 Switch 2 Edition runs Maxwell shaders (NVN 3.5.0), so pre-tiled texture data uses
+    // Switch 1 (Tegra X1) GOB byte order (gob_switch1 = true).
+    const bool gob_switch1 = true;
     if (depth == 1 && !tile_d && texture_tiles::unswizzle(dest, src, uint64_t(width) * bpb, height, tile_h)) return;
     // level_geo counts GOB columns from width * bpb, including for odd-width RGB textures.
-    if (!texdecode::deswizzle(dest, src, bpb, width, height, depth, tile_h, tile_d)) {
+    if (!texdecode::deswizzle(dest, src, bpb, width, height, depth, tile_h, tile_d, gob_switch1)) {
         std::memset(dest.data(), 0, dest.size());   // (never what the staging memory held before)
         texdecode_refused("unswizzle", "the texels are zero");
     }

@@ -19,21 +19,24 @@ namespace mkwvk::texdecode {
 // rows of width * bpb bytes, slice after slice. Width, height and depth have no limit but their u32 type: the sizes are
 // computed in 64 bits with checked products, and a level whose storage cannot be counted in 64 bits is refused like any other
 // bad argument (what the spans can hold is what limits a real level).
+//
+// Switch 1 (Tegra X1) GOB byte order differs from Switch 2 by swapping bits 5 and 6 of the x offset.
+// `gob_switch1 = true` selects the legacy Tegra X1 order; `false` selects Switch 2 native order.
 
 /// Bytes the whole level takes in swizzled storage, padded to whole blocks (0 for a bad argument): what level_geo calls
 /// `swizzled`
-uint64_t block_linear_size(uint32_t bpb, uint32_t width, uint32_t height, uint32_t depth, uint32_t tile_h, uint32_t tile_d);
+uint64_t block_linear_size(uint32_t bpb, uint32_t width, uint32_t height, uint32_t depth, uint32_t tile_h, uint32_t tile_d, bool gob_switch1 = false);
 /// Bytes of a row of blocks (8 << tile_h rows of texels, one slice): where the next strip of rows starts in swizzled storage
-uint64_t block_linear_row_bytes(uint32_t bpb, uint32_t width, uint32_t tile_h, uint32_t tile_d);
+uint64_t block_linear_row_bytes(uint32_t bpb, uint32_t width, uint32_t tile_h, uint32_t tile_d, bool gob_switch1 = false);
 
 /// swizzled -> linear. false, and nothing written, when an argument is out of range, `linear` is shorter than
 /// width * height * depth * bpb, or `swizzled` ends before the last GOB a texel is in (it may end before the padding after
 /// that: the storage's end need not be padded). Reads only the GOBs the texels are in.
 bool deswizzle(std::span<uint8_t> linear, std::span<const uint8_t> swizzled, uint32_t bpb, uint32_t width, uint32_t height,
-               uint32_t depth, uint32_t tile_h, uint32_t tile_d);
+               uint32_t depth, uint32_t tile_h, uint32_t tile_d, bool gob_switch1 = false);
 /// linear -> swizzled, the same arguments. Writes only the bytes of texels: the padding between them is left as it was.
 bool swizzle(std::span<uint8_t> swizzled, std::span<const uint8_t> linear, uint32_t bpb, uint32_t width, uint32_t height,
-             uint32_t depth, uint32_t tile_h, uint32_t tile_d);
+             uint32_t depth, uint32_t tile_h, uint32_t tile_d, bool gob_switch1 = false);
 
 // ---- ASTC LDR (see astc.cpp) ----
 // 8-bit RGBA output equal to ARM astcenc's 8-bit decode (the linear and the sRGB mode: `srgb` only changes how endpoints

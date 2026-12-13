@@ -128,8 +128,18 @@ void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
         if (dpl >= 2) tileH = (pl & 0xF) > 5 ? 5 : pl & 0xF;
         if (dpl == 3) tileD = (pl >> 4) > 5 ? 5 : pl >> 4;
     } else if (dpl == 2) {
+        /* Switch 2: for single-level BC1 (fmt=0x42) UI atlases without SetPackagedTextureLayout
+           (pkg_block_h == 0), the NVN2 driver's default block shape (0x5C1408) is the same as
+           Switch 1's console_block_height rule. However, the Switch 2 upgrade pack textures
+           (aoc9:/bf3.ard) were pre-tiled with a fixed tileH=2 (4 GOBs) regardless of size.
+           The automatic rule would give tileH=4 for 2048x2048 BC1, but the pre-tiled data uses tileH=2. */
+        const int is_single_level_bc1_ui = (d->levels == 1 && d->format == 0x42 && d->width >= 512);
         const uint64_t ah = blk((uint64_t)h * sy, t.bh), gobs = (ah + ah / 2) / 8;
-        tileH = pick_tile(gobs > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)gobs);
+        if (is_single_level_bc1_ui) {
+            tileH = 2;  // 4 GOBs, matches Switch 2 upgrade pack's pre-tiled layout
+        } else {
+            tileH = pick_tile(gobs > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)gobs);
+        }
     }
     else if (dpl == 3) tileD = pick_tile(z + z / 2);
     uint64_t ls = layer_bytes(d, dpl, layered, w, h, z, tileH, tileD, t);

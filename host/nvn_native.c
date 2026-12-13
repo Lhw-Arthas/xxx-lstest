@@ -832,7 +832,6 @@ NV(nvnTextureInitialize) {
     nvn_tex_layout(&o->d, &o->L);
     o->gpu = b->pool ? POOL(b->pool)->gpu + (uint64_t)b->off : 0;
     if (b->pkg_data) {   /* packaged data: copied into the storage (a CPU write the dirty tracking sees) */
-        if (o->d.levels == 1 && o->d.format == 0x42 && o->d.width >= 512 && !o->has_layout) o->L.tileH = 2;
         if (!o->gpu || !nvn_gpu_write(o->gpu, gw(b->pkg_data, o->L.size), o->L.size)) die("packaged texture data without storage");
     }
     o->serial = new_serial();
