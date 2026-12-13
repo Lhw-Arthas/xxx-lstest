@@ -128,14 +128,19 @@ void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
         if (dpl >= 2) tileH = (pl & 0xF) > 5 ? 5 : pl & 0xF;
         if (dpl == 3) tileD = (pl >> 4) > 5 ? 5 : pl >> 4;
     } else if (dpl == 2) {
-        /* Switch 2: for single-level BC1 (fmt=0x42) UI atlases without SetPackagedTextureLayout
-           (pkg_block_h == 0), the NVN2 driver's default block shape (0x5C1408) is the same as
-           Switch 1's console_block_height rule. However, the Switch 2 upgrade pack textures
-           (aoc9:/bf3.ard) were pre-tiled with a fixed tileH=2 (4 GOBs) regardless of size.
-           The automatic rule would give tileH=4 for 2048x2048 BC1, but the pre-tiled data uses tileH=2. */
-        const int is_single_level_bc1_ui = (d->levels == 1 && d->format == 0x42 && d->width >= 512);
+        /* Switch 2: for single-level packed UI atlases without SetPackagedTextureLayout
+           (pkg_block_h == 0), the upgrade pack (aoc9:/bf3.ard) stores its block-compressed
+           texels pre-tiled with a fixed tileH=2 (4 GOBs) regardless of size. The automatic
+           height*1.5 rule picks 3 for a 256x256 BC1 atlas (the log's #282) and 4 for
+           2048x2048, so those atlases were decoded at the wrong row stride: the title logo
+           and the "Further Redeemed" banner live in them. Widened from BC1 >=512 to every
+           single-level BC1/BC7 UI atlas, all widths. RGBA8 (0x25) is left to the automatic
+           rule: single-level 0x25 textures include the game's 3840x2160/1920x1080 render
+           targets, which it sizes correctly (tileH 4). */
+        const int fmt = d->format;
+        const int is_fixed_pack_ui = (d->levels == 1 && (fmt == 0x42 || fmt == 0x4d || fmt == 0x4e));
         const uint64_t ah = blk((uint64_t)h * sy, t.bh), gobs = (ah + ah / 2) / 8;
-        if (is_single_level_bc1_ui) {
+        if (is_fixed_pack_ui) {
             tileH = 2;  // 4 GOBs, matches Switch 2 upgrade pack's pre-tiled layout
         } else {
             tileH = pick_tile(gobs > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)gobs);

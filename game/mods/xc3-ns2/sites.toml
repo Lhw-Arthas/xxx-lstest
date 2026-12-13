@@ -13,18 +13,6 @@ signature = "d503237f a9be7bfd a9014ff4 910003fd aa0003f3 910a2000"
 builds.d93b70bc = { fn = "f_813c08e0" }
 
 [[site]]
-name = "fs.upgradeAocCheckBypass"
-doc = "Bypasses Switch 2 upgrade and DLC version check at 0x80342700"
-at = "wrap"
-wrapper = "hos_upgrade_aoc_check_bypass"
-shape = "event"
-thread = "serial"
-args = ["x0:ptr:ctx"]
-signature_offset = 0x4
-signature = "d10743ff a91a7bfd f900dbfc a91c4ff4 910683fd aa0003f3"
-builds.d93b70bc = { fn = "f_80342700" }
-
-[[site]]
 name = "sound.waitSyncNullGuard"
 doc = "Prevents MainThread deadlock at 0x813c6f20 when Wwise audio device pointer is null"
 at = "wrap"

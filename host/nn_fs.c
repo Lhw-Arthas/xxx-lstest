@@ -1918,16 +1918,38 @@ HLE(_ZN2nn3aoc17CountAddOnContentEv) {
     RET(count);
 }
 HLE(_ZN2nn3aoc16ListAddOnContentEPiii) {
-    int *out = (int *)GP(ARG(0));
+    int *out = ARG(0) ? (int *)GP(ARG(0)) : NULL;
     int offset = (int)ARG(1), max_count = (int)ARG(2);
+    if (offset < 0) offset = 0;
+    /* (longshot) count 0 means "all that fit" (the reference runtimes' aoc_list: the request's buffer size);
+       with no buffer the call is a count query. The game passes 16 here, but a zero or a stale value must not
+       hide DLC 1~4: the Switch 2 Edition reports the body data as index 9 and the four DLC packs as 1~4, and
+       the title only registers aoc9:/dlcNN when the returned set has every one of 1~4 (the mask test
+       (~mask & 0x1E) == 0). */
+    if (max_count <= 0) max_count = out ? 16 : 32;
+    if (max_count > 32) max_count = 32;
     int found = 0, written = 0;
-    for (int idx = 1; idx <= 32 && written < max_count; idx++) {
-        if (aoc_slot_present(idx)) {
-            if (found >= offset) out[written++] = idx;
-            found++;
+    int list[32];
+    for (int idx = 1; idx <= 32; idx++) {
+        if (!aoc_slot_present(idx)) continue;
+        list[found] = idx;
+        if (found >= offset && written < max_count) {
+            if (out) out[written] = idx;
+            written++;
         }
+        found++;
     }
-    RET(written);
+    static int logged;
+    if (!logged) {
+        char text[160];
+        int n = 0;
+        for (int i = 0; i < found && n < (int)sizeof text - 8; i++)
+            n += snprintf(text + n, sizeof text - (size_t)n, "%s%d", i ? "," : "", list[i]);
+        hos_log("aoc: ListAddOnContent(offset %d, count %d) -> %d add-on content(s): %s%s", (int)ARG(1), (int)ARG(2), found,
+                n ? text : "none", out ? "" : " (count query)");
+        logged = 1;
+    }
+    RET(out ? written : found);
 }
 HLE(_ZN2nn3aoc21GetAddOnContentBaseIdEv) { RET(0x010074F013263000ULL); }
 HLE(_ZN2nn3aoc19PrepareAddOnContentEi) { RET(0); }
@@ -1973,12 +1995,9 @@ HLE(_ZN2nn3err50ShowUnacceptableAddOnContentForUpgradeVersionErrorEv) {
     RET(0x01000F00ULL);
 }
 
-/* 跳过《异度神剑3》Switch 2 版启动时的升级与 DLC 版本校验函数 (0x80342700 -> 文件偏移 0x00342700)，直接返回通过 (1) */
-ENTRY_HOOK(0x00342700) {
-    hos_log("fs: bypassed upgrade & DLC version check at 0x80342700 -> 1");
-    RET(1);
-    return 1;
-}
+/* 保留 0x80342700（升级包/DLC 版本判定）原逻辑：它会把 DLC 版本状态写入全局对象，
+   标题界面的“崭新的未来”横幅依赖该状态。显示版本已修正为 3.0.0（host/nn_applet.c），
+   与 aoc9:/dlcver.bin 的 “3.0.0” 一致，无需绕过。 */
 
 /* 绕过 DLC 槽位授权票据校验 (0x80f9188c: cbz w8, +0x4c)，强制使全部 DLC 1~4 写入 0x005f 激活标记 */
 ENTRY_HOOK(0x00f9188c) {

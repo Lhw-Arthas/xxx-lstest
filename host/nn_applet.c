@@ -510,10 +510,12 @@ HLE(_ZN2nn2oe15EnableRecordingEv) {}
 HLE(_ZN2nn2oe16DisableRecordingEv) {}
 HLE(_ZN2nn2oe16EnableScreenShotEv) {}
 HLE(_ZN2nn2oe17DisableScreenShotEv) {}
-/* GetDisplayVersion(DisplayVersion*): a 16-byte string */
+/* GetDisplayVersion(DisplayVersion*): a 16-byte string. The Switch 2 Edition is 3.0.0: the base game's
+   1.8.0 makes the upgrade/DLC check below (0x80342700) compare against aoc9:/dlcver.bin ("3.0.0") and
+   fail, which hides the DLC state the title screen's "Future Redeemed" banner needs. */
 HLE(_ZN2nn2oe17GetDisplayVersionEPNS0_14DisplayVersionE) {
     memset(GP(ARG(0)), 0, 16);
-    memcpy(GP(ARG(0)), "1.8.0", 5);
+    memcpy(GP(ARG(0)), "3.0.0", 6);
 }
 /* nn::camera::sdk::CreateCameraContext(gsdrv::UniqueNativeHandle*) -> Result: no camera (GameChat's video), so the
    game does not open the camera service through a handle it never got */
