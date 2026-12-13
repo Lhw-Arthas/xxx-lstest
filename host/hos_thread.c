@@ -906,6 +906,16 @@ HosThread *hos_thread_create(uint64_t guest_tt, uint64_t entry, uint64_t arg, ui
     snprintf(t->name, sizeof t->name, "Thread_%llx", (unsigned long long)entry);
     setup_guest(t);   /* FPCR starts at 0, as the kernel does it; TOTK sets FZ itself (nnMain+0x474, thread entries) */
     track(t);
+    /* (longshot) nn::os::CreateThread leaves the thread's ThreadType saying it is created (retail sdk 0x866293a0:
+       movz w27,#1; ...; str w27,[x19,#0x40], cleared again at 0x866294e0 when the create fails), and StartThread later
+       makes it 3 (0x866296c0). XC3 asks right after CreateThread and, while it reads 0 there, treats the thread as not
+       made: its audio system's init chain (0x81321790, checked at 0x81321868) then reports failure, the whole chain
+       returns 2 and the game runs with no sound at all. Our HLE replaces the SDK's CreateThread, so make the store. */
+    if (guest_tt) {
+        const uint32_t created = 1;
+        if (hos_guest_range(guest_tt + 0x40, sizeof created))
+            hos_guest_copy(guest_tt + 0x40, &created, sizeof created);
+    }
     return t;
 }
 
@@ -915,6 +925,17 @@ void hos_thread_start(HosThread *t) {
     /* Host stack: lifted code nests a C call per guest call, so give it plenty. */
     t->handle = CreateThread(NULL, 64 << 20, thread_main, t, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (!t->handle) hos_fatal(NULL, "CreateThread failed for %s", t->name);
+    /* (longshot) nn::os::StartThread marks the thread as started inside its own ThreadType (retail sdk 0x866296c0:
+       movz w8,#3; str w8,[x19,#0x40]), and a game reads that byte back to tell that the thread came up. XC3's
+       "AK::IOThread" keeps its ThreadType at +0x10 of the object and checks +0x50 (= ThreadType+0x40) right after
+       StartThread; with the byte still 0 it reports the start as failed, the creator tears the object down, and the
+       already running thread calls a pure virtual through the destroyed object's vtable (AbortImpl -> svcBreak). Our
+       HLE replaces the SDK's StartThread, so nothing ever made that store: make it here. */
+    if (t->guest_tt) {
+        const uint32_t state = 3;
+        if (hos_guest_range(t->guest_tt + 0x40, sizeof state))
+            hos_guest_copy(t->guest_tt + 0x40, &state, sizeof state);
+    }
     if (t->name[0]) {   /* (named before it started: the OS name too, for profilers and HOS_SAMPLE) */
         wchar_t w[48];
         MultiByteToWideChar(CP_UTF8, 0, t->name, -1, w, 48);

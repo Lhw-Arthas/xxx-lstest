@@ -33,9 +33,8 @@
 #include <objbase.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
-#else
-#include "hos_sdl.h"
 #endif
+#include "hos_sdl.h"   /* (the OutputStream's device: waveOut or SDL, whichever hos_sdl.c has) */
 #include "options_path.h"   /* (longshot_options.ini, au_menu_output) */
 #include "audio_output_devices.h"
 #include "audio_source.h"   /* (the sounds' routes, for the controller speaker: host/audio_source.c) */
@@ -64,7 +63,7 @@ void hos_system_event_signal(uint64_t key);
 #define MAX_WB 32            /* queued wave buffers per voice */
 #define MAX_REL 128
 
-enum { K_VOICE = 1, K_MIX, K_SPLITTER, K_SINK, K_POOL, K_EFFECT, K_CONFIG, K_AUX, K_REVERB, K_DELAY, K_BIQUAD };   /* (K_EFFECT: the I3DL2 reverb) */
+enum { K_VOICE = 1, K_MIX, K_SPLITTER, K_SINK, K_POOL, K_EFFECT, K_CONFIG, K_AUX, K_REVERB, K_DELAY, K_BIQUAD, K_OSTREAM };   /* (K_EFFECT: the I3DL2 reverb) */
 enum { FMT_INVALID, FMT_PCM8, FMT_PCM16, FMT_PCM24, FMT_PCM32, FMT_FLOAT, FMT_ADPCM };
 enum { PLAY_STARTED, PLAY_STOPPED, PLAY_PAUSED };
 enum { DEST_NONE, DEST_MIX, DEST_SPLITTER };
@@ -2342,18 +2341,67 @@ HLE(_ZN2nn5audio29InitializeAudioRendererConfigEPNS0_19AudioRendererConfigERKNS0
 
 /* The output device: one device, "MainAudioOut", stereo or 5.1 as the PC's default output (au_speakers).
    AudioDeviceName is char[256]. */
-HLE(_ZN2nn5audio39AcquireAudioDeviceNotificationForOutputEPNS_2os11SystemEventE) { hos_system_event_init(ARG(0), 1); }
-HLE(_ZN2nn5audio41GetActiveAudioDeviceChannelCountForOutputEv) { RET(au_speakers()); }
-HLE(_ZN2nn5audio30GetActiveAudioOutputDeviceNameEPNS0_15AudioDeviceNameE) {
-    memset(GP(ARG(0)), 0, 256);
-    memcpy(GP(ARG(0)), "MainAudioOut", 12);
+/* AcquireAudioDeviceNotificationForOutput(SystemEvent*): the event the device manager would signal when the set of
+   output devices changes. It is also how the game learns that an output is there at all: left unsignalled, XC3 waits
+   and never opens a stream, its sound staying on the silent "AK Suspended" device. Signal it once as it is made, the
+   way the console's manager does when a device is already present. */
+HLE(_ZN2nn5audio39AcquireAudioDeviceNotificationForOutputEPNS_2os11SystemEventE) {
+    hos_system_event_init(ARG(0), 1);
+    hos_system_event_signal(ARG(0));
+    hos_log("audio: output device notification acquired (signalled once), lr %#llx", (unsigned long long)c->x[30]);
 }
+HLE(_ZN2nn5audio41GetActiveAudioDeviceChannelCountForOutputEv) {
+    static int logged;
+    if (logged++ < 3)
+        hos_log("audio: output channel count asked for (%d), lr %#llx", au_speakers(), (unsigned long long)c->x[30]);
+    RET(au_speakers());
+}
+/* The name of the active output device, as the console's own list has it: the built-in speakers for the two channels a
+   handheld mixes for, the TV for the six a docked one does. Every name query below answers with it, so a name the game
+   reads back matches the one it sets the volume on.
+   ("AudioVirtualOutput" was a name no console device has: Wwise looks the device it is told about up in the list below,
+   did not find it, and kept a null device - its sound then never opened an output at all.) */
+static const char *audio_device_name(void) {
+    return au_speakers() > 2 ? "AudioTvOutput" : "AudioBuiltInSpeakerOutput";
+}
+static void put_device_name(uint64_t out) {
+    const char *name = audio_device_name();
+    if (!out) return;
+    memset(GP(out), 0, 256);
+    memcpy(GP(out), name, strlen(name));
+}
+/* GetActiveAudioDeviceName (the default device, no "ForOutput": IAudioDevice.GetActiveAudioDeviceName, slot 3). The game
+   asks for it while it builds its audio device and, on hardware, gets the console's own output name; a name it does not
+   know keeps Wwise from opening the renderer at all, so answer the device the channel count above describes. */
+HLE(_ZN2nn5audio24GetActiveAudioDeviceNameEPNS0_15AudioDeviceNameE) {
+    put_device_name(ARG(0));
+    /* (the device the game then opens a stream on: the name it reads back has to be one it knows, so both the name and
+       the caller are worth seeing) */
+    static int logged;
+    if (logged++ < 3)
+        hos_log("audio: GetActiveAudioDeviceName -> %s, lr %#llx", audio_device_name(), (unsigned long long)c->x[30]);
+}
+HLE(_ZN2nn5audio30GetActiveAudioOutputDeviceNameEPNS0_15AudioDeviceNameE) { put_device_name(ARG(0)); }
+/* ListAudioOutputDeviceName(AudioDeviceName* out, int count): the devices the manager lists, as `count` 256-byte
+   names; returns how many were written. Wwise finds the device it was told about in this list, so it has to hold the
+   active one (the names are the console's; an AudioDeviceName is char[256]). */
 HLE(_ZN2nn5audio25ListAudioOutputDeviceNameEPNS0_15AudioDeviceNameEi) {
-    if ((int)ARG(1) > 0) {
-        memset(GP(ARG(0)), 0, 256);
-        memcpy(GP(ARG(0)), "MainAudioOut", 12);
+    static const char *const names[4] = {"AudioBuiltInSpeakerOutput", "AudioTvOutput", "AudioStereoJackOutput",
+                                         "AudioUsbDeviceOutput"};
+    const int cap = (int)ARG(1);
+    int n = 0;
+    if (ARG(0)) {
+        for (; n < cap && n < 4; n++) {
+            char *p = (char *)GP(ARG(0) + (uint64_t)n * 256);
+            memset(p, 0, 256);
+            memcpy(p, names[n], strlen(names[n]));
+        }
     }
-    RET((int)ARG(1) > 0 ? 1 : 0);
+    static int logged;
+    if (logged++ < 3)
+        hos_log("audio: ListAudioOutputDeviceName -> %d names (active %s), lr %#llx", n, audio_device_name(),
+                (unsigned long long)c->x[30]);
+    RET(n);
 }
 HLE(_ZN2nn5audio26SetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameEf) {}
 
@@ -2550,6 +2598,195 @@ static void set_split_biquad(Ctx *c) {
 }
 HLE(_ZN2nn5audio32SetSplitterBiquadFilterParameterEPNS0_12SplitterTypeEiPNS0_10SubMixTypeEiRKNS0_22TBiquadFilterParameterIfEE) { set_split_biquad(c); }
 HLE(_ZN2nn5audio32SetSplitterBiquadFilterParameterEPNS0_12SplitterTypeEiPNS0_12FinalMixTypeEiRKNS0_22TBiquadFilterParameterIfEE) { set_split_biquad(c); }
+
+/* ---- nn::audio OutputStream: the path the Switch 2 Edition's sound takes ------------------------------------------
+   The retail 3.0 build opens no audren renderer: its sound goes through nn::audio's OutputStream API (on the console to
+   the auddmg:u device manager), which the lifted SDK cannot reach on this host, so the game fell back to a silent
+   "AK Suspended" device. Each stream here plays into an SDL device of its own, and its system event is signalled as the
+   device takes frames: that event is what the game's writer waits on for room in the stream. */
+enum { OS_FREE, OS_OPEN, OS_STARTED };
+#define OS_MAX 2
+typedef struct OutStream {
+    int used, state, ch, fmt, rate, cap;
+    uint64_t event;
+    int16_t *ring;          /* cap frames of ch samples: one buffer round */
+    unsigned rd, wr, count; /* frames */
+    void *sdl;
+} OutStream;
+static OutStream ostr[OS_MAX];
+static SRWLOCK ostr_lock = SRWLOCK_INIT;
+
+static OutStream *ostr_of(uint64_t g) {
+    const int i = get_handle(g, K_OSTREAM);
+    return i >= 0 && i < OS_MAX && ostr[i].used ? &ostr[i] : NULL;
+}
+static void ostr_pull(void *user, uint8_t *out, int len) {
+    OutStream *s = (OutStream *)user;
+    const int bytes = 2 * (s->ch > 0 ? s->ch : 2);
+    const int frames = bytes ? len / bytes : 0;
+    int took = 0;
+    memset(out, 0, (size_t)len);
+    AcquireSRWLockExclusive(&ostr_lock);
+    if (s->used && s->ring && s->count) {
+        took = frames < (int)s->count ? frames : (int)s->count;
+        for (int i = 0; i < took; i++) {
+            memcpy(out + (size_t)i * bytes, s->ring + (size_t)s->wr * s->ch, (size_t)bytes);
+            s->wr = (s->wr + 1) % (unsigned)s->cap;
+        }
+        s->count -= (unsigned)took;
+    }
+    const uint64_t ev = s->event;
+    const int started = s->state == OS_STARTED;
+    ReleaseSRWLockExclusive(&ostr_lock);
+    if (ev && started && took) hos_system_event_signal(ev);
+}
+/* frames of src (ch interleaved samples) into the ring, keeping the newest when it overflows; frames taken */
+static int ostr_push(OutStream *s, const int16_t *src, int ch, int frames) {
+    int16_t *copy = NULL;
+    int n = frames;
+    const int16_t *p = src;
+    if (n > s->cap) {          /* (more than a whole round: only its newest part) */
+        p += (size_t)(n - s->cap) * ch;
+        n = s->cap;
+    }
+    if (!s->ring || n <= 0) return 0;
+    copy = (int16_t *)malloc((size_t)n * (size_t)ch * sizeof(int16_t));
+    if (!copy) return 0;
+    for (int i = 0; i < n; i++)
+        for (int k = 0; k < ch; k++) copy[(size_t)i * ch + k] = p[(size_t)i * ch + k];
+    AcquireSRWLockExclusive(&ostr_lock);
+    const int space = s->cap - (int)s->count;
+    if (n > space) {
+        const int drop = n - space;
+        s->rd = (s->rd + (unsigned)drop) % (unsigned)s->cap;
+        s->count -= (unsigned)drop;
+    }
+    for (int i = 0; i < n; i++) {
+        int16_t *dst = s->ring + (size_t)((s->rd + s->count + (unsigned)i) % (unsigned)s->cap) * s->ch;
+        for (int k = 0; k < s->ch; k++) dst[k] = k < ch ? copy[(size_t)i * ch + k] : 0;
+    }
+    s->count += (unsigned)n;
+    ReleaseSRWLockExclusive(&ostr_lock);
+    free(copy);
+    return n;
+}
+static void ostr_open(Ctx *c, uint64_t g, uint64_t event, uint64_t fmtp, int cap) {
+    int fmt = FMT_PCM16, ch = 2, rate = RATE;
+    if (fmtp) {
+        const int32_t *f = (const int32_t *)GP(fmtp);
+        fmt = f[0], ch = f[1], rate = f[2];
+    }
+    if (fmt != FMT_PCM16 && fmt != FMT_FLOAT) { hos_log("audio: OutputStream format %d not taken", fmt); RET(0); return; }
+    if (rate <= 0) rate = RATE;
+    if (ch <= 0) ch = 2;
+    if (cap <= 0) cap = rate / 20;
+    int slot = -1;
+    AcquireSRWLockExclusive(&ostr_lock);
+    for (int i = 0; i < OS_MAX; i++) if (!ostr[i].used) { slot = i; break; }
+    if (slot >= 0) {
+        OutStream *s = &ostr[slot];
+        memset(s, 0, sizeof *s);
+        s->used = 1, s->state = OS_OPEN, s->ch = ch, s->fmt = fmt, s->rate = rate, s->cap = cap;
+        s->event = event;
+        s->ring = (int16_t *)calloc((size_t)cap * (size_t)ch, sizeof(int16_t));
+        if (!s->ring) { memset(s, 0, sizeof *s); slot = -1; }
+        else put_handle(g, K_OSTREAM, slot);
+    }
+    ReleaseSRWLockExclusive(&ostr_lock);
+    if (slot < 0) { hos_log("audio: no room for another OutputStream"); RET(0); return; }
+    if (event) hos_system_event_init(event, 1);
+    OutStream *s = &ostr[slot];
+    s->sdl = hos_sdl_audio_open(0xFFFFFFFFu, rate, ch, 1, cap, ostr_pull, s);
+    hos_log("audio: OutputStream opened: %d ch, %d Hz, %d frames%s", ch, rate, cap, s->sdl ? "" : " (no device)");
+    RET(0);
+}
+/* GetDefaultVirtualOutputDevice(AudioDeviceName*): the name the console's device manager would give */
+HLE(_ZN2nn5audio29GetDefaultVirtualOutputDeviceEPNS0_15AudioDeviceNameE) {
+    put_device_name(ARG(0));
+    hos_log("audio: GetDefaultVirtualOutputDevice -> %s", audio_device_name());
+}
+/* OpenOutputStream(g, SystemEvent*, buf, size, name, StreamFormat const&, cap, ?, flags) */
+HLE(_ZN2nn5audio16OpenOutputStreamEPNS0_16OutputStreamTypeEPNS_2os11SystemEventEPvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEiiNS_4util10BitFlagSetILi32ENS0_16OutputStreamFlagEEE) {
+    ostr_open(c, ARG(0), ARG(1), ARG(5), (int)ARG(6));
+}
+/* OpenOutputStream(g, buf, size, name, StreamFormat const&, cap, flags) */
+HLE(_ZN2nn5audio16OpenOutputStreamEPNS0_16OutputStreamTypeEPvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEiNS_4util10BitFlagSetILi32ENS0_16OutputStreamFlagEEE) {
+    ostr_open(c, ARG(0), 0, ARG(4), (int)ARG(5));
+}
+HLE(_ZN2nn5audio17CloseOutputStreamEPNS0_16OutputStreamTypeE) {
+    OutStream *s = ostr_of(ARG(0));
+    if (s) {
+        AcquireSRWLockExclusive(&ostr_lock);
+        void *sdl = s->sdl;
+        int16_t *ring = s->ring;
+        memset(s, 0, sizeof *s);
+        s->sdl = sdl;   /* (closed outside the lock: it waits for the pull) */
+        ReleaseSRWLockExclusive(&ostr_lock);
+        if (sdl) hos_sdl_audio_close(sdl);
+        free(ring);
+        memset(s, 0, sizeof *s);
+        put_handle(ARG(0), K_OSTREAM, 0xFFFFFF);
+        hos_log("audio: OutputStream closed");
+    }
+}
+HLE(_ZN2nn5audio17StartOutputStreamEPNS0_16OutputStreamTypeE) {
+    OutStream *s = ostr_of(ARG(0));
+    if (s) s->state = OS_STARTED;
+    RET(0);
+}
+HLE(_ZN2nn5audio16StopOutputStreamEPNS0_16OutputStreamTypeE) {
+    OutStream *s = ostr_of(ARG(0));
+    if (s) s->state = OS_OPEN;
+    RET(0);
+}
+HLE(_ZN2nn5audio17PurgeOutputStreamEPNS0_16OutputStreamTypeE) {
+    OutStream *s = ostr_of(ARG(0));
+    if (s) { AcquireSRWLockExclusive(&ostr_lock); s->rd = s->wr = s->count = 0; ReleaseSRWLockExclusive(&ostr_lock); }
+    RET(0);
+}
+HLE(_ZN2nn5audio20GetOutputStreamStateEPKNS0_16OutputStreamTypeE) {
+    OutStream *s = ostr_of(ARG(0));
+    RET(s ? (uint64_t)s->state : 0);
+}
+HLE(_ZN2nn5audio29GetOutputStreamFreeFrameCountEPKNS0_16OutputStreamTypeE) {
+    OutStream *s = ostr_of(ARG(0));
+    int free_frames = 0;
+    if (s) { AcquireSRWLockExclusive(&ostr_lock); free_frames = s->cap - (int)s->count; ReleaseSRWLockExclusive(&ostr_lock); }
+    RET(free_frames < 0 ? 0 : free_frames);
+}
+/* WriteOutputStream(g, void const* data, int frames): frames taken */
+HLE(_ZN2nn5audio17WriteOutputStreamEPNS0_16OutputStreamTypeEPKvi) {
+    OutStream *s = ostr_of(ARG(0));
+    const int frames = (int)ARG(2);
+    const uint64_t data = ARG(1);
+    if (!s || frames <= 0 || !data) { RET(0); return; }
+    const int ch = s->ch;
+    const size_t n = (size_t)frames * (size_t)ch;
+    static int logged;
+    if (!logged && (logged = 1))
+        hos_log("audio: WriteOutputStream first write: %d frames, %d ch, format %d", frames, ch, s->fmt);
+    if (s->fmt == FMT_FLOAT) {
+        if (!hos_guest_range(data, n * sizeof(float))) { RET(0); return; }
+        const float *in = (const float *)GP(data);
+        int16_t *tmp = (int16_t *)malloc(n * sizeof(int16_t));
+        if (!tmp) { RET(0); return; }
+        for (size_t i = 0; i < n; i++) {
+            const float v = in[i] * 32767.0f;
+            tmp[i] = (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v);
+        }
+        ostr_push(s, tmp, ch, frames);
+        free(tmp);
+    } else {
+        if (!hos_guest_range(data, n * sizeof(int16_t))) { RET(0); return; }
+        ostr_push(s, (const int16_t *)GP(data), ch, frames);
+    }
+    RET(frames);
+}
+HLE(_ZN2nn5audio19SetOutputStreamGainEPNS0_16OutputStreamTypeEfNS_8TimeSpanE) { RET(0); }
+HLE(_ZN2nn5audio25GetOutputStreamStatisticsEPNS0_16OutputStreamTypeEb) {
+    if (ARG(0) && hos_guest_range(ARG(0), 0x40)) memset(GP(ARG(0)), 0, 0x40);
+    RET(0);
+}
 
 /* ---- the device sink: AddDeviceSink(config, DeviceSinkType*, FinalMixType*, const int8* input, int count, name) - */
 HLE(_ZN2nn5audio13AddDeviceSinkEPNS0_19AudioRendererConfigEPNS0_14DeviceSinkTypeEPNS0_12FinalMixTypeEPKaiPKc) {

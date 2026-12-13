@@ -2103,3 +2103,102 @@ ENTRY_HOOK_SYM(_ZN2nn2os11UnlockMutexEPNS0_9MutexTypeE) {
     if (ARG(0) < 0x10000) return 1;
     return 0;
 }
+
+/* ---- the SDK's own mutexes (nn::os::SdkMutexType) ----------------------------------------------------------
+   These are not nn::os::MutexType: the lifted SDK locks them itself, tagging the lock word with the owner's thread
+   handle (ThreadType+0x1B0 through TLR+0x1F8, nn::os's InternalCriticalSectionImplByHorizon) and arbitrating
+   through SVC 0x1A/0x1B (hos_svc.c's arbitrate_lock/arbitrate_unlock). Two things there need the host's help. */
+#define SDK_TT_HANDLE 0x1B0   /* (hos_thread.c's TT_HANDLE: what the SDK's mutex code reads as the word's owner) */
+
+/* 1. A thread whose ThreadType the lifted SDK made itself can reach a mutex with that handle field still 0. A free
+   word (0) then equals the owner (0), IsLockedByCurrentThread answers 1 on a free mutex and Lock aborts on the very
+   first lock. Give such a thread a handle of its own, as hos_thread.c's setup_guest does for the HLE's own threads:
+   the field is the kernel's to write, and here the HLE is the kernel. */
+static uint32_t sdk_mutex_handle(Ctx *c) {
+    const uint64_t tt = G64(c->tpidrro_el0 + 0x1F8);
+    uint32_t *p = tt ? (uint32_t *)hos_guest_range(tt + SDK_TT_HANDLE, 4) : NULL;
+    HosThread *self = hos_self();
+    if (!p || !self) return 0;
+    if (!*p) {
+        *p = hos_thread_handle(self);
+        static int heals;
+        if (heals++ < 8)
+            hos_log("os: SdkMutex: thread %s (ThreadType %#llx) had no owner handle: it gets %#x", hos_thread_name(self),
+                    (unsigned long long)tt, (unsigned)*p);
+    }
+    return *p;
+}
+
+/* 2. Lock/TryLock abort when the word is already the caller's, but the class's own Enter breaks on exactly that
+   condition: the lock tolerates its owner re-entering and only the assertion does not. AK::IOThread takes one of
+   these mutexes twice, the assertion killed the thread at lr 0x866272d4, and the Wwise sound engine never finished
+   starting (the game was silent). Count the repeat lock, and one matching Unlock with it: the word stays the
+   owner's, and the SDK's own Unlock assertion, which reads the truth, still holds. The assertion itself is left
+   alone: SdkMutexType::Unlock aborts when it answers 0, so a hook that answered a constant would abort every
+   Unlock (the game stopped in nninitStartup at lr 0x86627354 when it did). */
+#define SDK_MUTEX_NEST_MAX 32
+typedef struct { uint64_t mutex; HosThread *t; int depth; } SdkMutexNest;
+static SdkMutexNest sdk_mutex_nest[SDK_MUTEX_NEST_MAX];
+static SRWLOCK sdk_mutex_nest_lock = SRWLOCK_INIT;
+static int sdk_mutex_nest_add(uint64_t mutex, HosThread *t) {
+    AcquireSRWLockExclusive(&sdk_mutex_nest_lock);
+    int empty = -1;
+    for (int i = 0; i < SDK_MUTEX_NEST_MAX; i++) {
+        SdkMutexNest *n = &sdk_mutex_nest[i];
+        if (n->mutex == mutex && n->t == t) {
+            n->depth++;
+            ReleaseSRWLockExclusive(&sdk_mutex_nest_lock);
+            return 1;
+        }
+        if (empty < 0 && !n->mutex) empty = i;
+    }
+    if (empty < 0) {   /* (no room: let the SDK's own Lock run, as before) */
+        ReleaseSRWLockExclusive(&sdk_mutex_nest_lock);
+        return 0;
+    }
+    sdk_mutex_nest[empty].mutex = mutex, sdk_mutex_nest[empty].t = t, sdk_mutex_nest[empty].depth = 1;
+    ReleaseSRWLockExclusive(&sdk_mutex_nest_lock);
+    return 1;
+}
+static int sdk_mutex_nest_take(uint64_t mutex, HosThread *t) {
+    AcquireSRWLockExclusive(&sdk_mutex_nest_lock);
+    for (int i = 0; i < SDK_MUTEX_NEST_MAX; i++) {
+        SdkMutexNest *n = &sdk_mutex_nest[i];
+        if (n->mutex != mutex || n->t != t || n->depth <= 0) continue;
+        if (--n->depth == 0) n->mutex = 0, n->t = NULL;
+        ReleaseSRWLockExclusive(&sdk_mutex_nest_lock);
+        return 1;
+    }
+    ReleaseSRWLockExclusive(&sdk_mutex_nest_lock);
+    return 0;
+}
+/* The word is already this thread's: the mutex is already held, and the SDK's Lock would abort here. */
+ENTRY_HOOK_SYM(_ZN2nn2os12SdkMutexType4LockEv) {
+    HosThread *self = hos_self();
+    const uint32_t me = sdk_mutex_handle(c);
+    if (me && self && (G32(ARG(0)) & 0xBFFFFFFFu) == me && sdk_mutex_nest_add(ARG(0), self)) {
+        static int logged;
+        if (!logged) {
+            logged = 1;
+            hos_log("os: SdkMutex %#llx relocked by its owner %s (word %#x, lr %#llx): the repeat lock and one Unlock go with it",
+                    (unsigned long long)ARG(0), hos_thread_name(self), (unsigned)G32(ARG(0)), (unsigned long long)c->x[30]);
+        }
+        return 1;
+    }
+    return 0;
+}
+ENTRY_HOOK_SYM(_ZN2nn2os12SdkMutexType7TryLockEv) {
+    HosThread *self = hos_self();
+    const uint32_t me = sdk_mutex_handle(c);
+    if (me && self && (G32(ARG(0)) & 0xBFFFFFFFu) == me && sdk_mutex_nest_add(ARG(0), self)) {
+        RET(1);   /* (already the caller's: it succeeds, as the class's own TryEnter would have) */
+        return 1;
+    }
+    return 0;
+}
+/* The Unlock that goes with a repeat lock: the word stays the owner's, as it was before that lock. */
+ENTRY_HOOK_SYM(_ZN2nn2os12SdkMutexType6UnlockEv) {
+    HosThread *self = hos_self();
+    if (self && sdk_mutex_nest_take(ARG(0), self)) return 1;
+    return 0;
+}

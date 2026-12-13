@@ -385,10 +385,17 @@ mod tests {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hos_sound_load_file_package_guard(c: *mut Ctx, _orig: GameGuestUpdate) {
+pub unsafe extern "C" fn hos_sound_load_file_package_guard(c: *mut Ctx, orig: GameGuestUpdate) {
     if let Some(ctx) = unsafe { c.as_mut() } {
-        // 直接返回 AK_Fail (2)，调用方在返回非 1 时不会读取 outPackageID，彻底避免访问空设备指针 [x0+0x278]
-        ctx.x[0] = 2;
+        if ctx.x[0] < 0x10000 {
+            // 设备对象为空时（[x0+0x278] 不可读）：直接返回 AK_Fail (2)，避免空指针解引用
+            ctx.x[0] = 2;
+            return;
+        }
+    }
+    // 设备正常：照常执行被包装的 Wwise 文件包加载（否则 bgm.pck / en.pck / se.pck 永远不会被打开）
+    if let Some(orig) = orig {
+        unsafe { orig(c) };
     }
 }
 
@@ -401,15 +408,32 @@ pub unsafe extern "C" fn hos_upgrade_aoc_check_bypass(c: *mut Ctx, _orig: GameGu
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hos_sound_wait_sync_guard(_c: *mut Ctx, _orig: GameGuestUpdate) {
-    // 直接跳过空音频设备的同步等待循环，避免访问未映射的裸地址或死锁
+pub unsafe extern "C" fn hos_sound_wait_sync_guard(c: *mut Ctx, orig: GameGuestUpdate) {
+    if let Some(ctx) = unsafe { c.as_mut() } {
+        if ctx.x[0] < 0x10000 {
+            // 空音频设备：跳过同步等待循环，返回 0，避免访问未映射的裸地址或死锁
+            ctx.x[0] = 0;
+            return;
+        }
+    }
+    // 设备正常：照常执行被包装的同步等待
+    if let Some(orig) = orig {
+        unsafe { orig(c) };
+    }
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hos_sound_init_wait_bypass(c: *mut Ctx, _orig: GameGuestUpdate) {
+pub unsafe extern "C" fn hos_sound_init_wait_bypass(c: *mut Ctx, orig: GameGuestUpdate) {
     if let Some(ctx) = unsafe { c.as_mut() } {
-        // 直接返回 1，跳过 0x813c1e90 -> 0x813c14f4 -> 0x813c6f94 音频同步死循环
-        ctx.x[0] = 1;
+        if ctx.x[0] < 0x10000 {
+            // 空音频设备：直接返回 1，跳过 0x813c1e90 -> 0x813c14f4 -> 0x813c6f94 的同步死循环
+            ctx.x[0] = 1;
+            return;
+        }
+    }
+    // 设备正常：照常执行被包装的音频初始化等待
+    if let Some(orig) = orig {
+        unsafe { orig(c) };
     }
 }
 
