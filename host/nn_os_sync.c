@@ -1572,6 +1572,15 @@ HLE(_ZN2nn2os20InitializeTimerEventEPNS0_14TimerEventTypeENS0_14EventClearModeE)
     Obj *t = fresh(ARG(0), K_TIMER);
     t->autoclear = (int)ARG(1) == 1;
 }
+HLE(_ZN2nn2os14StopTimerEventEPNS0_14TimerEventTypeE) {
+    Obj *t = obj(ARG(0), K_TIMER);
+    AcquireSRWLockExclusive(&t->lk);
+    t->due_ns = 0;
+    t->period_ns = 0;
+    ReleaseSRWLockExclusive(&t->lk);
+    WakeAllConditionVariable(&t->cv);
+    poke_multiwait(t);
+}
 HLE(_ZN2nn2os18FinalizeTimerEventEPNS0_14TimerEventTypeE) { drop(ARG(0)); }
 /* StartPeriodicTimerEvent(TimerEventType*, TimeSpan first, TimeSpan interval) */
 HLE(_ZN2nn2os23StartPeriodicTimerEventEPNS0_14TimerEventTypeENS_8TimeSpanES3_) {
@@ -1897,8 +1906,15 @@ static int holder_ready(Obj *h, int consume) {
         Obj *t = obj_nockpt(h->event, K_TIMER);
         AcquireSRWLockExclusive(&t->lk);
         const int64_t now = hos_now_ns();
-        const int ready = t->due_ns && now >= t->due_ns;
+        const int due = t->due_ns && now >= t->due_ns;
+        const int ready = t->signaled || due;
+        if (due) t->signaled = 1;
         if (ready && consume && t->autoclear) {
+            t->signaled = 0;
+            if (!due) {
+                ReleaseSRWLockExclusive(&t->lk);
+                return ready;
+            }
             if (t->period_ns > 0) {
                 const uint64_t elapsed = (uint64_t)now - (uint64_t)t->due_ns;
                 const uint64_t remaining = (uint64_t)t->period_ns - elapsed % (uint64_t)t->period_ns;
