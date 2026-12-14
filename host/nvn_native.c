@@ -37,6 +37,7 @@
 #include "../gpu/vk/compat/longshot_env.h"
 #endif
 uint64_t hos_hostcall(const char *name, void (*fn)(Ctx *, void *), void *user);   /* hos_hostcall.c */
+void hos_audio_device_poke(Ctx *c);   /* (nn_audio.c: the game's output-device check the host drives, from the frame limiter's site) */
 void hos_gpu_track(uint64_t guest, uint64_t size, int on);                          /* nvdrv.c */
 
 /* ---- calling convention: arguments from the guest registers ---- */
@@ -1306,6 +1307,7 @@ int hos_site_present_event_poll(Ctx *A64_NOESC c) {
    to its gameplay upscale; the renderer says where that does not hold, the row off included (gpu/vk/vk_replay.cpp
    skip_tail_wait: -1), and then the call is made as the game made it. */
 int hos_site_frame_limiter_wait(Ctx *A64_NOESC c) {
+    hos_audio_device_poke(c);   /* (longshot: the game's own output-device check, once a second, see nn_audio.c) */
     const nvn_sync *s = c->x[0] ? (const nvn_sync *)P(0) : NULL;
     if (s && s->fenced) {
         if (s->fenced == 1 && s->fence > rx_nvn_fence()) held_flush();   /* (as nvnSyncWait: a wait flushes what it waits for) */

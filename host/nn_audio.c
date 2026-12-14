@@ -18,6 +18,7 @@
    HOS_AUDIO_DEVICE=<n>: that waveOut device first; HOS_AUDIO_MUTE=1: the device fed silence (test runs; see output_frame);
    HOS_AUDIO_CHANNELS=2 or 6: the Speaker layout (system/audio:audio_output) Stereo or 5.1 for a run (see au_speakers). */
 #include "hos.h"
+#include "game_call.h"   /* (game_call: the host drives the game's own device check, see hos_audio_device_poke) */
 #include "../gpu/vk/vk_api.h"
 #include "background_pause.h"   /* (Pause in background: the mixer holds with the game) */
 #include <math.h>
@@ -2296,8 +2297,8 @@ HLE(_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleEPNS_2os11SystemEv
     RET(0);
 }
 HLE(_ZN2nn5audio18StartAudioRendererENS0_19AudioRendererHandleE) { renderer_running = 1; RET(0); }
-HLE(_ZN2nn5audio17StopAudioRendererENS0_19AudioRendererHandleE) { renderer_running = 0; }
-HLE(_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE) { renderer_running = 0; renderer_event = 0; dump_finish(); }
+HLE(_ZN2nn5audio17StopAudioRendererENS0_19AudioRendererHandleE) { renderer_running = 0; RET(0); }
+HLE(_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE) { renderer_running = 0; renderer_event = 0; dump_finish(); RET(0); }
 HLE(_ZN2nn5audio26RequestUpdateAudioRendererENS0_19AudioRendererHandleEPKNS0_19AudioRendererConfigE) {
     renderer_update(hos_now_ns);
     RET(0);
@@ -2346,9 +2347,56 @@ HLE(_ZN2nn5audio29InitializeAudioRendererConfigEPNS0_19AudioRendererConfigERKNS0
    and never opens a stream, its sound staying on the silent "AK Suspended" device. Signal it once as it is made, the
    way the console's manager does when a device is already present. */
 HLE(_ZN2nn5audio39AcquireAudioDeviceNotificationForOutputEPNS_2os11SystemEventE) {
-    hos_system_event_init(ARG(0), 1);
+    /* (kept signalled rather than signalled once: a one-shot signal the game's own device check does not get to see
+       - another wait can take it first - leaves the game with no output for ever, and it then keeps its sound on the
+       silent "AK Suspended" device. A signalled event makes that check run, the way the console's manager does when a
+       device is already present.) */
+    hos_system_event_init(ARG(0), 0);
     hos_system_event_signal(ARG(0));
-    hos_log("audio: output device notification acquired (signalled once), lr %#llx", (unsigned long long)c->x[30]);
+    hos_log("audio: output device notification acquired (kept signalled), lr %#llx", (unsigned long long)c->x[30]);
+    RET(0);   /* (an HLE body that sets no return leaves x0 as its own argument: the game read that as an error) */
+}
+
+/* (longshot) The game's own output-device check (0x813afa60), driven by the host from the frame limiter's site
+   (host/nvn_native.c hos_site_frame_limiter_wait, once a frame on the main thread's own context).
+
+   The check is what tells Wwise an output appeared: it polls the notification event, asks for the active output's name
+   again, and when that name differs from the one the device object kept when it was made (empty then: our device
+   manager was not ready), it memcpys the new name in and calls the device manager's virtual +0x18 - the notification
+   that makes Wwise leave the silent "AK Suspended" device and open a stream. In this build the game's own per-frame
+   audio job that carries the check never runs (the notification event and the device name are asked for once, at the
+   device object's making, and nothing after), so the sound engine never learns that an output is there.
+
+   Called here, the check finds the name it stored ("") different from the one our GetActiveAudioOutputDeviceName
+   HLE gives (put_device_name), and so makes its notification. x0 is a value the check only hands on as `this` to the
+   no-argument nn::os::GetSystemTick, so 0 is safe. game_call keeps every register of the frame site's context. */
+void hos_audio_device_poke(Ctx *c) {
+    /* (qword_7101BDBEC0's guest address: the ADRL at the device object's maker, 0x813afa10, decodes to it) */
+    const uint64_t guest_device_obj = 0x81BFBEC0ull;
+    static int64_t next_ns;
+    static int told;
+    const int64_t now = hos_now_ns();
+    if (now < next_ns) return;                   /* (once a second: the check is cheap and idempotent once the names match) */
+    next_ns = now + 1000000000LL;
+    const uint64_t *slot = (const uint64_t *)hos_guest_range(guest_device_obj, sizeof *slot);
+    const uint64_t obj = slot ? *slot : 0;
+    const unsigned char *p = obj ? (const unsigned char *)hos_guest_range(obj, 0x110) : NULL;
+    if (!p) {
+        if (told++ < 4) hos_log("audio: no device object to check yet (qword_7101BDBEC0 %#llx)", (unsigned long long)obj);
+        return;
+    }
+    if (p[0x10C] != 1) {
+        if (told++ < 4) hos_log("audio: the device object cannot be checked yet (+0x10C %u)", p[0x10C]);
+        return;
+    }
+    /* (x0 is a value the check only hands on as `this` to the no-argument GetSystemTick. x2 and x3 it passes down to the
+       device manager's virtual +0x18 unchanged, and that one reads them (a manager object in x2, a count in x3): given the
+       device object itself and the channel count again, the notification stays a legal call whenever the names differ.) */
+    uint64_t args[4] = {0, *(const uint32_t *)(p + 0x108), obj, *(const uint32_t *)(p + 0x108)}, ret = 0;
+    const int ran = game_call(c, 0x813afa60ull, 0, 4, args, &ret);
+    if (told++ < 8)
+        hos_log("audio: the host drove the device check (0x813afa60): ran %d, ret %llu, device %#llx, +0x108 %u, name \"%s\"",
+                ran, (unsigned long long)ret, (unsigned long long)obj, *(const uint32_t *)(p + 0x108), (const char *)(p + 8));
 }
 HLE(_ZN2nn5audio41GetActiveAudioDeviceChannelCountForOutputEv) {
     static int logged;
@@ -2365,7 +2413,11 @@ static const char *audio_device_name(void) {
     return au_speakers() > 2 ? "AudioTvOutput" : "AudioBuiltInSpeakerOutput";
 }
 static void put_device_name(uint64_t out) {
-    const char *name = audio_device_name();
+    /* The console's device manager is not ready when the game first asks, so the device object the game builds keeps
+       the empty name it reads then; the check that follows the notification above (TryWaitSystemEvent, then this name
+       again) sees the real name as a change once, and only that change tells Wwise an output appeared. */
+    static int asked;
+    const char *name = asked++ ? audio_device_name() : "";
     if (!out) return;
     memset(GP(out), 0, 256);
     memcpy(GP(out), name, strlen(name));
@@ -2381,7 +2433,13 @@ HLE(_ZN2nn5audio24GetActiveAudioDeviceNameEPNS0_15AudioDeviceNameE) {
     if (logged++ < 3)
         hos_log("audio: GetActiveAudioDeviceName -> %s, lr %#llx", audio_device_name(), (unsigned long long)c->x[30]);
 }
-HLE(_ZN2nn5audio30GetActiveAudioOutputDeviceNameEPNS0_15AudioDeviceNameE) { put_device_name(ARG(0)); }
+HLE(_ZN2nn5audio30GetActiveAudioOutputDeviceNameEPNS0_15AudioDeviceNameE) {
+    put_device_name(ARG(0));
+    static int logged;
+    if (logged++ < 4)
+        hos_log("audio: GetActiveAudioOutputDeviceName -> %s (the device check ran), lr %#llx",
+                audio_device_name(), (unsigned long long)c->x[30]);
+}
 /* ListAudioOutputDeviceName(AudioDeviceName* out, int count): the devices the manager lists, as `count` 256-byte
    names; returns how many were written. Wwise finds the device it was told about in this list, so it has to hold the
    active one (the names are the console's; an AudioDeviceName is char[256]). */
@@ -2403,7 +2461,13 @@ HLE(_ZN2nn5audio25ListAudioOutputDeviceNameEPNS0_15AudioDeviceNameEi) {
                 (unsigned long long)c->x[30]);
     RET(n);
 }
-HLE(_ZN2nn5audio26SetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameEf) {}
+/* SetAudioDeviceOutputVolume(AudioDeviceName const*, float): the console stores it; the mix gain is the host's
+   (audio_player_gain), so this only has to report success - an empty body left x0 as the name pointer, a failure. */
+HLE(_ZN2nn5audio26SetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameEf) {
+    static int logged;
+    if (logged++ < 3) hos_log("audio: SetAudioDeviceOutputVolume, lr %#llx", (unsigned long long)c->x[30]);
+    RET(0);
+}
 
 /* GetSampleByteSize(SampleFormat): PcmInt8 1, PcmInt16 2, PcmInt24 3, PcmInt32 4, PcmFloat 4 (ADPCM: no fixed size).
    The game steps through sample buffers by it: 0 kept the main thread looping (f_089d3588) while Great Sky Island
@@ -2728,6 +2792,7 @@ HLE(_ZN2nn5audio17CloseOutputStreamEPNS0_16OutputStreamTypeE) {
         put_handle(ARG(0), K_OSTREAM, 0xFFFFFF);
         hos_log("audio: OutputStream closed");
     }
+    RET(0);
 }
 HLE(_ZN2nn5audio17StartOutputStreamEPNS0_16OutputStreamTypeE) {
     OutStream *s = ostr_of(ARG(0));
