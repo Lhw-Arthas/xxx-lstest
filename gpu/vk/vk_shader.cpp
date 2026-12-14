@@ -34,6 +34,7 @@
 #include "vk_new.h"   // (NewNothrow)
 #include "settings/sim_turf.h"
 #include "shader_recompiler/backend/spirv/mma_layout.h"
+#include "shader_recompiler/backend/spirv/guest_page_fast32.h"
 #include "shader_recompiler/ir_opt/passes.h"
 #include "shader_recompiler/ir_opt/fragment_output_guard.h"
 #include "shader_recompiler/ir_opt/sim_turf_pool_pass.h"
@@ -1527,6 +1528,10 @@ uint64_t translator_stamp() {
     // lost it)
     const uint64_t translator = LONGSHOT_SHADER_STAMP;
     add(&translator, sizeof translator);
+    for (const auto& window : Shader::Backend::SPIRV::kGuestPageWindows) {
+        add(&window.base, sizeof window.base);
+        add(&window.bytes, sizeof window.bytes);
+    }
     const uint32_t depth = host->depth_minus_w() != 0;   // (d3zessete's PR 54: programs made in either depth mode are kept apart)
     add(&depth, sizeof depth);
     // (and a GPU's mesh shaders: a file of native task and mesh programs is no use to the compute fallback, nor its to one)

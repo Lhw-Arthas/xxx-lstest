@@ -68,13 +68,16 @@ int main() {
     // (the bytes outside)
     CHECK(page_table_outside(0x1000000000ull, 0x1004000000ull) == 0);
     CHECK(page_table_outside(0x2000000000ull, 0x2004000000ull) == 64 * MB);
+    const uint64_t video_pool = 0x7257f19200ull, video_pool_size = 12441600;
+    CHECK(page_table_outside(video_pool, video_pool + video_pool_size) == 0);
+    CHECK(page_table_index(video_pool) >= 0 && page_table_index(video_pool + video_pool_size - 1) >= 0);
     CHECK(page_table_outside(0x11ffff0000ull, 0x1200010000ull) == 64 * KB);
     CHECK(page_table_outside(0x0fffff0000ull, 0x1000010000ull) == 64 * KB);
     CHECK(page_table_outside(0x7fffff0000ull, 0x8000010000ull) == 64 * KB);
-    CHECK(page_table_outside(0, 512 * GB) == 488 * GB);
+    CHECK(page_table_outside(0, 512 * GB) == 440 * GB);
     CHECK(page_table_outside(0x2000000000ull, 0x2000000000ull) == 0 && page_table_outside(5, 4) == 0);
     const GuestPool in_a{0x1000000000ull, 0x1004000000ull}, across_a{0x11ffff0000ull, 0x1200010000ull},
-                    at_128{0x2000000000ull, 0x2004000000ull}, at_504{0x7a00000000ull, 0x7a00100000ull},
+                    at_128{0x2000000000ull, 0x2004000000ull}, at_440{0x6e00000000ull, 0x6e00100000ull},
                     in_b{0x7f00000000ull, 0x7f40000000ull}, across_b{0x7fffff0000ull, 0x8000010000ull};
     {
         PageTableCensus none;
@@ -83,13 +86,13 @@ int main() {
         std::printf("SUMMARY %s\n", none.summary("close").c_str());
     }
     PageTableCensus c;
-    std::vector<GuestPool> first{in_a, across_a, at_128, at_504, in_b, across_b};
+    std::vector<GuestPool> first{in_a, across_a, at_128, at_440, in_b, across_b};
     std::printf("REFRESH 1\n");
     out(c.refresh(first));
     std::printf("REFRESH 2\n");
     out(c.refresh(first));   // (the same pools: nothing new)
     CHECK(c.came == 4 && c.came_bytes == 64 * MB + 1 * MB + 128 * KB);
-    std::vector<GuestPool> second{in_a, across_a, at_504, in_b, across_b};
+    std::vector<GuestPool> second{in_a, across_a, at_440, in_b, across_b};
     for (uint64_t i = 0; i < 40; i++) second.push_back({0x3000000000ull + i * MB, 0x3000000000ull + (i + 1) * MB});
     std::printf("REFRESH 3\n");
     out(c.refresh(second));   // (128 GB's pool gone, 40 new ones: 26 named, the 30 reached)
@@ -264,15 +267,15 @@ WANT_FIRST = [
     "bytes that no bound buffer holds reads 0",
     "vk: page table: pool 0x2000000000..0x2004000000 (64.0 MB) is outside its windows: a pointer into it that no bound buffer "
     "holds reads 0",
-    "vk: page table: pool 0x7a00000000..0x7a00100000 (1.0 MB) is outside its windows: a pointer into it that no bound buffer "
+    "vk: page table: pool 0x6e00000000..0x6e00100000 (1.0 MB) is outside its windows: a pointer into it that no bound buffer "
     "holds reads 0",
     "vk: page table: pool 0x7fffff0000..0x8000010000 (128 KB) is partly outside its windows (64 KB of it): a pointer into those "
     "bytes that no bound buffer holds reads 0",
 ]
 WANT_THIRD = ["vk: page table: pool %#x..%#x (1.0 MB) is outside its windows: a pointer into it that no bound buffer holds reads 0"
               % (0x3000000000 + i * 2**20, 0x3000000000 + (i + 1) * 2**20) for i in range(26)]
-WANT_NONE = "vk: page table census (close): no pool outside its windows, 64-72 GB and 496-512 GB and 1024-1028 GB (2 pools in the table now)"
-WANT_SUMMARY = ("vk: page table census (close): 45 pools outside its windows, 64-72 GB and 496-512 GB and 1024-1028 GB, came into the pool table "
+WANT_NONE = "vk: page table census (close): no pool outside its windows, 64-72 GB and 448-512 GB and 1024-1028 GB (2 pools in the table now)"
+WANT_SUMMARY = ("vk: page table census (close): 45 pools outside its windows, 64-72 GB and 448-512 GB and 1024-1028 GB, came into the pool table "
                 "(the first 30 named above), 169.1 MB of them outside; at most 44 at once (105.1 MB), 44 now of 46 pools; between "
                 "0x11ffff0000 and 0x8000010000")
 
@@ -351,7 +354,7 @@ def main():
             else:
                 got = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60)
                 if got.returncode:
-                    fails.append("the fixture failed: " + got.stderr.strip())
+                    fails.append("the fixture failed (exit %d): %s%s" % (got.returncode, got.stdout.strip(), got.stderr.strip()))
                 else:
                     out = got.stdout.splitlines()
                     windows = [tuple(int(x) for x in line.split()[1:]) for line in out if line.startswith("WINDOW ")]

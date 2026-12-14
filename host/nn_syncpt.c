@@ -30,12 +30,23 @@ void hos_video_sync_cancel(uint64_t event);
 int hos_video_sync_waiting(uint64_t event);
 void imp__ZN2nn2os16ClearSystemEventEPNS0_15SystemEventTypeE(Ctx *c);
 HLE(_ZN2nn6syncpt3sdk21RequestSyncPointEventEPNS1_18SyncPointEventTypeERKNS1_15SyncPointHandleE) {
-    if (!hos_video_sync_defer(ARG(0), ARG(1) ? G64(ARG(1)) : 0)) hos_system_event_signal(ARG(0));
+    const uint64_t event = ARG(0), handle = ARG(1) ? G64(ARG(1)) : 0;
+    static uint32_t requests;
+    /* Sync-point events are manual-reset; a new fence request must not inherit the previous request's signal. */
+    imp__ZN2nn2os16ClearSystemEventEPNS0_15SystemEventTypeE(c);
+    const int deferred = hos_video_sync_defer(event, handle);
+    if (__atomic_add_fetch(&requests, 1, __ATOMIC_RELAXED) <= 32)
+        hos_log("video: sync request event %#llx handle %#llx -> %s", (unsigned long long)event,
+                (unsigned long long)handle, deferred ? "deferred" : "signal now");
+    if (!deferred) hos_system_event_signal(event);
     RET(0);
 }
 HLE(_ZN2nn6syncpt3sdk20CancelSyncPointEventEPNS1_18SyncPointEventTypeE) {
-    hos_video_sync_cancel(ARG(0));
-    imp__ZN2nn2os16ClearSystemEventEPNS0_15SystemEventTypeE(c);   /* (ARG(0): the same event) */
+    static uint32_t cancels;
+    const uint64_t event = ARG(0);
+    hos_video_sync_cancel(event);
+    imp__ZN2nn2os16ClearSystemEventEPNS0_15SystemEventTypeE(c);
+    if (__atomic_add_fetch(&cancels, 1, __ATOMIC_RELAXED) <= 32) hos_log("video: sync cancel event %#llx", (unsigned long long)event);
 }
 HLE(_ZN2nn6syncpt3sdk21TryWaitSyncPointEventEPKNS1_18SyncPointEventTypeE) { RET(!hos_video_sync_waiting(ARG(0))); }
 /* InitializeMultiWaitHolder(holder, SyncPointEventType*): as for a system event */

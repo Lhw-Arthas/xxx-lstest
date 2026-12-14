@@ -1,6 +1,6 @@
 // (longshot) Guest memory's page table, for the pointers shaders follow (vk_memory.cpp guest_pages_set), covers three windows,
 // as the shaders read it (spirv_emit_context.cpp kGuestPagesBase, kGuestPagesBase2, kGuestPagesBase3): 8 GB from 64 GB, where
-// the heap is, 16 GB from 496 GB, where the game's GPU allocator puts its storage buffers, and 4 GB from 1 TB, NVN's virtual
+// the heap is, 64 GB from 448 GB, where the game's GPU allocator puts its storage buffers, and 4 GB from 1 TB, NVN's virtual
 // pools, whose entries are written as their storage buffers are bound (page_table_cover). A load through a pointer into a pool
 // outside them that no bound buffer holds reads 0. Whether the game has such pools was never counted: the census logs each one
 // as it comes into the pool table (the first 30), and at close how many came, their bytes outside and where they lie, before
@@ -20,9 +20,9 @@ namespace mkwvk {
 struct PageWindow {
     uint64_t base, bytes, first;   // (first: the window's first entry in the table, after the windows before it)
 };
-inline constexpr PageWindow kPageWindows[] = {{0x1000000000ull, 8ull << 30, 0}, {0x7c00000000ull, 16ull << 30, (8ull << 30) >> 12},
-                                              {0x10000000000ull, 4ull << 30, ((8ull << 30) + (16ull << 30)) >> 12}};
-inline constexpr uint64_t kPageTableEntries = ((8ull << 30) + (16ull << 30) + (4ull << 30)) >> 12;   // (4 KB pages: a device address each)
+inline constexpr PageWindow kPageWindows[] = {{0x1000000000ull, 8ull << 30, 0}, {0x7000000000ull, 64ull << 30, (8ull << 30) >> 12},
+                                              {0x10000000000ull, 4ull << 30, ((8ull << 30) + (64ull << 30)) >> 12}};
+inline constexpr uint64_t kPageTableEntries = ((8ull << 30) + (64ull << 30) + (4ull << 30)) >> 12;   // (4 KB pages: a device address each)
 
 /// The bytes of [lo, hi) that no window covers
 inline uint64_t page_table_outside(uint64_t lo, uint64_t hi) {

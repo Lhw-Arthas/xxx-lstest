@@ -1279,8 +1279,25 @@ static void event_init(uint64_t key, int signaled, int clear_mode) {
     __atomic_store_n(&e->signaled, !!signaled, __ATOMIC_RELEASE);
 }
 
-/* Claiming a ready auto-clear event and polling from WaitAny use the same
-   operation. Manual events stay ready until an explicit clear. */
+static volatile uint64_t mw_event_trace_keys[64];
+static volatile uint32_t mw_event_trace_counts[64];
+static void mw_event_trace_watch(uint64_t key) {
+    if (!key) return;
+    for (int i = 0; i < 64; i++) {
+        uint64_t seen = __atomic_load_n(&mw_event_trace_keys[i], __ATOMIC_RELAXED);
+        if (seen == key) return;
+        if (!seen && __atomic_compare_exchange_n(&mw_event_trace_keys[i], &seen, key, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    }
+}
+static void mw_event_trace_signal(uint64_t key) {
+    for (int i = 0; i < 64; i++) {
+        if (__atomic_load_n(&mw_event_trace_keys[i], __ATOMIC_RELAXED) != key) continue;
+        if (__atomic_add_fetch(&mw_event_trace_counts[i], 1, __ATOMIC_RELAXED) <= 8)
+            hos_log("multiwait watched event signal: event=%#llx count=%u", (unsigned long long)key,
+                    __atomic_load_n(&mw_event_trace_counts[i], __ATOMIC_RELAXED));
+        return;
+    }
+}
 static int event_peek(Obj *e) {
     if (!__atomic_load_n(&e->signaled, __ATOMIC_SEQ_CST)) return 0;
     if (!e->autoclear) return 1;
@@ -1296,6 +1313,7 @@ static void event_signal(Obj *e) {
     HOS_CHAIN(HOS_CHAIN_SIGNAL, e->key);
     if (wake_lat_on()) __atomic_store_n(&e->sig_ns, hos_now_ns(), __ATOMIC_RELAXED);
     if (__atomic_exchange_n(&e->signaled, 1, __ATOMIC_SEQ_CST)) return;
+    mw_event_trace_signal(e->key);
     if (__atomic_load_n(&e->mwait, __ATOMIC_SEQ_CST)) {
         /* Register then recheck under lk pairs with publish then check mwait.
            Taking lk orders a notification after the waiter's atomic unlock and sleep. */
@@ -1623,7 +1641,13 @@ static void sema_release(Obj *s, int n) {
     const int64_t next = (int64_t)s->sem + n;
     const int limit = s->sem_max ? s->sem_max : INT32_MAX;
     __atomic_store_n(&s->sem, next > limit ? limit : (int)next, __ATOMIC_RELEASE);
+    const int value = s->sem;
     ReleaseSRWLockExclusive(&s->lk);
+    {
+        static uint32_t logged;
+        if (__atomic_add_fetch(&logged, 1, __ATOMIC_RELAXED) <= 64)
+            hos_log("multiwait semaphore release: target=%#llx count=%d", (unsigned long long)s->key, value);
+    }
     WakeAllConditionVariable(&s->cv);
     poke_multiwait(s);
 }
@@ -1854,13 +1878,38 @@ static void holder(Ctx *c, int what) {
     Obj *h = fresh(ARG(0), K_HOLDER);
     h->event = ARG(1);
     h->sem_max = what;   /* the kind of object watched (Obj fields reused: a holder has no semaphore) */
+    if (what == H_EVENT || what == H_SEMA) {
+        static uint32_t logged;
+        if (__atomic_add_fetch(&logged, 1, __ATOMIC_RELAXED) <= 64)
+            hos_log("multiwait holder: kind=%d holder=%#llx target=%#llx lr=%#llx", what,
+                    (unsigned long long)ARG(0), (unsigned long long)ARG(1), (unsigned long long)c->x[30]);
+    }
 }
 /* Ready now? Consumes an auto-clear event's signal, as the kernel does when a wait is satisfied by it. */
 /* (under mw_lock: lookups without the vcore checkpoint, obj_nockpt) */
-static int holder_ready(Obj *h) {
+static int holder_ready(Obj *h, int consume) {
     switch (h->sem_max) {
-    case H_EVENT: return event_peek(obj_nockpt(h->event, K_EVENT));
-    case H_TIMER: { Obj *t = obj_nockpt(h->event, K_TIMER); return t->due_ns && hos_now_ns() >= t->due_ns; }
+    case H_EVENT: {
+        Obj *e = obj_nockpt(h->event, K_EVENT);
+        return consume ? event_peek(e) : __atomic_load_n(&e->signaled, __ATOMIC_SEQ_CST);
+    }
+    case H_TIMER: {
+        Obj *t = obj_nockpt(h->event, K_TIMER);
+        AcquireSRWLockExclusive(&t->lk);
+        const int64_t now = hos_now_ns();
+        const int ready = t->due_ns && now >= t->due_ns;
+        if (ready && consume && t->autoclear) {
+            if (t->period_ns > 0) {
+                const uint64_t elapsed = (uint64_t)now - (uint64_t)t->due_ns;
+                const uint64_t remaining = (uint64_t)t->period_ns - elapsed % (uint64_t)t->period_ns;
+                t->due_ns = now > INT64_MAX - (int64_t)remaining ? 0 : now + (int64_t)remaining; /* unrepresentable deadline: disarm */
+            } else {
+                t->due_ns = 0;
+            }
+        }
+        ReleaseSRWLockExclusive(&t->lk);
+        return ready;
+    }
     case H_THREAD: return 0;   /* thread exit is not tracked as an object yet */
     case H_SEMA: { Obj *s = obj_nockpt(h->event, K_SEMA); return __atomic_load_n(&s->sem, __ATOMIC_ACQUIRE) > 0; }
     case H_QUEUE_NOT_EMPTY: { Obj *q = obj_nockpt(h->event, K_QUEUE); return __atomic_load_n(&q->qlen, __ATOMIC_ACQUIRE) > 0; }
@@ -1889,6 +1938,14 @@ HLE(_ZN2nn2os26GetMultiWaitHolderUserDataEPKNS0_19MultiWaitHolderTypeE) { RET(ob
 HLE(_ZN2nn2os23FinalizeMultiWaitHolderEPNS0_19MultiWaitHolderTypeE) { drop(ARG(0)); }
 HLE(_ZN2nn2os19LinkMultiWaitHolderEPNS0_13MultiWaitTypeEPNS0_19MultiWaitHolderTypeE) {
     Obj *mw = obj(ARG(0), K_MULTIWAIT), *h = obj(ARG(1), K_HOLDER);
+    {
+        static uint32_t logged;
+        if (__atomic_add_fetch(&logged, 1, __ATOMIC_RELAXED) <= 64)
+            hos_log("multiwait link: multi=%#llx holder=%#llx target=%#llx kind=%d lr=%#llx",
+                    (unsigned long long)ARG(0), (unsigned long long)ARG(1), (unsigned long long)h->event,
+                    h->sem_max, (unsigned long long)c->x[30]);
+    }
+    if (h->sem_max == H_EVENT) mw_event_trace_watch(h->event);
     AcquireSRWLockExclusive(&mw_lock);
     if (mw->nlinks == mw->caplinks) {
         mw->caplinks = mw->caplinks ? mw->caplinks * 2 : 8;
@@ -1929,7 +1986,7 @@ static uint64_t wait_any(uint64_t multiwait, int64_t timeout_ns) {
     for (;;) {
         int64_t wake = deadline ? deadline : INT64_MAX;
         for (int i = 0; i < mw->nlinks && !found; i++) {
-            if (holder_ready(mw->links[i])) found = mw->links[i]->key, found_watch = holder_watch(mw->links[i]);
+            if (holder_ready(mw->links[i], 1)) found = mw->links[i]->key, found_watch = holder_watch(mw->links[i]);
             else if (mw->links[i]->sem_max == H_TIMER) {
                 const int64_t due = obj_nockpt(mw->links[i]->event, K_TIMER)->due_ns;
                 if (due && due < wake) wake = due;
@@ -1940,12 +1997,29 @@ static uint64_t wait_any(uint64_t multiwait, int64_t timeout_ns) {
         if (timeout_ns == 0 || (timeout_ns > 0 && now >= deadline)) break;
         if (!stuck_logged && now - wait_start > 3000000000LL) {
             stuck_logged = 1;
+            const int total_links = mw->nlinks;
+            const int nlinks = total_links < 8 ? total_links : 8;
+            int kind[8], ready[8];
+            uint32_t guest_count[8];
+            uint64_t target[8], user[8];
+            for (int i = 0; i < nlinks; i++) {
+                Obj *h = mw->links[i];
+                kind[i] = h->sem_max;
+                target[i] = h->event;
+                ready[i] = holder_ready(h, 0);
+                guest_count[i] = 0;
+                user[i] = (uint64_t)h->period_ns;
+            }
+            ReleaseSRWLockExclusive(&mw_lock);
+            for (int i = 0; i < nlinks; i++)
+                if (kind[i] == H_SEMA) guest_count[i] = G32(target[i] + 0x20);
             Ctx *gc = hos_ctx();
-            hos_log("STUCK WaitAny: thread=%s mw=%#llx nlinks=%d first_kind=%d first_target=%#llx lr=%#llx",
-                    hos_thread_name(hos_self()), (unsigned long long)multiwait, mw->nlinks,
-                    mw->nlinks > 0 ? mw->links[0]->sem_max : -1,
-                    (unsigned long long)(mw->nlinks > 0 ? mw->links[0]->event : 0),
-                    (unsigned long long)(gc ? gc->x[30] : 0));
+            hos_log("STUCK WaitAny: thread=%s mw=%#llx nlinks=%d lr=%#llx", hos_thread_name(hos_self()),
+                    (unsigned long long)multiwait, total_links, (unsigned long long)(gc ? gc->x[30] : 0));
+            for (int i = 0; i < nlinks; i++)
+                hos_log("STUCK WaitAny link %d: kind=%d target=%#llx ready=%d guest_count=%u user=%#llx", i, kind[i],
+                        (unsigned long long)target[i], ready[i], guest_count[i], (unsigned long long)user[i]);
+            AcquireSRWLockExclusive(&mw_lock);
         }
         const int64_t left = wake - now;
         hos_cv_sleep(&mw_cv, &mw_lock, left < 1000000 ? 1 : left < 5000000 ? (DWORD)((left + 999999) / 1000000) : 5);

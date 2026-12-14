@@ -56,7 +56,7 @@ static void ReleaseSRWLockExclusive(SRWLOCK *l) { lock_depth--; if ((void *)l ==
 static void WakeAllConditionVariable(CONDITION_VARIABLE *cv) { (void)cv; wakes++; }
 typedef struct Obj {
     uint64_t key, event; int sem_max, kind; struct Obj **links; int nlinks, caplinks; struct Obj *mw;
-    int64_t due_ns, sig_ns; int sem, qlen, qcap, signaled, autoclear, mwait; SRWLOCK lk; CONDITION_VARIABLE cv;
+    int64_t due_ns, period_ns, sig_ns; int sem, qlen, qcap, signaled, autoclear, mwait; SRWLOCK lk; CONDITION_VARIABLE cv;
 } Obj;
 typedef unsigned long DWORD;
 #define INFINITE 0xFFFFFFFFu
@@ -97,7 +97,13 @@ static Obj *obj_nockpt(uint64_t key, int kind) {   /* (no checkpoint: not a sche
 }
 static void spin_until_set(Obj *o, volatile int *flag) { (void)o; (void)flag; if (lock_depth) sched_locked++; }
 static int wait_until(Obj *o, int64_t deadline) { (void)o; (void)deadline; if (lock_depth) sched_locked++; return 0; }
-typedef struct { uint64_t x[8]; } Ctx;
+typedef struct { uint64_t x[32]; } Ctx;
+static void hos_log(const char *, ...) {}
+static void mw_event_trace_watch(uint64_t) {}
+static uint32_t G32(uint64_t) { return 0; }
+static Ctx *hos_ctx(void) { return nullptr; }
+static void *hos_self(void) { return nullptr; }
+static const char *hos_thread_name(void *) { return "fixture"; }
 #define ARG(i) (c->x[i])
 #define HLE(name) static void name(Ctx *c)
 static SRWLOCK mw_lock = SRWLOCK_INIT;
@@ -264,10 +270,21 @@ def main():
                 defs.setdefault(m.group(1), []).append(block(code[m.start():], m.group(0)))   # (this one, not the first alike)
         # (wait_any's own mw_lock region: no call but its one sleep, which lets mw_lock go (the fixture checks that))
         wa = "\n".join(defs.get("wait_any", []))
-        region = wa[wa.find("AcquireSRWLockExclusive(&mw_lock)"):wa.rfind("ReleaseSRWLockExclusive(&mw_lock)")]
-        if not region:
+        acquire, release = "AcquireSRWLockExclusive(&mw_lock)", "ReleaseSRWLockExclusive(&mw_lock)"
+        regions, pos = [], 0
+        while True:
+            start = wa.find(acquire, pos)
+            if start < 0:
+                break
+            end = wa.find(release, start + len(acquire))
+            if end < 0:
+                break
+            regions.append(wa[start:end])
+            pos = end + len(release)
+        if not regions:
             return ["wait_any (its mw_lock region was not found)"]
-        rest = re.sub(r"\bhos_cv_sleep\s*\(\s*&mw_cv\s*,\s*&mw_lock\s*,", "SLEEP_LETS_MW_LOCK_GO(", region, count=1)
+        rest = re.sub(r"\bhos_cv_sleep\s*\(\s*&mw_cv\s*,\s*&mw_lock\s*,", "SLEEP_LETS_MW_LOCK_GO(",
+                      "\n".join(regions), count=1)
         bad, seen, todo = [], set(), [("wait_any's mw_lock region", rest), ("holder_ready", None)]
         while todo:
             name, body = todo.pop()
@@ -350,8 +367,8 @@ def main():
                  "static Obj *obj_nockpt(uint64_t key, int kind) { (*lookup_hook)();"),
                 ("a call through an array element in obj_nockpt", "static Obj *obj_nockpt(uint64_t key, int kind) {",
                  "static Obj *obj_nockpt(uint64_t key, int kind) { lookup_observers[0]();"),
-                ("event_wait back in the scan", "return event_peek(obj_nockpt(h->event, K_EVENT));",
-                 "return event_wait(obj_nockpt(h->event, K_EVENT), 0, 1);"),
+                ("event_wait back in the scan", "return consume ? event_peek(e) : __atomic_load_n(&e->signaled, __ATOMIC_SEQ_CST);",
+                 "return event_wait(e, 0, 1);"),
                 ("a checkpoint in event_peek", "static int event_peek(Obj *e) {",
                  "static int event_peek(Obj *e) { hos_vcore_checkpoint();"),
                 ("a periodic checkpoint in WaitAny's holder loop", "for (int i = 0; i < mw->nlinks && !found; i++) {",

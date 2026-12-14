@@ -1119,10 +1119,9 @@ void EmitContext::DefineWriteStorageCasLoopFunction(const Info& info) {
 // (longshot) The page table of guest memory for pointers no bound buffer holds: 4 KB pages from this base, a device address each
 constexpr unsigned long long kGuestPagesBase = 0x1000000000ull;
 constexpr unsigned long long kGuestPagesBytes = 8ull << 30;
-// (a second window, its entries after the first's: the pools the game's GPU allocator puts below 512 GB, where its storage
-// buffers are. Pointers there read 0 with the first alone. 16 GB from 496 GB: the pool census saw some at 506 GB)
-constexpr unsigned long long kGuestPagesBase2 = 0x7c00000000ull;
-constexpr unsigned long long kGuestPagesBytes2 = 16ull << 30;
+// (a second window, its entries after the first's: the game's GPU allocator uses 448-512 GB, including the video pool at 456 GB)
+constexpr unsigned long long kGuestPagesBase2 = 0x7000000000ull;
+constexpr unsigned long long kGuestPagesBytes2 = 64ull << 30;
 // (and a third, after the second's: NVN's virtual pools from 1 TB (nvn_native.c VBASE), their entries the memory behind each
 // virtual page, written where a storage buffer there is bound (vk_memory.cpp memory_table_cover))
 constexpr unsigned long long kGuestPagesBase3 = 0x10000000000ull;

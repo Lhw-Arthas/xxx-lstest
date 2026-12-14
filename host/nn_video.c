@@ -957,8 +957,9 @@ static void dec_acquire(Ctx *c) {
         const int idle = !d->eos && !d->phead && !d->worker_busy;   /* (nothing will come into this buffer: its sync is not reached) */
         if (idle && ARG(1))
             G64(ARG(1)) = SYNC_IDLE_TAG | ((uint64_t)InterlockedCompareExchange64(&submissions, 0, 0) & SYNC_IDLE_MASK);
-        if (video_log()) hos_log("video: acquire %lld: nothing decoded%s, buffer %d again", (long long)d->acquires,
-                                 d->eos ? " (the end)" : idle ? " (idle: its sync not reached)" : "", slot);
+        if (video_log()) hos_log("video: acquire %lld: nothing decoded%s, buffer %d again (sync %#llx)", (long long)d->acquires,
+                                 d->eos ? " (the end)" : idle ? " (idle: its sync not reached)" : "", slot,
+                                 (unsigned long long)(ARG(1) ? G64(ARG(1)) : 0));
         else if (d->acquires == 1 && !d->eos)   /* (the start: the frame shows the buffer as it was, black since the pool's fill) */
             hos_log("video: the first buffer went out before the first picture was decoded (shown black)");
         input_room(d);   /* (longshot: the pending ones were decoded on) */
@@ -1083,10 +1084,11 @@ static void dec_acquire(Ctx *c) {
                     sum += p->nv12[(size_t)y * p->w + x];
                     for (int k = 0; k < 3 && p->rgba; k++) rgb[k] += p->rgba[((size_t)y * p->w + x) * 4 + k];
                 }
-            hos_log("video: acquire %lld: %dx%d pts %lld%s into buffer %d (mean Y %llu, RGB %llu %llu %llu)",
+            hos_log("video: acquire %lld: %dx%d pts %lld%s into buffer %d (sync %#llx, mean Y %llu, RGB %llu %llu %llu)",
                     (long long)d->acquires, p->w, p->h, (long long)p->pts, p->last ? " (last)" : "", slot,
-                    (unsigned long long)(n ? sum / n : 0), (unsigned long long)(n ? rgb[0] / n : 0),
-                    (unsigned long long)(n ? rgb[1] / n : 0), (unsigned long long)(n ? rgb[2] / n : 0));
+                    (unsigned long long)(ARG(1) ? G64(ARG(1)) : 0), (unsigned long long)(n ? sum / n : 0),
+                    (unsigned long long)(n ? rgb[0] / n : 0), (unsigned long long)(n ? rgb[1] / n : 0),
+                    (unsigned long long)(n ? rgb[2] / n : 0));
         }
         picture_free(&d->last_picture);
         if (!p->last) d->last_picture = *p;
