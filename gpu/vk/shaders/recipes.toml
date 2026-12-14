@@ -69,6 +69,7 @@ builtin = [
     { name = "model_frag", source = "model.frag", target = "vulkan1.2" },
     { name = "model_vert", source = "model.vert", target = "vulkan1.2" },
     { name = "movie_upscale_comp", source = "movie_upscale.comp", target = "vulkan1.3" },
+    { name = "xc3_sdr_composite_comp", source = "xc3_sdr_composite.comp", target = "vulkan1.3" },
     { name = "paint_frag", source = "paint.frag", target = "vulkan1.2" },
     { name = "paint_gradient_frag", source = "paint_gradient.frag", target = "vulkan1.2" },
     { name = "paint_vert", source = "paint.vert", target = "vulkan1.2" },

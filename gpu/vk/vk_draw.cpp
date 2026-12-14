@@ -111,6 +111,8 @@
 #include "shaders/history_blend_comp_spv.h"
 #include "shaders/fixed_share_upscale_comp_spv.h"
 #include "shaders/movie_upscale_comp_spv.h"
+#include "shaders/xc3_sdr_composite_comp_spv.h"
+#include "xc3_sdr_tonemap.h"
 #include "shader_recompiler/backend/spirv/mma_layout.h"
 namespace Shader::Optimization {   // (collect_shader_info_pass.cpp: RX_VK_GP_TABLE=2's programs left unchecked)
 extern std::atomic<uint32_t> g_table_check_unchecked;
@@ -1545,12 +1547,63 @@ bool pcache_drop_stale() {
     return dropped;
 }
 static bool movie_upscale_prewarm();
+static bool xc3_sdr_composite(VkCommandBuffer cmd, Texture* src, Texture* dst);
 
 static VkPipeline movie_upscale_pipe = VK_NULL_HANDLE;
 static VkPipelineLayout movie_upscale_layout = VK_NULL_HANDLE;
 static VkSampler movie_upscale_linear = VK_NULL_HANDLE;
 static bool movie_upscale_tried = false;
 static bool movie_upscale_made = false;
+static VkPipeline xc3_sdr_composite_pipe = VK_NULL_HANDLE;
+static VkPipelineLayout xc3_sdr_composite_layout = VK_NULL_HANDLE;
+static VkDescriptorSetLayout xc3_sdr_composite_set = VK_NULL_HANDLE;
+static VkSampler xc3_sdr_composite_linear = VK_NULL_HANDLE;
+static bool xc3_sdr_composite_tried = false;
+static bool xc3_sdr_composite_made = false;
+
+static bool xc3_sdr_composite_init() {
+    if (xc3_sdr_composite_tried) return xc3_sdr_composite_made;
+    xc3_sdr_composite_tried = true;
+    VkDescriptorSetLayoutBinding bind[2] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+                                            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+    VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+    li.bindingCount = 2, li.pBindings = bind;
+    if (vkCreateDescriptorSetLayout(dev.device, &li, nullptr, &xc3_sdr_composite_set) != VK_SUCCESS) return false;
+    const VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
+    VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pi.setLayoutCount = 1, pi.pSetLayouts = &xc3_sdr_composite_set, pi.pushConstantRangeCount = 1, pi.pPushConstantRanges = &pr;
+    if (vkCreatePipelineLayout(dev.device, &pi, nullptr, &xc3_sdr_composite_layout) != VK_SUCCESS) return false;
+    VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    const auto spv = BUILTIN_SPV(XC3_SDR_COMPOSITE_COMP_SPV);
+    mi.codeSize = spv.size, mi.pCode = spv.code;
+    VkShaderModule m{};
+    {
+        IntelDriverGate gate;
+        if (extern_guarded_shader_module(&mi, &m) != VK_SUCCESS) m = VK_NULL_HANDLE;
+    }
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, "main", nullptr};
+    ci.layout = xc3_sdr_composite_layout;
+    if (!m || texture_compute_pipeline(ci, xc3_sdr_composite_pipe) != VK_SUCCESS) xc3_sdr_composite_pipe = VK_NULL_HANDLE;
+    if (m) vkDestroyShaderModule(dev.device, m, nullptr);
+    VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+    si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    si.maxLod = 0.25f;
+    if (!xc3_sdr_composite_pipe || vkCreateSampler(dev.device, &si, nullptr, &xc3_sdr_composite_linear) != VK_SUCCESS) {
+        if (xc3_sdr_composite_pipe) vkDestroyPipeline(dev.device, xc3_sdr_composite_pipe, nullptr);
+        if (xc3_sdr_composite_layout) vkDestroyPipelineLayout(dev.device, xc3_sdr_composite_layout, nullptr);
+        if (xc3_sdr_composite_set) vkDestroyDescriptorSetLayout(dev.device, xc3_sdr_composite_set, nullptr);
+        xc3_sdr_composite_pipe = VK_NULL_HANDLE;
+        xc3_sdr_composite_layout = VK_NULL_HANDLE;
+        xc3_sdr_composite_set = VK_NULL_HANDLE;
+        xc3_sdr_composite_linear = VK_NULL_HANDLE;
+        return false;
+    }
+    xc3_sdr_composite_made = true;
+    return true;
+}
 
 static bool movie_upscale_init() {
     if (movie_upscale_tried) return movie_upscale_made;
@@ -12483,38 +12536,36 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         g_xc3_blit_frame = texture_frame_no();
         Texture* src = g_xc3_scene_tex;
         Texture* dst = at.color[0];
+        static std::atomic<bool> logged_xc3_blit{false};
+        if (!logged_xc3_blit.exchange(true, std::memory_order_relaxed)) {
+            const nvn_blend_st& blend = s.blend[0];
+            logf("vk: XC3 upscale blit: frame %llu src %#llx %ux%u fmt %d layout %d usage %#x -> dst %#llx %ux%u fmt %d layout %d usage %#x; target %ux%u fmt %d blend_en %#x blend0 %u/%u/%u masks %#x; next draw count %d indexed %d instances %d topo %d vp %.0f %.0f %.0f %.0f sc %d %d %d %d",
+                 (unsigned long long)texture_frame_no(), (unsigned long long)src->gpu, src->width, src->height, (int)src->format,
+                 (int)src->layout, (unsigned)src->usage, (unsigned long long)dst->gpu, dst->width, dst->height, (int)dst->format,
+                 (int)dst->layout, (unsigned)dst->usage, at.width, at.height, (int)at.color_format[0], (unsigned)s.color.blend_en,
+                 (unsigned)blend.src_rgb, (unsigned)blend.dst_rgb, (unsigned)blend.eq_rgb, (unsigned)s.chmask.mask, d.count,
+                 (int)d.indexed, d.instances, (int)topo, s.viewport[0][0], s.viewport[0][1], s.viewport[0][2], s.viewport[0][3],
+                 s.scissor[0], s.scissor[1], s.scissor[2], s.scissor[3]);
+        }
         end_pass(cmd);
-        VkImageMemoryBarrier b[2]{};
-        b[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        b[0].oldLayout = src->layout;
-        b[0].newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        b[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
-        b[0].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        b[0].image = src->image;
-        b[0].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        b[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        b[1].oldLayout = dst->layout;
-        b[1].newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        b[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
-        b[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        b[1].image = dst->image;
-        b[1].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         full_barrier(cmd, "xc3_blit_pre");
-        VkImageBlit reg{};
-        reg.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        reg.srcOffsets[1] = {(int32_t)src->width, (int32_t)src->height, 1};
-        reg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        reg.dstOffsets[1] = {(int32_t)dst->width, (int32_t)dst->height, 1};
-        vkCmdBlitImage(cmd, src->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg, VK_FILTER_LINEAR);
-        b[0].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        b[0].newLayout = src->layout;
-        b[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        b[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        b[1].oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        b[1].newLayout = dst->layout;
-        b[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        b[1].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+        const bool sdr_composited = xc3_sdr_composite(cmd, src, dst);
+        if (!sdr_composited) {
+            VkImageBlit reg{};
+            reg.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            reg.srcOffsets[1] = {(int32_t)src->width, (int32_t)src->height, 1};
+            reg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            reg.dstOffsets[1] = {(int32_t)dst->width, (int32_t)dst->height, 1};
+            vkCmdBlitImage(cmd, src->image, VK_IMAGE_LAYOUT_GENERAL, dst->image, VK_IMAGE_LAYOUT_GENERAL, 1, &reg, VK_FILTER_LINEAR);
+        } else {
+            static std::atomic<bool> logged_xc3_sdr{false};
+            if (!logged_xc3_sdr.exchange(true, std::memory_order_relaxed))
+                logf("vk: XC3 SDR composite: ACES shoulder + sRGB encoding, %ux%u fmt %d -> %ux%u fmt %d",
+                     src->width, src->height, (int)src->format, dst->width, dst->height, (int)dst->format);
+        }
         full_barrier(cmd, "xc3_blit_post");
+        texture_written(dst, sdr_composited ? "XC3 SDR tone-map composite" : "XC3 scene upscale blit fallback");
+        begin_pass(cmd, at);
     }
     if (pl != cb.pipeline) {
         FINE_SCOPE(FT_BINDPL);
@@ -12959,6 +13010,35 @@ bool movie_upscale(VkCommandBuffer cmd, uint32_t in_handle, uint32_t out_handle,
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 2, w);
     vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, size);
+    vkCmdDispatch(cmd, (size[0] + 7) / 8, (size[1] + 7) / 8, 1);
+    descriptors_disturbed();
+    return true;
+}
+
+static bool xc3_sdr_composite(VkCommandBuffer cmd, Texture* src, Texture* dst) {
+    if (!src || !dst || src == dst || src->image == dst->image || src->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+        dst->format != VK_FORMAT_R8G8B8A8_UNORM || src->type != VK_IMAGE_TYPE_2D || dst->type != VK_IMAGE_TYPE_2D ||
+        src->depth != 1 || dst->depth != 1 || src->layers != 1 || dst->layers != 1 || src->levels != 1 || dst->levels != 1 ||
+        src->skip || dst->skip || src->samples != VK_SAMPLE_COUNT_1_BIT || dst->samples != VK_SAMPLE_COUNT_1_BIT ||
+        !(src->usage & VK_IMAGE_USAGE_SAMPLED_BIT) || !(dst->usage & VK_IMAGE_USAGE_STORAGE_BIT) || !dst->width || !dst->height ||
+        !dev.push_descriptor || !vkCmdPushDescriptorSetKHR || !xc3_sdr_composite_init())
+        return false;
+    const VkImageView input = texture_level0_view(src, src->format, VK_IMAGE_USAGE_SAMPLED_BIT);
+    const VkImageView output = texture_level0_view(dst, dst->format, VK_IMAGE_USAGE_STORAGE_BIT);
+    if (!input || !output) return false;
+    const VkDescriptorImageInfo infos[2] = {{xc3_sdr_composite_linear, input, VK_IMAGE_LAYOUT_GENERAL},
+                                            {VK_NULL_HANDLE, output, VK_IMAGE_LAYOUT_GENERAL}};
+    VkWriteDescriptorSet writes[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+    for (uint32_t i = 0; i < 2; i++) {
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = i == 0 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[i].pImageInfo = &infos[i];
+    }
+    const uint32_t size[2] = {dst->width, dst->height};
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, xc3_sdr_composite_pipe);
+    vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, xc3_sdr_composite_layout, 0, 2, writes);
+    vkCmdPushConstants(cmd, xc3_sdr_composite_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof size, size);
     vkCmdDispatch(cmd, (size[0] + 7) / 8, (size[1] + 7) / 8, 1);
     descriptors_disturbed();
     return true;
