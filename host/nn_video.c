@@ -224,9 +224,9 @@ HLE(_ZN2nn5movie8FinalizeEv) {
     InterlockedExchange(&movie_initialized, 0);
 }
 
-/* nn::movie::IsInitialized() -> bool */
+/* nn::movie::IsInitialized() -> Result */
 HLE(_ZN2nn5movie13IsInitializedEv) {
-    RET(InterlockedCompareExchange(&movie_initialized, 0, 0) != 0 ? 1 : 0);
+    RET(InterlockedCompareExchange(&movie_initialized, 0, 0) != 0 ? 0 : 0x3EB00);
 }
 
 /* ---- image pools ---- */
