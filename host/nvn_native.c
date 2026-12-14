@@ -3237,6 +3237,9 @@ void nvn_output_preview_poll(Ctx *c) {
 }
 
 NV(nvnQueuePresentTexture) {
+    /* (The engine's frame.limiterWait site is not present in this run's log; nvnQueuePresentTexture is an observed,
+       once-per-present host entry and is the reliable fallback for driving the device check.) */
+    hos_audio_device_poke(c);
     nvn_win *o = (nvn_win *)P(1);
     const int i = I(2);
     if (i < 0 || i >= o->ntex) die("present of window texture %d", i);

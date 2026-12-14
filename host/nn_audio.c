@@ -2342,11 +2342,23 @@ HLE(_ZN2nn5audio29InitializeAudioRendererConfigEPNS0_19AudioRendererConfigERKNS0
 
 /* The output device: one device, "MainAudioOut", stereo or 5.1 as the PC's default output (au_speakers).
    AudioDeviceName is char[256]. */
+/* The constructor keeps its device object in X19 across the Acquire call; retain it here as a verified fallback in
+   case the game's global slot is zero when the host's present callback next runs. */
+static volatile uint64_t au_device_obj_shadow;
 /* AcquireAudioDeviceNotificationForOutput(SystemEvent*): the event the device manager would signal when the set of
    output devices changes. It is also how the game learns that an output is there at all: left unsignalled, XC3 waits
    and never opens a stream, its sound staying on the silent "AK Suspended" device. Signal it once as it is made, the
    way the console's manager does when a device is already present. */
 HLE(_ZN2nn5audio39AcquireAudioDeviceNotificationForOutputEPNS_2os11SystemEventE) {
+    /* (The device constructor holds its allocated object in callee-saved X19 through this imported call.) */
+    const uint64_t obj = c->x[19];
+    if (obj && hos_guest_range(obj, 0x110)) {
+        __atomic_store_n(&au_device_obj_shadow, obj, __ATOMIC_RELEASE);
+        hos_log("audio: captured device object %#llx from constructor (vptr %#llx, notification %#llx)",
+                (unsigned long long)obj, (unsigned long long)G64(obj), (unsigned long long)ARG(0));
+    } else {
+        hos_log("audio: device constructor supplied invalid X19 %#llx", (unsigned long long)obj);
+    }
     /* (kept signalled rather than signalled once: a one-shot signal the game's own device check does not get to see
        - another wait can take it first - leaves the game with no output for ever, and it then keeps its sound on the
        silent "AK Suspended" device. A signalled event makes that check run, the way the console's manager does when a
@@ -2357,46 +2369,47 @@ HLE(_ZN2nn5audio39AcquireAudioDeviceNotificationForOutputEPNS_2os11SystemEventE)
     RET(0);   /* (an HLE body that sets no return leaves x0 as its own argument: the game read that as an error) */
 }
 
-/* (longshot) The game's own output-device check (0x813afa60), driven by the host from the frame limiter's site
-   (host/nvn_native.c hos_site_frame_limiter_wait, once a frame on the main thread's own context).
-
-   The check is what tells Wwise an output appeared: it polls the notification event, asks for the active output's name
-   again, and when that name differs from the one the device object kept when it was made (empty then: our device
-   manager was not ready), it memcpys the new name in and calls the device manager's virtual +0x18 - the notification
-   that makes Wwise leave the silent "AK Suspended" device and open a stream. In this build the game's own per-frame
-   audio job that carries the check never runs (the notification event and the device name are asked for once, at the
-   device object's making, and nothing after), so the sound engine never learns that an output is there.
-
-   Called here, the check finds the name it stored ("") different from the one our GetActiveAudioOutputDeviceName
-   HLE gives (put_device_name), and so makes its notification. x0 is a value the check only hands on as `this` to the
-   no-argument nn::os::GetSystemTick, so 0 is safe. game_call keeps every register of the frame site's context. */
+/* (longshot) The game's output-device state probe. The previous run showed the global object slot as zero even after
+   AcquireAudioDeviceNotificationForOutput; this probe uses the constructor's captured X19 only as a fallback and logs
+   whether the object remains valid. It deliberately does not call the device-change method until its caller registers
+   (x2/x3) have been identified. */
 void hos_audio_device_poke(Ctx *c) {
     /* (qword_7101BDBEC0's guest address: the ADRL at the device object's maker, 0x813afa10, decodes to it) */
     const uint64_t guest_device_obj = 0x81BFBEC0ull;
-    static int64_t next_ns;
-    static int told;
+    static int64_t next_log_ns;
+    static uint64_t last_live_obj;
     const int64_t now = hos_now_ns();
-    if (now < next_ns) return;                   /* (once a second: the check is cheap and idempotent once the names match) */
-    next_ns = now + 1000000000LL;
+    const int log_due = now >= next_log_ns;
+    if (log_due) next_log_ns = now + 1000000000LL; /* inspect every present; only rate-limit diagnostic lines */
     const uint64_t *slot = (const uint64_t *)hos_guest_range(guest_device_obj, sizeof *slot);
-    const uint64_t obj = slot ? *slot : 0;
+    uint64_t obj = slot ? *slot : 0;
+    const uint64_t shadow = __atomic_load_n(&au_device_obj_shadow, __ATOMIC_ACQUIRE);
+    if (!obj) obj = shadow;
     const unsigned char *p = obj ? (const unsigned char *)hos_guest_range(obj, 0x110) : NULL;
     if (!p) {
-        if (told++ < 4) hos_log("audio: no device object to check yet (qword_7101BDBEC0 %#llx)", (unsigned long long)obj);
+        if (log_due) hos_log("audio: no valid device object yet (global %#llx, constructor X19 %#llx)",
+                             (unsigned long long)(slot ? *slot : 0), (unsigned long long)shadow);
+        return;
+    }
+    const uint64_t vptr = *(const uint64_t *)p;
+    if (vptr != 0x81AE0FA8ull) {
+        if (log_due) hos_log("audio: device candidate %#llx has unexpected vptr %#llx (+0x10C %u, global %#llx)",
+                             (unsigned long long)obj, (unsigned long long)vptr, p[0x10C],
+                             (unsigned long long)(slot ? *slot : 0));
         return;
     }
     if (p[0x10C] != 1) {
-        if (told++ < 4) hos_log("audio: the device object cannot be checked yet (+0x10C %u)", p[0x10C]);
+        if (log_due) hos_log("audio: constructor device %#llx still initializing (+0x10C %u, global %#llx)",
+                             (unsigned long long)obj, p[0x10C], (unsigned long long)(slot ? *slot : 0));
         return;
     }
-    /* (x0 is a value the check only hands on as `this` to the no-argument GetSystemTick. x2 and x3 it passes down to the
-       device manager's virtual +0x18 unchanged, and that one reads them (a manager object in x2, a count in x3): given the
-       device object itself and the channel count again, the notification stays a legal call whenever the names differ.) */
-    uint64_t args[4] = {0, *(const uint32_t *)(p + 0x108), obj, *(const uint32_t *)(p + 0x108)}, ret = 0;
-    const int ran = game_call(c, 0x813afa60ull, 0, 4, args, &ret);
-    if (told++ < 8)
-        hos_log("audio: the host drove the device check (0x813afa60): ran %d, ret %llu, device %#llx, +0x108 %u, name \"%s\"",
-                ran, (unsigned long long)ret, (unsigned long long)obj, *(const uint32_t *)(p + 0x108), (const char *)(p + 8));
+    if (obj != last_live_obj) {
+        last_live_obj = obj;
+        hos_log("audio: observed live output device (probe only): object %#llx, vptr %#llx, +0x108 %u, name \"%s\", global %#llx",
+                (unsigned long long)obj, (unsigned long long)vptr, *(const uint32_t *)(p + 0x108),
+                (const char *)(p + 8), (unsigned long long)(slot ? *slot : 0));
+    }
+    (void)c;
 }
 HLE(_ZN2nn5audio41GetActiveAudioDeviceChannelCountForOutputEv) {
     static int logged;
@@ -2694,8 +2707,8 @@ static void ostr_pull(void *user, uint8_t *out, int len) {
     if (s->used && s->ring && s->count) {
         took = frames < (int)s->count ? frames : (int)s->count;
         for (int i = 0; i < took; i++) {
-            memcpy(out + (size_t)i * bytes, s->ring + (size_t)s->wr * s->ch, (size_t)bytes);
-            s->wr = (s->wr + 1) % (unsigned)s->cap;
+            memcpy(out + (size_t)i * bytes, s->ring + (size_t)s->rd * s->ch, (size_t)bytes);
+            s->rd = (s->rd + 1) % (unsigned)s->cap;
         }
         s->count -= (unsigned)took;
     }
@@ -2726,8 +2739,9 @@ static int ostr_push(OutStream *s, const int16_t *src, int ch, int frames) {
         s->count -= (unsigned)drop;
     }
     for (int i = 0; i < n; i++) {
-        int16_t *dst = s->ring + (size_t)((s->rd + s->count + (unsigned)i) % (unsigned)s->cap) * s->ch;
+        int16_t *dst = s->ring + (size_t)s->wr * s->ch;
         for (int k = 0; k < s->ch; k++) dst[k] = k < ch ? copy[(size_t)i * ch + k] : 0;
+        s->wr = (s->wr + 1) % (unsigned)s->cap;
     }
     s->count += (unsigned)n;
     ReleaseSRWLockExclusive(&ostr_lock);
@@ -2849,7 +2863,8 @@ HLE(_ZN2nn5audio17WriteOutputStreamEPNS0_16OutputStreamTypeEPKvi) {
 }
 HLE(_ZN2nn5audio19SetOutputStreamGainEPNS0_16OutputStreamTypeEfNS_8TimeSpanE) { RET(0); }
 HLE(_ZN2nn5audio25GetOutputStreamStatisticsEPNS0_16OutputStreamTypeEb) {
-    if (ARG(0) && hos_guest_range(ARG(0), 0x40)) memset(GP(ARG(0)), 0, 0x40);
+    const uint64_t out = c->x[8];
+    if (out && hos_guest_range(out, 0x40)) memset(GP(out), 0, 0x40);
     RET(0);
 }
 

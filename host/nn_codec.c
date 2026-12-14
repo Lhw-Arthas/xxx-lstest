@@ -12,8 +12,11 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+void hos_system_event_init(uint64_t key, int autoclear);
+void hos_system_event_signal(uint64_t key);
+
 #define CODEC_MAGIC 0x4F505553u   /* 'OPUS' */
-#define MAX_DECODERS 64
+#define MAX_DECODERS 256
 #define MAX_MGRS 8
 #define PKT_MAX 0x1800                       /* Nintendo's 8-byte header + the longest Opus packet */
 #define PCM_MAX (960 * 2 * 2 * 3)            /* 60 ms, stereo, 16-bit: the most one packet can make */
