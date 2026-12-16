@@ -302,7 +302,7 @@ Code parse_code(const uint8_t* ctl, const std::vector<uint8_t>& area, uint64_t k
     }
     using Shader::Ampere::Instruction;
     std::vector<Instruction> native;
-    Shader::Ampere::ProgramCaptureState capture;
+    Shader::Ampere::ProgramCaptureState capture(st == NVN_SHADER_STAGE_GEOMETRY);
     // (longshot) A word the capture reads as a branch that would leave every program (to before its start, between two
     // instructions, or past the largest program, 16 MiB: program_address_map.h) is no instruction of this one. The
     // capture's end rules are narrower than the lowering's (a loop left only by predicated EXITs, a library function that
@@ -361,7 +361,7 @@ Code parse_code(const uint8_t* ctl, const std::vector<uint8_t>& area, uint64_t k
             }
         }
     }
-    const auto lowered = Shader::Ampere::LowerToMaxwell(native);
+    const auto lowered = Shader::Ampere::LowerToMaxwell(native, st == NVN_SHADER_STAGE_GEOMETRY);
     if (lowered && lowered.register_map_words) {   // (longshot) which programs run with extended registers
         static std::atomic<int> logged{0};
         if (logged++ < 64)
@@ -395,6 +395,15 @@ Code parse_code(const uint8_t* ctl, const std::vector<uint8_t>& area, uint64_t k
             logf("vk: NVN2 program %016llx (stage %u) does not lower at +%#x: %s (native op %#x, %08x %08x %08x %08x)", (unsigned long long)c.key,
                  st, lowered.error_offset, std::string(lowered.error).c_str(), op, at < native.size() ? native[at].words[0] : 0,
                  at < native.size() ? native[at].words[1] : 0, at < native.size() ? native[at].words[2] : 0, at < native.size() ? native[at].words[3] : 0);
+            // (longshot) Nearby words for selected geometry failures, without exporting the shader.
+            if (st == NVN_SHADER_STAGE_GEOMETRY && (op == 0x957 || op == 0x949 || op == 0x308 || op == 0xb60)) {
+                const uint32_t first = at > 3 ? at - 3 : 0;
+                const uint32_t last = std::min<uint32_t>((uint32_t)native.size(), at + 4);
+                for (uint32_t i = first; i < last; i++)
+                    logf("vk: geometry opcode context %016llx %s+%#x: %08x %08x %08x %08x",
+                         (unsigned long long)c.key, i == at ? ">" : " ", i * (uint32_t)sizeof(Instruction), native[i].words[0],
+                         native[i].words[1], native[i].words[2], native[i].words[3]);
+            }
             // (RX_VK_DUMP_FAILED=<folder>: the native code, for scripts/lower_test.py: <stage>_<key>.bin, 16-byte words)
             if (const char* dir = getenv("RX_VK_DUMP_FAILED")) {
                 char path[512];
@@ -472,21 +481,21 @@ Shader::TextureType texture_type(int target) {
 
 } // namespace
 
-Shader::TextureType handle_texture_type(uint32_t handle) {
+Shader::TextureType handle_texture_type(const nvn_pool_trace& pool, uint32_t handle) {
     nvn_tex t;
     nvn_view v;
     bool has_view = false;
-    if (!handle || !texture_of((int)(handle & 0xFFFFF), &t, &v, &has_view)) return Shader::TextureType::Color2D;
+    if (!handle || !texture_of(pool, (int)(handle & 0xFFFFF), &t, &v, &has_view)) return Shader::TextureType::Color2D;
     return texture_type(has_view && v.set_target ? v.target : t.d.target);
 }
 
 namespace {
 
-bool handle_is_integer(uint32_t handle) {
+bool handle_is_integer(const nvn_pool_trace& pool, uint32_t handle) {
     nvn_tex t;
     nvn_view v;
     bool has_view = false;
-    if (!handle || !texture_of((int)(handle & 0xFFFFF), &t, &v, &has_view)) return false;
+    if (!handle || !texture_of(pool, (int)(handle & 0xFFFFF), &t, &v, &has_view)) return false;
     const VkFormat f = vk_format(has_view && v.set_format ? v.format : t.d.format).format;
     switch (f) {
     case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
@@ -576,7 +585,7 @@ public:
     Shader::TextureType ReadTextureType(u32 handle) override {
         texture_questions++;
         if (forced && handle) return (Shader::TextureType)forced->answer(handle, 0, (uint8_t)Shader::TextureType::Color2D);
-        return static_cast<Shader::TextureType>(question_answer(static_cast<uint8_t>(handle_texture_type(handle))));
+        return static_cast<Shader::TextureType>(question_answer(static_cast<uint8_t>(handle_texture_type(s.trace_tex_pool, handle))));
     }
     Shader::TexturePixelFormat ReadTexturePixelFormat(u32) override {
         return Shader::TexturePixelFormat{};   // (only for formatless image loads, which the device has)
@@ -584,7 +593,7 @@ public:
     bool IsTexturePixelFormatInteger(u32 handle) override {
         texture_questions++;
         if (forced && handle) return forced->answer(handle, 1, 0) != 0;
-        return question_answer(handle_is_integer(handle) ? 1 : 0) != 0;
+        return question_answer(handle_is_integer(s.trace_tex_pool, handle) ? 1 : 0) != 0;
     }
     int texture_questions = 0;   // (the variant then depends on the bound textures: Program::answers)
     u32 ReadViewportTransformState() override {
@@ -1047,20 +1056,18 @@ uint32_t descriptor_handle(const NvnState& s, const Stage& st, const Shader::Ima
     if (d.handle_program != ~0U) return stage_handle(s, st, d.handle_program);
     return stage_cbuf_word(s, st, d.cbuf_index, d.cbuf_offset);
 }
-uint8_t texture_answer(uint32_t handle) {
+uint8_t texture_answer(const nvn_pool_trace& pool, uint32_t handle) {
     if (!handle) return 0xFF;
-    // (by the texture slot, until a slot is registered anew: variant checks ask on every draw)
-    // (longshot, fps: a flat table by slot, not a hash map: every draw's variant check asks this for each texture it samples,
-    // and the map's lookups were ~16% of the back end's time on the replay thread. Slots are the texture pool's indices, ~33k in the game)
-    struct Known { uint32_t version; uint8_t answer, set; };
+    // Pool identity is part of this runtime memo's key; slot versions remain global and conservatively invalidate it.
+    struct Known { uint64_t cookie; uint32_t version; uint8_t answer, set; };
     static thread_local std::vector<Known> known;
     const uint32_t id = handle & 0xFFFFF;
     const uint32_t version = texture_slot_version((int)id);
     if (id >= known.size()) known.resize(std::min<size_t>(std::max<size_t>(id + 1, known.size() * 2), 1u << 20));
     Known& k = known[id];
-    if (k.set && k.version == version) return k.answer;
-    const uint8_t a = (uint8_t)((uint8_t)handle_texture_type(handle) | (handle_is_integer(handle) ? 0x80 : 0));
-    k = {version, a, 1};
+    if (k.set && k.cookie == pool.cookie && k.version == version) return k.answer;
+    const uint8_t a = (uint8_t)((uint8_t)handle_texture_type(pool, handle) | (handle_is_integer(pool, handle) ? 0x80 : 0));
+    k = {pool.cookie, version, a, 1};
     return a;
 }
 /// What the bound textures answer now, for a program whose translation asked about them
@@ -1085,8 +1092,8 @@ uint32_t answer_handle(const NvnState& s, const Program& p, const Program::Answe
     return a.image ? descriptor_handle(s, st, st.info.image_descriptors[a.desc])
                    : descriptor_handle(s, st, st.info.texture_descriptors[a.desc]);
 }
-uint8_t answer_of(uint32_t handle, bool image) {
-    return image ? (uint8_t)(handle ? texture_answer(handle) & 0x80 : 0xFF) : texture_answer(handle);
+uint8_t answer_of(const nvn_pool_trace& pool, uint32_t handle, bool image) {
+    return image ? (uint8_t)(handle ? texture_answer(pool, handle) & 0x80 : 0xFF) : texture_answer(pool, handle);
 }
 // Only ignore an answer bit when the translated module already has the corresponding type.
 // Keep the entries themselves: handle/version tracking and binding-stage masks still use them.
@@ -1189,13 +1196,13 @@ void record_answers(Program& p, const NvnState& s) {
         for (size_t i = 0; i < list.size(); i++)
             if (list[i].count == 1) {
                 const uint32_t h = descriptor_handle(s, p.stages[k], list[i]);
-                p.answers.push_back({(uint16_t)k, (uint16_t)i, h ? texture_answer(h) : declared_answer(p, k, i, false)});
+                p.answers.push_back({(uint16_t)k, (uint16_t)i, h ? texture_answer(s.trace_tex_pool, h) : declared_answer(p, k, i, false)});
             }
         const auto& images = p.stages[k].info.image_descriptors;
         for (size_t i = 0; i < images.size(); i++)
             if (images[i].count == 1) {
                 const uint32_t h = descriptor_handle(s, p.stages[k], images[i]);
-                p.answers.push_back({(uint16_t)k, (uint16_t)i, h ? answer_of(h, true) : declared_answer(p, k, i, true), true});
+                p.answers.push_back({(uint16_t)k, (uint16_t)i, h ? answer_of(s.trace_tex_pool, h, true) : declared_answer(p, k, i, true), true});
             }
     }
     for (Program::Answer& a : p.answers) a.type = canonical_answer(p, a, a.type);
@@ -1206,7 +1213,7 @@ void record_answers(Program& p, const NvnState& s) {
 bool still_valid(const NvnState& s, const Program& p) {
     for (const Program::Answer& a : p.answers) {
         const uint32_t h = answer_handle(s, p, a);
-        if (h && canonical_answer(p, a, answer_of(h, a.image)) != canonical_answer(p, a, a.type)) return false;
+        if (h && canonical_answer(p, a, answer_of(s.trace_tex_pool, h, a.image)) != canonical_answer(p, a, a.type)) return false;
     }
     return true;
 }
@@ -2264,7 +2271,8 @@ namespace {
 /// kept while the handles it was checked against are the same
 struct Pick {
     const Program* p = nullptr;
-    std::vector<uint32_t> handles;   // (at its answers' descriptors: their slots and the slots' versions)
+    uint64_t texture_pool_cookie = 0;
+    std::vector<uint32_t> handles;   // (at its answers' descriptors: their slots and the global slot versions)
 };
 thread_local FlatMap<uint64_t, Pick> picks;   // (each recording thread's: program_pick has its own lock)
 uint64_t pick_inputs(const NvnState& s, const uint8_t color_types[8]) {
@@ -2296,7 +2304,7 @@ std::string program_textures(const NvnState& s, const Program& p) {
             nvn_view v;
             bool has_view = false;
             char b[160];
-            const bool known = h && texture_of((int)(h & 0xFFFFF), &t, &v, &has_view);
+            const bool known = h && texture_of(s.trace_tex_pool, (int)(h & 0xFFFFF), &t, &v, &has_view);
             if (known)
                 snprintf(b, sizeof b, " tex %#x %ux%ux%u fmt %#x target %d view %d", h, (unsigned)t.d.width, (unsigned)t.d.height, (unsigned)t.d.depth,
                          (unsigned)t.d.format, (int)t.d.target, (int)has_view);
@@ -2371,7 +2379,7 @@ struct ProgFast {
     bool on = false;
     bool actor_turf = false;
     int kind = 0;
-    uint64_t serial = 0, stages = 0, bind = 0, reg = 0, ub = 0;
+    uint64_t serial = 0, stages = 0, bind = 0, reg = 0, ub = 0, texture_pool_cookie = 0;
     int nvattr = 0;
     uint32_t vattr[16]{};
     uint8_t ct[8]{};
@@ -2405,7 +2413,7 @@ const Program* program_for(const NvnState& s, ProgramKind kind, const uint8_t co
     // draw: a draw of the same program with the same textures found its program through the full pick (the key, the answers' handles, a
     // compare). It stands now while the textures its answers are read from do (answer_stage_mask)
     for (const ProgFast& f : prog_fast) {   // (the draw before this one, and the one that took turns with it)
-        if (f.actor_turf != actor_turf) continue;
+        if (f.actor_turf != actor_turf || f.texture_pool_cookie != s.trace_tex_pool.cookie) continue;
         if (!(f.on && f.p && f.p->ready.load(std::memory_order_acquire) && !f.p->failed)) continue;
         uint64_t fbind = f.bind;
         bool by_tex = false;
@@ -2433,6 +2441,7 @@ const Program* program_for(const NvnState& s, ProgramKind kind, const uint8_t co
         ProgFast& f = prog_fast[0];
         f.on = true, f.kind = (int)kind, f.serial = s.prog.serial, f.stages = stages, f.bind = bind, f.reg = reg, f.ub = ub;
         f.actor_turf = actor_turf;
+        f.texture_pool_cookie = s.trace_tex_pool.cookie;
         f.nvattr = s.nvattr, f.p = p;
         f.amask = compute ? ~0u : answer_stage_mask(*p);
         std::memcpy(f.tex_gen, s.tex_gen, sizeof f.tex_gen);
@@ -2440,7 +2449,7 @@ const Program* program_for(const NvnState& s, ProgramKind kind, const uint8_t co
         std::memcpy(f.ct, color_types, sizeof f.ct);
         return p;
     };
-    if (pk.p && pk.p->ready.load(std::memory_order_acquire) && !pk.p->failed) {
+    if (pk.p && pk.texture_pool_cookie == s.trace_tex_pool.cookie && pk.p->ready.load(std::memory_order_acquire) && !pk.p->failed) {
         if (pk.p->answers.empty()) return st_hit++, keep(pk.p);
         static thread_local std::vector<uint32_t> now;
         answer_handles(s, *pk.p, now);
@@ -2456,9 +2465,11 @@ const Program* program_for(const NvnState& s, ProgramKind kind, const uint8_t co
     const Program* picked = program_pick(s, kind, color_types, actor_turf);
     if (picked && picked->ready.load(std::memory_order_acquire) && !picked->failed) {
         pk.p = picked;
+        pk.texture_pool_cookie = s.trace_tex_pool.cookie;
         answer_handles(s, *picked, pk.handles);
     } else {
         pk.p = nullptr;
+        pk.texture_pool_cookie = s.trace_tex_pool.cookie;
     }
     if (picks.size() > 65536) picks.clear();
     return keep(picked);

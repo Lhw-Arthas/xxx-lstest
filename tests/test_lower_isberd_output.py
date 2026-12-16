@@ -44,10 +44,25 @@ int main() {
         CHECK(r);
         CHECK(r.instructions.size() >= 1 && r.instructions[0] == isbe(5, 255, 0x10, true, true, false, false));
     }
-    CHECK(!lower(insn(0xff057923, 0x00001000, 0x00008800, 0x000e2200)));   // .O but the map region: still refused
+    CHECK(!lower(insn(0xff057923, 0x00001000, 0x00008800, 0x000e2200)));   // .O but the map region
+    CHECK(!lower(insn(0xff057923, 0x00001000, 0x0000b000, 0x000e2200)));   // output read without .32
+    CHECK(!lower(insn(0xff057923, 0x00001000, 0x0000f800, 0x000e2200)));   // output read with .SKEW
+    CHECK(!lower(insn(0xff057923, 0x00001000, 0x00000800, 0x000e2200)));   // input read from map region
     CHECK(!lower(insn(0xff007927, 0x00001005, 0x00003800, 0x000e2200)));   // ISBEWR without .O: still refused
     CHECK(lower(insn(0xff007927, 0x00001005, 0x0000b800, 0x000e2200)));    // ISBEWR.O: as before
-    std::printf("PASS: ISBERD.O reads back the output region\n");
+    {   // Geometry-stage ISBERD selects the source vertex ordinal, not a stage-buffer read.
+        const auto r = Shader::Ampere::LowerToMaxwell(
+            std::vector<Instruction>{insn(0x030c7923, 0, 0, 0x000e2800), exit_insn}, true);
+        CHECK(r);
+        CHECK(r.instructions.size() >= 1 && r.instructions[0] == 0x5c9807800037000cULL);
+        CHECK(!Shader::Ampere::LowerToMaxwell(
+            std::vector<Instruction>{insn(0xff0c7923, 0, 0, 0), exit_insn}, true));
+    }
+    {   // The same opcode outside geometry remains the task/mesh pseudo instruction.
+        const auto r = lower(insn(0xff057923, 0x00001000, 0x00003800, 0x000e2200));
+        CHECK(r && r.instructions[0] == isbe(5, 255, 0x10, true, true, false, false));
+    }
+    std::printf("PASS: ISBERD.O and geometry vertex ordinal lowering\n");
 }
 '''
 

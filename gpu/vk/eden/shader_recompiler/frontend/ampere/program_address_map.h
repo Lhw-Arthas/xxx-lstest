@@ -14,12 +14,18 @@ constexpr u64 NativeAddressMapMagic = 0x50414d4e4544454eULL;
 // by a 32-bit offset in its program region, and an Ampere BRA's offset has 50 bits. (65,536, 1 MiB, refused compute
 // program 79116b290d46542f, 0x104680 bytes of code, on every platform)
 constexpr u32 MaximumNativeInstructions = (16u << 20) / 16;
+constexpr u32 UnmappedNativeInstruction = ~u32{0};
+constexpr u64 UnmappedNativeAddress = ~u64{0};
 inline bool HasNativeAddressMap(std::span<const u64> code) {
     return code.size() >= 2 && code.back() == NativeAddressMapMagic;
 }
 inline void AppendNativeAddressMap(std::vector<u64>& code, std::span<const u32> offsets) {
     if (offsets.empty()) return;
-    for (u32 index : offsets) code.push_back(0x50U + index * 8 + ((index + 1) / 3) * 8);
+    for (u32 index : offsets) {
+        code.push_back(index == UnmappedNativeInstruction
+                           ? UnmappedNativeAddress
+                           : 0x50U + index * 8 + ((index + 1) / 3) * 8);
+    }
     code.push_back(offsets.size());
     code.push_back(NativeAddressMapMagic);
 }
@@ -29,7 +35,7 @@ inline std::optional<u32> NativeProgramAddress(std::span<const u64> code, u32 ad
     if (!count || count > MaximumNativeInstructions || count + 2 > code.size() || address / 16 >= count) return {};
     const size_t start = code.size() - static_cast<size_t>(count) - 2;
     const u64 target = code[start + address / 16];
-    if (target < 0x50 || target >= start * 8 || target % 8 || target % 32 == 0) return {};
+    if (target == UnmappedNativeAddress || target < 0x50 || target >= start * 8 || target % 8 || target % 32 == 0) return {};
     return static_cast<u32>(target);
 }
 } // namespace Shader::Ampere

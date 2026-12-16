@@ -22,7 +22,8 @@ struct Source {
     int32_t count = 0, base_vertex = 0;  // (indices; the index added to each vertex)
     uint8_t itype = 0;                   // (1: 16-bit indices, 2: 32-bit)
     uint64_t cbuf = 0, csize = 0;        // (the texture coordinates' vertex stream)
-    uint32_t cstride = 0, coffset = 0, cformat = 0, ctexture = 0;   // (its stride, the coordinates' place in it, NVN's format, the alpha texture's handle)
+    uint32_t cstride = 0, coffset = 0, cformat = 0, ctexture = 0;   // (its stride, coordinates' place, format and alpha handle)
+    nvn_pool_trace ctexture_pool{};    // pool identity captured with this deferred source
     float m[6]{};                        // (the coordinates' 2 x 3 matrix)
     float threshold = 0.5f;              // (alpha at or over it is opaque)
 };

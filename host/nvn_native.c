@@ -26,6 +26,7 @@
 #include "../game/game.h"   /* (game_prompts_pool, game_prompts_pool_gone: the Button prompts system mod's events) */
 #include "game_settings.h"   /* (HOS_SETTING_START: system/host-settings' nvn_rec_shift, shadow_bucket) */
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
@@ -574,29 +575,119 @@ NV(nvnBufferInvalidateMappedRange) {
 }
 NV(nvnBufferSetDebugLabel) {}
 
+/* Immutable descriptor-pool identities are renderer state, not optional diagnostics. */
+typedef struct { const nvn_dpool *object; nvn_pool_trace trace; } PoolTracePool;
+static PoolTracePool *pool_trace_pools;
+static size_t pool_trace_count, pool_trace_capacity;
+static SRWLOCK pool_trace_lock = SRWLOCK_INIT;
+static volatile LONG64 pool_trace_next_cookie;
+static volatile LONG pool_trace_enabled = -1;
+static int pool_trace_on(void) {
+    LONG on = InterlockedCompareExchange(&pool_trace_enabled, -1, -1);
+    if (on < 0) {
+        const LONG candidate = env_on("RX_VK_POOL_TRACE");
+        const LONG previous = InterlockedCompareExchange(&pool_trace_enabled, candidate, -1);
+        on = previous < 0 ? candidate : previous;
+    }
+    return on != 0;
+}
+static void pool_trace_init(const nvn_dpool *pool, int kind) {
+    if (!pool) return;
+    nvn_pool_trace trace = {0};
+    trace.object = h2g(pool), trace.size = pool->n, trace.kind = kind;
+    const nvn_pool *storage = POOL(pool->pool);
+    if (storage && pool->off >= 0) trace.gpu = storage->gpu + (uint64_t)pool->off;
+    int at = -1;
+    nvn_pool_trace retired = {0};
+    AcquireSRWLockExclusive(&pool_trace_lock);
+    trace.cookie = (uint64_t)InterlockedIncrement64(&pool_trace_next_cookie);
+    for (size_t i = 0; i < pool_trace_count; ++i)
+        if (pool_trace_pools[i].object == pool && pool_trace_pools[i].trace.kind == kind) {
+            at = (int)i;
+            retired = pool_trace_pools[i].trace;
+            break;
+        }
+    if (at < 0) {
+        if (pool_trace_count == pool_trace_capacity) {
+            const size_t cap = pool_trace_capacity ? pool_trace_capacity * 2 : 64;
+            pool_trace_pools = (PoolTracePool *)hos_xrealloc(pool_trace_pools, cap * sizeof *pool_trace_pools,
+                                                              "native NVN: descriptor pool identities");
+            memset(pool_trace_pools + pool_trace_capacity, 0, (cap - pool_trace_capacity) * sizeof *pool_trace_pools);
+            pool_trace_capacity = cap;
+        }
+        at = (int)pool_trace_count++;
+    }
+    pool_trace_pools[at] = (PoolTracePool){pool, trace};
+    ReleaseSRWLockExclusive(&pool_trace_lock);
+    if (retired.cookie) rx_nvn_descriptor_pool_released(&retired);
+    if (pool_trace_on())
+        hos_log("nvn: pool-trace init %s object %llx cookie %llu gpu %llx size %d tracked 1",
+                kind ? "sampler" : "texture", (unsigned long long)trace.object, (unsigned long long)trace.cookie,
+                (unsigned long long)trace.gpu, trace.size);
+}
+static nvn_pool_trace pool_trace_snapshot(const nvn_dpool *pool, int kind) {
+    nvn_pool_trace trace = {0};
+    if (!pool) return trace;
+    AcquireSRWLockShared(&pool_trace_lock);
+    for (size_t i = 0; i < pool_trace_count; ++i)
+        if (pool_trace_pools[i].object == pool && pool_trace_pools[i].trace.kind == kind) {
+            trace = pool_trace_pools[i].trace;
+            break;
+        }
+    ReleaseSRWLockShared(&pool_trace_lock);
+    return trace;
+}
+static void pool_trace_finalize(const nvn_dpool *pool, int kind) {
+    if (!pool) return;
+    nvn_pool_trace trace = {0};
+    AcquireSRWLockExclusive(&pool_trace_lock);
+    for (size_t i = 0; i < pool_trace_count; ++i)
+        if (pool_trace_pools[i].object == pool && pool_trace_pools[i].trace.kind == kind) {
+            trace = pool_trace_pools[i].trace;
+            pool_trace_pools[i] = pool_trace_pools[--pool_trace_count];
+            pool_trace_pools[pool_trace_count] = (PoolTracePool){0};
+            break;
+        }
+    ReleaseSRWLockExclusive(&pool_trace_lock);
+    if (trace.cookie) rx_nvn_descriptor_pool_released(&trace);
+}
+static void pool_trace_register_texture(Ctx *c) {
+    const nvn_tex *tex = (const nvn_tex *)P(2);
+    const nvn_view *view = (const nvn_view *)P(3);
+    const nvn_pool_trace trace = pool_trace_snapshot((const nvn_dpool *)P(0), 0);
+    if (trace.cookie) rx_nvn_register_texture_trace(I(1), tex, view, &trace);
+    else rx_nvn_register_texture(I(1), tex, view);
+}
 /* ---- descriptor pools ---- */
 NV(nvnTexturePoolInitialize) {
     nvn_dpool *o = (nvn_dpool *)P(0);
     o->pool = (const nvn_pool *)P(1);
     o->off = (int64_t)U64(2);
     o->n = I(3);
+    pool_trace_init(o, 0);
     rx_nvn_set_texture_pool_size(o->n);
     hos_log("nvn: texture pool of %d descriptors", o->n);
     RET(1);
 }
-NV(nvnTexturePoolFinalize) {}
+NV(nvnTexturePoolFinalize) { pool_trace_finalize((const nvn_dpool *)P(0), 0); }
 NV(nvnTexturePoolSetDebugLabel) {}
-NV(nvnTexturePoolRegisterTexture) { rx_nvn_register_texture(I(1), (const nvn_tex *)P(2), (const nvn_view *)P(3)); }
+NV(nvnTexturePoolRegisterTexture) { pool_trace_register_texture(c); }
 NV(nvnSamplerPoolInitialize) {
     nvn_dpool *o = (nvn_dpool *)P(0);
     o->pool = (const nvn_pool *)P(1);
     o->off = (int64_t)U64(2);
     o->n = I(3);
+    pool_trace_init(o, 1);
     RET(1);
 }
-NV(nvnSamplerPoolFinalize) {}
+NV(nvnSamplerPoolFinalize) { pool_trace_finalize((const nvn_dpool *)P(0), 1); }
 NV(nvnSamplerPoolSetDebugLabel) {}
-NV(nvnSamplerPoolRegisterSampler) { rx_nvn_register_sampler(I(1), &((const nvn_samp *)P(2))->p); }
+NV(nvnSamplerPoolRegisterSampler) {
+    const nvn_samp_par *par = &((const nvn_samp *)P(2))->p;
+    const nvn_pool_trace trace = pool_trace_snapshot((const nvn_dpool *)P(0), 1);
+    if (trace.cookie) rx_nvn_register_sampler_trace(I(1), par, &trace);
+    else rx_nvn_register_sampler(I(1), par);
+}
 
 /* ---- textures ---- */
 /* (longshot) A texture builder of no address: a scratch one instead, said once. The game passed 0 after a long freeze (the
@@ -2413,8 +2504,13 @@ NV(nvnCommandBufferDispatchCompute) {
     r->x = I(1), r->y = I(2), r->z = I(3);
 }
 NV(nvnCommandBufferBarrier) { *(int32_t *)rec(CB(P(0)), NOP_BARRIER, 8) = I(1); }
-NV(nvnCommandBufferSetTexturePool) { REC(CB(P(0)), NOP_SET_TEX_POOL, nvn_p_set_pool)->pool = (const nvn_dpool *)P(1); }
-NV(nvnCommandBufferSetSamplerPool) { REC(CB(P(0)), NOP_SET_SAMP_POOL, nvn_p_set_pool)->pool = (const nvn_dpool *)P(1); }
+static void set_descriptor_pool(Ctx *c, int kind) {
+    nvn_p_set_pool *r = REC(CB(P(0)), kind ? NOP_SET_SAMP_POOL : NOP_SET_TEX_POOL, nvn_p_set_pool);
+    r->pool = (const nvn_dpool *)P(1);
+    r->trace = pool_trace_snapshot(r->pool, kind);
+}
+NV(nvnCommandBufferSetTexturePool) { set_descriptor_pool(c, 0); }
+NV(nvnCommandBufferSetSamplerPool) { set_descriptor_pool(c, 1); }
 NV(nvnCommandBufferSetShaderScratchMemory) {}
 
 /* Records keep textures by pointer to an immutable copy: the game may finalize or reuse a texture object after
@@ -3459,7 +3555,7 @@ NV(nvnCommandBufferSetStencilCullCriteria) {}
 
 
 /* images share the texture pool's ids: the replay finds an image's texture as it finds a texture's */
-NV(nvnTexturePoolRegisterImage) { rx_nvn_register_texture(I(1), (const nvn_tex *)P(2), (const nvn_view *)P(3)); }
+NV(nvnTexturePoolRegisterImage) { pool_trace_register_texture(c); }
 
 static struct { uint64_t params, in_tex, in_view, out_tex, out_view; } dlss_slots[16];
 static SRWLOCK dlss_lock = SRWLOCK_INIT;

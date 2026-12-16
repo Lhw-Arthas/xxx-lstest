@@ -289,14 +289,18 @@ void dump_request(int64_t present, int count) {
 /// RX_VK_DUMP_STEPS=<lo>-<hi>: only those steps read back and written (full-size dumps of a few passes)
 bool step_wanted(int step, const char* what) {
     // (RX_VK_DUMP_PROGS=<key>,...: only steps of those programs, wherever they fall in the frame)
+    bool program_wanted = true;
     if (const char* want = getenv("RX_VK_DUMP_PROGS")) {
+        program_wanted = false;
         for (const char* q = want; *q;) {
             const char* e = q;
             while (*e && *e != ',') e++;
-            if (e > q && std::string(what).find(std::string(q, e)) != std::string::npos) return true;
+            if (e > q && std::string(what).find(std::string(q, e)) != std::string::npos) {
+                program_wanted = true;
+                break;
+            }
             q = *e ? e + 1 : e;
         }
-        return false;
     }
     static int lo = -1, hi = 1 << 30;
     if (lo == -1) {
@@ -307,7 +311,7 @@ bool step_wanted(int step, const char* what) {
             hi = d ? atoi(d + 1) : lo;
         }
     }
-    return step >= lo && step <= hi;
+    return program_wanted && step >= lo && step <= hi;
 }
 
 void dump_image(VkCommandBuffer cmd, Texture* tex, uint32_t level, uint32_t layer, const char* what) {

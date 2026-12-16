@@ -24,6 +24,9 @@ inline void guard_renderer(MkwVkRenderer& t) {
     MKWVK_GUARD(nvn_present);
     MKWVK_GUARD(nvn_register_texture);
     MKWVK_GUARD(nvn_register_sampler);
+    MKWVK_GUARD(nvn_register_texture_trace);
+    MKWVK_GUARD(nvn_register_sampler_trace);
+    MKWVK_GUARD(nvn_descriptor_pool_released);
     MKWVK_GUARD(nvn_set_texture_pool_size);
     MKWVK_GUARD(nvn_texture_released);
     MKWVK_GUARD(nvn_program_released);

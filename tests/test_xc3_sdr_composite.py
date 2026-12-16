@@ -58,8 +58,9 @@ def main():
     assert "xc3_sdr_composite(cmd, src, dst)" in draw
     assert shader.is_file(), "the SDR compute pass source is missing"
     shader_text = shader.read_text(encoding="utf-8")
-    for token in ("2.51", "2.43", "srgb_encode", "textureLod", "imageStore"):
+    for token in ("2.51", "2.43", "textureLod", "imageStore"):
         assert token in shader_text, token
+    assert "srgb_encode" not in shader_text, "the SDR transfer belongs after linear compositing, at presentation"
 
     with tempfile.TemporaryDirectory(prefix="xc3-sdr-") as tmp:
         src = Path(tmp) / "curve.cpp"

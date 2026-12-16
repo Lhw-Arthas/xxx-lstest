@@ -65,6 +65,8 @@ typedef struct {
     uint64_t size, gpu;                   /* GPU address: the guest address, or a virtual pool's range above 4 GB */
     uint64_t reserved;
 } nvn_pool;
+/* Immutable descriptor-pool instance identity, also when tracing is off; never dereference object in replay. */
+typedef struct { uint64_t object, cookie, gpu; int32_t size, kind; } nvn_pool_trace;
 typedef struct { const nvn_pool *pool; int64_t off; int32_t n; } nvn_dpool;   /* texture / sampler descriptor pool */
 
 typedef struct { void *dev; nvn_pool *pool; int64_t off; uint64_t size; } nvn_buffer_builder;
@@ -196,7 +198,7 @@ typedef struct { float factor, units, clamp; } nvn_p_poly_offset;
 typedef struct { int32_t prim, first, count, base_instance, instances; } nvn_p_draw;
 typedef struct { int32_t prim, itype, count, base_vertex, base_instance, instances; uint64_t ibuf; } nvn_p_draw_idx;
 typedef struct { int32_t x, y, z, pad; } nvn_p_dispatch;
-typedef struct { const nvn_dpool *pool; } nvn_p_set_pool;
+typedef struct { const nvn_dpool *pool; nvn_pool_trace trace; } nvn_p_set_pool;
 typedef struct { uint64_t buf; const nvn_tex *tex; nvn_view view; uint8_t has_view; NVNcopyRegion r; int32_t flags; } nvn_p_copy_bt;   /* buffer <-> texture */
 typedef struct { const nvn_tex *src, *dst; nvn_view sv, dv; uint8_t has_sv, has_dv; NVNcopyRegion sr, dr; int32_t flags; } nvn_p_copy_tt;
 typedef struct { const nvn_tex *tex; nvn_view view; uint8_t has_view, is_uint; NVNcopyRegion r; int32_t mask; union { float f[4]; uint32_t u[4]; } c; } nvn_p_clear_tex;
@@ -263,6 +265,10 @@ void rx_nvn_present(const nvn_tex *t, const int crop[4]);
 /* texture / sampler descriptor registrations (copies are taken) */
 void rx_nvn_register_texture(int id, const nvn_tex *t, const nvn_view *v);
 void rx_nvn_register_sampler(int id, const nvn_samp_par *p);
+/* Pool-scoped registrations: immutable identity travels with the full descriptor in the same FIFO item. */
+void rx_nvn_register_texture_trace(int id, const nvn_tex *t, const nvn_view *v, const nvn_pool_trace *trace);
+void rx_nvn_register_sampler_trace(int id, const nvn_samp_par *p, const nvn_pool_trace *trace);
+void rx_nvn_descriptor_pool_released(const nvn_pool_trace *trace);
 void rx_nvn_set_texture_pool_size(int n);
 /* objects that went away: what the replay made for them can go */
 void rx_nvn_texture_released(const nvn_tex *t);

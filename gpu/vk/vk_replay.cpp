@@ -2313,11 +2313,82 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
         }
         case NOP_BIND_PROGRAM: {
             const auto b = payload<nvn_p_bind_program>(a, avail);
-            // (the same program bound again: its descriptors already stand)
-            const bool same = b.prog && s.has_prog ? std::memcmp(&s.prog, b.prog, sizeof s.prog) == 0 : !b.prog && !s.has_prog;
-            if (!same) s.bind_gen++;
-            if (b.prog) s.prog = *b.prog;
-            s.has_prog = b.prog != nullptr && b.prog->nstage > 0;
+            auto stage_mask = [&](const nvn_prog& p) {
+                uint32_t mask = 0;
+                for (uint32_t i = 0; i < p.nstage && i < 6; i++) {
+                    uint16_t stage = 0xffff;
+                    if (p.sd[i].control && host->gpu_read(p.sd[i].control + 0x56, &stage, sizeof stage) && stage < 32)
+                        mask |= 1u << stage;
+                }
+                return mask;
+            };
+            // Trace partial-stage binds that omit vertex: normal XC3 0xdf binds do not spend this budget.
+            // Keep the recent binds because NVN can bind vertex, geometry and fragment with separate program objects.
+            static int fragment_logged;
+            struct BindNote { uint64_t serial; uint32_t mask, stages; };
+            static BindNote recent[8]{};
+            static unsigned next_note;
+            const uint32_t incoming_mask = b.prog ? stage_mask(*b.prog) : 0;
+            if (b.prog && incoming_mask == NVN_SHADER_STAGE_FRAGMENT_BIT && fragment_logged < 12) {
+                logf("vk: fragment-only BindProgram frame=%llu mask=%#x; previous program %llx stages=%#x; incoming %llx stages=%#x",
+                     (unsigned long long)texture_frame_no(), (unsigned)b.stages,
+                     (unsigned long long)(s.has_prog ? s.prog.serial : 0), s.has_prog ? stage_mask(s.prog) : 0,
+                     (unsigned long long)b.prog->serial, incoming_mask);
+                const unsigned history = next_note < 8 ? next_note : 8;
+                for (unsigned i = 0; i < history; i++) {
+                    const BindNote& note = recent[(next_note - history + i) % 8];
+                    logf("vk: bind history -%u: program %llx mask=%#x stages=%#x", history - i,
+                         (unsigned long long)note.serial, note.mask, note.stages);
+                }
+                fragment_logged++;
+            }
+            recent[next_note++ % 8] = {b.prog ? b.prog->serial : 0, (uint32_t)b.stages, incoming_mask};
+            {
+                struct BoundStage { uint16_t stage; nvn_stage_data data; } stages[6]{};
+                uint32_t count = 0;
+                auto add = [&](const nvn_stage_data& data) {
+                    uint16_t stage = 0xffff;
+                    if (!data.control || !host->gpu_read(data.control + 0x56, &stage, sizeof stage) || stage >= 32) return;
+                    for (uint32_t i = 0; i < count; i++)
+                        if (stages[i].stage == stage) { stages[i].data = data; return; }
+                    if (count < 6) stages[count++] = {stage, data};
+                };
+                // A null program unbinds only the selected stages; other stages remain bound.
+                if (s.has_prog)
+                    for (uint32_t i = 0; i < s.prog.nstage && i < 6; i++) {
+                        uint16_t stage = 0xffff;
+                        const auto& data = s.prog.sd[i];
+                        if (data.control && host->gpu_read(data.control + 0x56, &stage, sizeof stage) &&
+                            (stage >= 32 || !(static_cast<uint32_t>(b.stages) & (1u << stage)))) add(data);
+                    }
+                if (b.prog)
+                    for (uint32_t i = 0; i < b.prog->nstage && i < 6; i++) {
+                        uint16_t stage = 0xffff;
+                        const auto& data = b.prog->sd[i];
+                        if (data.control && host->gpu_read(data.control + 0x56, &stage, sizeof stage) && stage < 32 &&
+                            (static_cast<uint32_t>(b.stages) & (1u << stage))) add(data);
+                    }
+                std::sort(stages, stages + count, [](const BoundStage& x, const BoundStage& y) { return x.stage < y.stage; });
+                nvn_prog merged{};
+                merged.magic = b.prog ? b.prog->magic : s.prog.magic;
+                merged.nstage = count;
+                uint64_t identity = 0xcbf29ce484222325ull;
+                for (uint32_t i = 0; i < count; i++) {
+                    merged.sd[i] = stages[i].data;
+                    for (uint64_t word : {static_cast<uint64_t>(stages[i].stage), stages[i].data.data, stages[i].data.control})
+                        identity = (identity ^ word) * 0x100000001b3ull;
+                }
+                // Keep the guest serial when this is exactly the incoming program; composed programs get a stable synthetic identity.
+                bool incoming_exact = b.prog && count == b.prog->nstage && count <= 6;
+                for (uint32_t i = 0; incoming_exact && i < count; i++)
+                    incoming_exact = merged.sd[i].data == b.prog->sd[i].data && merged.sd[i].control == b.prog->sd[i].control;
+                if (incoming_exact) merged.serial = b.prog->serial;
+                else if (count) merged.serial = identity | (uint64_t{1} << 63);
+                bool same = s.has_prog && std::memcmp(&s.prog, &merged, sizeof merged) == 0;
+                if (!same) s.bind_gen++;
+                s.prog = merged;
+                s.has_prog = count != 0;
+            }
             break;
         }
         case NOP_BIND_STATE: {
@@ -2481,10 +2552,13 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
                      s.render_enabled ? "on" : "off");
             break;
         }
-        case NOP_SET_TEX_POOL: case NOP_SET_SAMP_POOL:
+        case NOP_SET_TEX_POOL: case NOP_SET_SAMP_POOL: {
+            const auto pool = payload<nvn_p_set_pool>(a, avail).trace;
+            trace_pool_selection(s, h.op == NOP_SET_TEX_POOL, pool);
             s.bind_gen++;
             for (int k = 0; k < kNvnStages; k++) s.tex_gen[k] = s.bind_gen;
             break;
+        }
         case NOP_COPY_STRIDE: s.copy_stride = payload<nvn_p_copy_stride>(a, avail).stride; break;
         case NOP_PUSH_CONST: {   // (longshot) compute push constants, kept in the state (vk_bank.cpp serves them from c0)
             const auto u = payload<nvn_p_push_const>(a, avail);
@@ -8562,7 +8636,7 @@ void stats(int64_t* draws, int64_t* skipped, int64_t* pipelines) {
     if (skipped) *skipped = v[1];
     if (pipelines) *pipelines = v[3];
 }
-void register_texture_locked(int id, const nvn_tex* t, const nvn_view* v) { register_texture(id, t, v); }
+void register_texture_locked(int id, const nvn_tex* t, const nvn_view* v, const nvn_pool_trace* trace = nullptr) { register_texture(id, t, v, trace); }
 void do_program_released(const nvn_prog* p) {
     std::lock_guard lk(replay_mu);   // (the replay may be translating it)
     program_released(p);
@@ -8577,7 +8651,7 @@ void do_program_released(const nvn_prog* p) {
 // waits (RX_VK_PRESENTS_AHEAD): the game is held at that when the replay falls behind. Finalized textures and programs
 // are queued too, in order with the work that may still use them.
 enum JobKind { JOB_SUBMIT, JOB_PRESENT, JOB_TEXTURE_RELEASED, JOB_PROGRAM_RELEASED, JOB_REGISTER_TEXTURE, JOB_REGISTER_SAMPLER,
-               JOB_EVENT_SIGNAL };
+               JOB_EVENT_SIGNAL, JOB_DESCRIPTOR_POOL_RELEASED };
 struct Job {
     JobKind kind;
     std::vector<uint64_t> handles;
@@ -8588,6 +8662,7 @@ struct Job {
     nvn_view view{};
     bool has_view = false;
     nvn_samp_par samp{};
+    nvn_pool_trace trace{};   // copied with this registration, not queried from live guest objects
     uint64_t ev_gpu = 0;        // (a CPU signal: the event and its value)
     uint32_t ev_value = 0;
     uint64_t value = 0;         // (a submit's or present's timeline value: its fence, handed out as it came)
@@ -9656,8 +9731,9 @@ void replay_thread_main() {
             drain(1);
             do_program_released(&j.prog);
             break;
-        case JOB_REGISTER_TEXTURE: register_texture_copy(j.id, j.tex, j.has_view ? &j.view : nullptr); break;
-        case JOB_REGISTER_SAMPLER: register_sampler_copy(j.id, j.samp); break;
+        case JOB_REGISTER_TEXTURE: register_texture_copy(j.id, j.tex, j.has_view ? &j.view : nullptr, &j.trace); break;
+        case JOB_REGISTER_SAMPLER: register_sampler_copy(j.id, j.samp, &j.trace); break;
+        case JOB_DESCRIPTOR_POOL_RELEASED: descriptor_pool_released(j.trace); break;
         case JOB_EVENT_SIGNAL:   // (the CPU set an event: the stopped ones may go on)
             {
                 std::lock_guard ek(ev_cpu_mu);
@@ -10049,15 +10125,23 @@ void program_released_locked(const nvn_prog* p) {
 // dark) for a frame, with the size changes (every few frames when the resolution swung). Now they are jobs, applied
 // where the game made them among its submits, as finalized textures already were.
 // doc: docs/dev/reference/architecture.md#rules-from-mkw (rule 3: registrations are queued in order with the submits)
-void register_texture_queued(int id, const nvn_tex* t, const nvn_view* v) {
-    if (!async_on()) return register_texture_locked(id, t, v);
+void register_texture_queued(int id, const nvn_tex* t, const nvn_view* v, const nvn_pool_trace* trace = nullptr) {
+    if (!async_on()) return register_texture_locked(id, t, v, trace);
     if (id < 0 || id >= (1 << 20) || !t) return;
     t = (const nvn_tex*)descriptor_ok(t, sizeof(nvn_tex));
     if (!t) return;
     v = (const nvn_view*)descriptor_ok(v, sizeof(nvn_view));
     Job j{JOB_REGISTER_TEXTURE};
     j.id = id, j.tex = *t;
+    if (trace) j.trace = *trace;
     if (v) j.view = *v, j.has_view = true;
+    enqueue(std::move(j));
+}
+void descriptor_pool_released_queued(const nvn_pool_trace* trace) {
+    if (!trace || !trace->cookie) return;
+    if (!async_on()) return descriptor_pool_released(*trace);
+    Job j{JOB_DESCRIPTOR_POOL_RELEASED};
+    j.trace = *trace;
     enqueue(std::move(j));
 }
 void event_signal_queued(uint64_t gpu, uint32_t value) {
@@ -10092,13 +10176,14 @@ void event_signal_queued(uint64_t gpu, uint32_t value) {
     enqueue(std::move(j));
     bh_signal_cv.notify_all();
 }
-void register_sampler_queued(int id, const nvn_samp_par* p) {
-    if (!async_on()) return register_sampler(id, p);
+void register_sampler_queued(int id, const nvn_samp_par* p, const nvn_pool_trace* trace = nullptr) {
+    if (!async_on()) return register_sampler(id, p, trace);
     if (id < 0 || id >= (1 << 12) || !p) return;
     p = (const nvn_samp_par*)descriptor_ok(p, sizeof(nvn_samp_par));
     if (!p) return;
     Job j{JOB_REGISTER_SAMPLER};
     j.id = id, j.samp = *p;
+    if (trace) j.trace = *trace;
     enqueue(std::move(j));
 }
 uint64_t fence() { return async_on() || sync_waits_on() ? q_values.load() : pushed.load(); }
@@ -10381,7 +10466,8 @@ void fill_replay_table(MkwVkRenderer& t) {
     t.shot_full = shot_full;   // (version 86: a mod's gfx.screenshot)
     t.frame_samples = fill_frame_samples;   // (version 87: longshot/stats history's raw frames)
     t.display_refresh_mhz = display_refresh_mhz;   // (version 98: the host's menu pacing)
-    t.nvn_register_texture = register_texture_queued;
+    t.nvn_register_texture = [](int id, const nvn_tex* tex, const nvn_view* view) { register_texture_queued(id, tex, view); };
+    t.nvn_register_texture_trace = register_texture_queued;
     t.nvn_event_signal = event_signal_queued;
     t.option_set = renderer_option_set;
     t.jitter_sample = jitter_sample;
@@ -10417,7 +10503,9 @@ void fill_replay_table(MkwVkRenderer& t) {
         out->render_thread = (uint8_t)((async_on() ? 1 : 0) | (out->render_thread & 2));   // (bit 0: the present poll's)
         return 1;
     };
-    t.nvn_register_sampler = register_sampler_queued;
+    t.nvn_register_sampler = [](int id, const nvn_samp_par* par) { register_sampler_queued(id, par); };
+    t.nvn_register_sampler_trace = register_sampler_queued;
+    t.nvn_descriptor_pool_released = descriptor_pool_released_queued;
     t.nvn_set_texture_pool_size = set_texture_pool_size;
     t.nvn_texture_released = texture_released_of;
     t.nvn_program_released = program_released_locked;

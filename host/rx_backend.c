@@ -695,7 +695,7 @@ static void *startup_renderer;
    angles. That happened when the window's thread started the renderer after the game had begun (windowed, not headless). */
 typedef struct {
     int kind;   /* 0 texture registration, 1 sampler registration, 2 texture pool size, 3 texture finalized, 4 texture
-                   made, 5 texels written */
+                   made, 5 texels written, 7 descriptor pool retired */
     int id;
     nvn_tex t;
     nvn_view v;
@@ -706,6 +706,7 @@ typedef struct {
     NVNcopyRegion r;
     uint64_t row, img;
     uint8_t *data;
+    nvn_pool_trace trace;
 } early_call;
 static early_call *early;
 static size_t n_early, cap_early;
@@ -1009,14 +1010,24 @@ int hos_dlss_jitter_clip(uint64_t projection, float out[2]) {
     extern volatile float hos_wide_ratio;
     return dlss_jitter_clip(p, hos_wide_ratio, (unsigned)frame, (int)sample.phases, (float)sample.width, (float)sample.height, out);
 }
+static void forward_texture_registration(int id, const nvn_tex *t, const nvn_view *v, const nvn_pool_trace *trace) {
+    if (vk && trace && trace->cookie && vk->nvn_register_texture_trace) vk->nvn_register_texture_trace(id, t, v, trace);
+    else if (vk) vk->nvn_register_texture(id, t, v);
+    else wgr_nvn_register_texture(id, t, v);
+}
+static void forward_sampler_registration(int id, const nvn_samp_par *p, const nvn_pool_trace *trace) {
+    if (vk && trace && trace->cookie && vk->nvn_register_sampler_trace) vk->nvn_register_sampler_trace(id, p, trace);
+    else if (vk) vk->nvn_register_sampler(id, p);
+    else wgr_nvn_register_sampler(id, p);
+}
 static void forward(const early_call *c) {
     switch (c->kind) {
     case 0: {
         const nvn_view *v = c->has_view ? &c->v : NULL;
-        vk ? vk->nvn_register_texture(c->id, &c->t, v) : wgr_nvn_register_texture(c->id, &c->t, v);
+        forward_texture_registration(c->id, &c->t, v, &c->trace);
         break;
     }
-    case 1: vk ? vk->nvn_register_sampler(c->id, &c->p) : wgr_nvn_register_sampler(c->id, &c->p); break;
+    case 1: forward_sampler_registration(c->id, &c->p, &c->trace); break;
     case 2: vk ? vk->nvn_set_texture_pool_size(c->id) : wgr_nvn_set_texture_pool_size(c->id); break;
     case 3: vk ? vk->nvn_texture_released(&c->t) : wgr_nvn_texture_released(&c->t); break;
     case 4: if (vk && vk->nvn_texture_created) vk->nvn_texture_created(&c->t); break;
@@ -1024,24 +1035,35 @@ static void forward(const early_call *c) {
         vk ? vk->nvn_write_texels(&c->t, c->level, c->layer0, &c->r, c->data, c->row, c->img)
            : wgr_nvn_write_texels(&c->t, c->level, c->layer0, &c->r, c->data, c->row, c->img);
         break;
+    case 7: if (vk && vk->nvn_descriptor_pool_released) vk->nvn_descriptor_pool_released(&c->trace); break;
     }
 }
-void rx_nvn_register_texture(int id, const nvn_tex *t, const nvn_view *v) {
+void rx_nvn_register_texture_trace(int id, const nvn_tex *t, const nvn_view *v, const nvn_pool_trace *trace) {
     if (!started && t) {
         early_call c = {0, id};
         c.t = *t;
         if (v) c.v = *v, c.has_view = 1;
+        if (trace) c.trace = *trace;
         if (keep_early(&c)) return;
     }
-    vk ? vk->nvn_register_texture(id, t, v) : wgr_nvn_register_texture(id, t, v);
+    forward_texture_registration(id, t, v, trace);
 }
-void rx_nvn_register_sampler(int id, const nvn_samp_par *p) {
+void rx_nvn_register_sampler_trace(int id, const nvn_samp_par *p, const nvn_pool_trace *trace) {
     if (!started && p) {
         early_call c = {1, id};
         c.p = *p;
+        if (trace) c.trace = *trace;
         if (keep_early(&c)) return;
     }
-    vk ? vk->nvn_register_sampler(id, p) : wgr_nvn_register_sampler(id, p);
+    forward_sampler_registration(id, p, trace);
+}
+void rx_nvn_register_texture(int id, const nvn_tex *t, const nvn_view *v) { rx_nvn_register_texture_trace(id, t, v, NULL); }
+void rx_nvn_register_sampler(int id, const nvn_samp_par *p) { rx_nvn_register_sampler_trace(id, p, NULL); }
+void rx_nvn_descriptor_pool_released(const nvn_pool_trace *trace) {
+    if (!trace || !trace->cookie) return;
+    early_call c = {7, 0};
+    c.trace = *trace;
+    if (!keep_early(&c)) forward(&c);
 }
 void rx_nvn_set_texture_pool_size(int n) {
     if (!started) {

@@ -368,6 +368,7 @@ struct Cut {
     uint32_t stride = 0, offset = 0;
     uint32_t format = 0;              // (NVN's; 0: no cut known, whole triangles)
     uint32_t tex = 0;                 // (the texture's handle)
+    nvn_pool_trace tex_pool{};        // (descriptor-pool instance captured with the handle)
     float m[6]{1, 0, 0, 1, 0, 0};
     float threshold = 0.5f;
 };
@@ -392,6 +393,7 @@ struct Note {
     Cut c;
     float m[12];             // (object to world, 3 x 4 row major, its origin added; a skinned draw's: the origin alone)
     uint64_t program = 0;
+    uint64_t texture_pool_cookie = 0;   // pool snapshot used for this draw's texture/material handles
     bool skinned = false, terrain = false;
     uint8_t mask = 0x01;     // (vk_rt.h's kOpaque, kCutout, kSkinned)
     bool ccw = false;        // (the draw's front face is counter-clockwise)
@@ -400,7 +402,8 @@ struct Note {
     std::vector<uint8_t> palette;   // (a skinned draw carried from the frame before: its bones as they were then)
     Skin k;
     TerrainPush t;           // (a terrain patch's: all but the addresses)
-    uint32_t tex = 0;        // (and its height texture's handle, its strip's restart index)
+    uint32_t tex = 0;                 // (height texture's handle and its descriptor-pool identity)
+    nvn_pool_trace tex_pool{};
     uint32_t restart = 0;
     // (a note kept past its draw (the static shadow map's, carried): memory_generation and the frame when noted. Its streams
     // written since may hold other geometry (another area's, after a teleport): scene_tlas checks before it builds from them)
@@ -533,6 +536,7 @@ struct GroundJob {
     nvn_tex albedo, map;
     nvn_view albedo_view, map_view;
     bool albedo_has_view, map_has_view;
+    uint64_t albedo_pool = 0, map_pool = 0;
     uint32_t table[31];
 };
 
@@ -647,8 +651,8 @@ struct State {
     std::unordered_map<uint64_t, Material> geo_material;   // (by geometry: its material's slot)
     // (by geometry and object block: a tinted draw's slot, the green rupee's apart from the blue one's of the same model)
     std::unordered_map<uint64_t, uint32_t> object_material;
-    std::unordered_map<uint32_t, uint32_t> tex_slot;       // (by texture id: the slot its mean is in)
-    std::unordered_map<uint64_t, uint32_t> tint_slot;      // (by texture id and tint: a tinted mean's slot)
+    std::unordered_map<uint64_t, uint32_t> tex_slot;       // (physical image plus pool-local view identity)
+    std::unordered_map<uint64_t, uint32_t> tint_slot;      // (same, and tint)
     std::vector<MeanJob> mean_jobs;
     std::vector<EmissionJob> emission_jobs;
     struct EmissionLast {
@@ -670,7 +674,7 @@ struct State {
     std::vector<GroundJob> ground_jobs;
     GroundJob ground_known{};    // (the ground's albedo array and its ids' layers, one for every patch: from the first lit
     bool ground_seen = false;    // draw that samples the array, c47fca91e9571382's; most patches' programs sample the map alone)
-    std::unordered_map<uint32_t, uint32_t> ground_slot;   // (by a terrain patch's map's texture id: its material's slot)
+    std::unordered_map<uint64_t, uint32_t> ground_slot;   // (map image plus pool-local view identity)
     VkPipeline ground = VK_NULL_HANDLE;
     VkPipelineLayout ground_layout = VK_NULL_HANDLE;
     bool ground_tried = false;
@@ -688,6 +692,7 @@ struct State {
     std::vector<MeshDraw> mesh_draws;                 // (this frame's, captured)
     bool mesh_pending = false;                        // (the draw being recorded is one to capture: scene_after_draw does)
     uint32_t mesh_uv = 0, mesh_tex = 0;               // (and, a card's: its texture coordinates' word in a record, its alpha texture's handle)
+    nvn_pool_trace mesh_tex_pool{};
     bool mesh_ccw = false;                            // (its front face is counter-clockwise)
     bool mesh_cascade = false;                        // (it is one of a sun's cascade: by that pass's camera, mesh_block)
     uint64_t mesh_block = 0;
@@ -1171,7 +1176,8 @@ bool terrain_note(const NvnState& s, const Program& p, const DrawArgs& d, Note& 
     t.eye[3] = p.codes[0] == 0xd1d1a84311b024bbull ? -0.05f : 0.0f;
     t.morph[0] = qf[6], t.morph[1] = qf[7], t.morph[2] = lv[0], t.morph[3] = lv[2];
     t.height[0] = tf[1], t.height[1] = tf[5];
-    n.terrain = true, n.tex = handle, n.restart = s.restart ? s.restart_index : 0xffffffffu;
+    n.terrain = true, n.tex = handle, n.tex_pool = s.trace_tex_pool, n.texture_pool_cookie = s.trace_tex_pool.cookie,
+        n.restart = s.restart ? s.restart_index : 0xffffffffu;
     n.g.vbuf = vbuf, n.g.vsize = vsize, n.g.ibuf = d.ibuf, n.g.stride = stride, n.g.pos = pos.offset;
     n.g.count = d.count, n.g.base_vertex = d.base_vertex, n.g.itype = (uint8_t)d.itype, n.g.half = 2;   // (2: a strip of the grid)
     static const float identity[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
@@ -1262,22 +1268,36 @@ bool is_srgb(VkFormat f) {
     }
 }
 
+uint64_t rt_view_key(const nvn_pool_trace& pool, uint32_t handle, uint32_t texture_id, const nvn_view& view, bool has_view) {
+    uint64_t h = mix(pool.cookie, handle & 0xFFFFFu);
+    h = mix(h, texture_id);
+    if (!has_view) return mix(h, 0);
+    h = mix(h, (uint64_t)view.set_levels | ((uint64_t)view.set_layers << 1) | ((uint64_t)view.set_format << 2) |
+                  ((uint64_t)view.set_target << 3) | ((uint64_t)view.set_swizzle << 4));
+    h = mix(h, (uint64_t)view.base_level | ((uint64_t)view.nlevels << 8) | ((uint64_t)view.target << 16));
+    h = mix(h, (uint64_t)view.min_layer | ((uint64_t)view.nlayers << 16) | ((uint64_t)view.format << 32));
+    for (uint8_t swizzle : view.swz) h = mix(h, swizzle);
+    return h;
+}
+
 /// A terrain patch's map: the fragment stage's first array texture with an R8G8B8A8_UNORM view (the lit stages' c2+0x40, the
 /// pre-pass stage's one texture): red a material id a texel, 128 and over a hole. Its texture id (0: none), and as registered
-uint32_t ground_map(const NvnState& s, const Stage& fs, nvn_tex* nt_out = nullptr, nvn_view* nv_out = nullptr, bool* has_out = nullptr) {
+uint32_t ground_map(const NvnState& s, const Stage& fs, nvn_tex* nt_out = nullptr, nvn_view* nv_out = nullptr, bool* has_out = nullptr,
+                    uint64_t* key_out = nullptr) {
     for (const auto& td : fs.info.texture_descriptors) {
         if (td.type != Shader::TextureType::ColorArray2D) continue;
         const uint32_t handle = stage_cbuf_word(s, fs, td.cbuf_index, td.cbuf_offset);
         nvn_tex nt;
         nvn_view nv;
         bool has_view = false;
-        if (!(handle & 0xFFFFF) || !texture_of((int)(handle & 0xFFFFF), &nt, &nv, &has_view)) continue;
+        if (!(handle & 0xFFFFF) || !texture_of(s.trace_tex_pool, (int)(handle & 0xFFFFF), &nt, &nv, &has_view)) continue;
         Texture* t = texture_get(&nt, true);
         VkFormat vf = VK_FORMAT_UNDEFINED;
         if (!t || !texture_view(t, &nt, has_view ? &nv : nullptr, VK_IMAGE_VIEW_TYPE_2D_ARRAY, ViewUse::Sample, &vf) ||
             vf != VK_FORMAT_R8G8B8A8_UNORM)
             continue;
         if (nt_out) *nt_out = nt, *nv_out = nv, *has_out = has_view;
+        if (key_out) *key_out = rt_view_key(s.trace_tex_pool, handle, t->id, nv, has_view);
         return t->id;
     }
     return 0;
@@ -1288,8 +1308,10 @@ uint32_t ground_map(const NvnState& s, const Stage& fs, nvn_tex* nt_out = nullpt
 /// from the stage's uniform buffer 8
 void ground_material(State& S, const NvnState& s, const Stage& fs) {
     GroundJob j{};
-    const uint32_t map = ground_map(s, fs, &j.map, &j.map_view, &j.map_has_view);
-    if (!map || S.ground_slot.count(map)) return;
+    uint64_t map_key = 0;
+    const uint32_t map = ground_map(s, fs, &j.map, &j.map_view, &j.map_has_view, &map_key);
+    if (!map || S.ground_slot.count(map_key)) return;
+    j.map_pool = s.trace_tex_pool.cookie;
     bool found = false;
     for (const auto& td : fs.info.texture_descriptors) {
         if (td.type != Shader::TextureType::ColorArray2D) continue;
@@ -1297,12 +1319,12 @@ void ground_material(State& S, const NvnState& s, const Stage& fs) {
         nvn_tex nt;
         nvn_view nv;
         bool has_view = false;
-        if (!(handle & 0xFFFFF) || !texture_of((int)(handle & 0xFFFFF), &nt, &nv, &has_view)) continue;
+        if (!(handle & 0xFFFFF) || !texture_of(s.trace_tex_pool, (int)(handle & 0xFFFFF), &nt, &nv, &has_view)) continue;
         Texture* t = texture_get(&nt, true);
         VkFormat vf = VK_FORMAT_UNDEFINED;
         if (!t || !texture_view(t, &nt, has_view ? &nv : nullptr, VK_IMAGE_VIEW_TYPE_2D_ARRAY, ViewUse::Sample, &vf) || !is_srgb(vf))
             continue;
-        j.albedo = nt, j.albedo_view = nv, j.albedo_has_view = has_view, found = true;
+        j.albedo = nt, j.albedo_view = nv, j.albedo_has_view = has_view, j.albedo_pool = s.trace_tex_pool.cookie, found = true;
         break;
     }
     if (found && (fs.info.constant_buffer_mask & (1u << 8))) {
@@ -1322,10 +1344,10 @@ void ground_material(State& S, const NvnState& s, const Stage& fs) {
             logf("vk: rt scene: the ground's albedo array and its layers found (program's map #%u)", map);
         }
     } else {
-        if (!S.ground_seen) return;
+        if (!S.ground_seen || S.ground_known.albedo_pool != s.trace_tex_pool.cookie) return;
         const GroundJob mine = j;
         j = S.ground_known;
-        j.map = mine.map, j.map_view = mine.map_view, j.map_has_view = mine.map_has_view;
+        j.map = mine.map, j.map_view = mine.map_view, j.map_has_view = mine.map_has_view, j.map_pool = mine.map_pool;
     }
     if (S.materials_next >= kMaterials) return;
     const uint32_t used = fs.info.constant_buffer_used_sizes[8];
@@ -1336,7 +1358,7 @@ void ground_material(State& S, const NvnState& s, const Stage& fs) {
         for (uint32_t id = 0; id < 32 && n < 560; id++) n += snprintf(line + n, sizeof line - n, " %u", (j.table[id >> 2] >> ((id & 3) * 8)) & 0xff);
         logf("%s", line);
     }
-    S.ground_slot[map] = j.slot;
+    S.ground_slot[map_key] = j.slot;
     S.ground_jobs.push_back(j);
 }
 
@@ -1458,7 +1480,7 @@ void emission_note(State& S, const NvnState& s, const Stage& fs, Material& mater
     }
     const uint32_t handle = stage_cbuf_word(s, fs, mask->cbuf_index, mask->cbuf_offset);
     EmissionJob job{};
-    if (!(handle & 0xFFFFF) || !texture_of((int)(handle & 0xFFFFF), &job.tex, &job.view, &job.has_view)) return;
+    if (!(handle & 0xFFFFF) || !texture_of(s.trace_tex_pool, (int)(handle & 0xFFFFF), &job.tex, &job.view, &job.has_view)) return;
     if (const Texture* t = texture_get(&job.tex, true); !t || t->levels < 2) return;   // (a screen buffer: no glow)
     job.slot = slot;
     std::memcpy(job.scale, scale, sizeof scale);
@@ -1515,7 +1537,7 @@ void tinted_sheen(State& S, const NvnState& s, const Stage& fs, const Program& p
         if (td.cbuf_offset < 0x20 || td.cbuf_offset > 0x68) continue;
         const uint32_t handle = stage_cbuf_word(s, fs, td.cbuf_index, td.cbuf_offset);
         EmissionJob job{};
-        if (!(handle & 0xFFFFF) || !texture_of((int)(handle & 0xFFFFF), &job.tex, &job.view, &job.has_view)) continue;
+        if (!(handle & 0xFFFFF) || !texture_of(s.trace_tex_pool, (int)(handle & 0xFFFFF), &job.tex, &job.view, &job.has_view)) continue;
         Texture* t = texture_get(&job.tex, true);
         if (!t || t->type != VK_IMAGE_TYPE_2D) continue;
         VkFormat vf = VK_FORMAT_UNDEFINED;
@@ -1545,13 +1567,13 @@ void tinted_material(State& S, const NvnState& s, const Stage& fs, const Program
         nvn_tex nt;
         nvn_view nv;
         bool has_view = false;
-        if (!(handle & 0xFFFFF) || !texture_of((int)(handle & 0xFFFFF), &nt, &nv, &has_view)) continue;
+        if (!(handle & 0xFFFFF) || !texture_of(s.trace_tex_pool, (int)(handle & 0xFFFFF), &nt, &nv, &has_view)) continue;
         Texture* t = texture_get(&nt, true);
         if (!t || t->type != VK_IMAGE_TYPE_2D) continue;
         VkFormat vf = VK_FORMAT_UNDEFINED;
         const VkImageView view = texture_view(t, &nt, has_view ? &nv : nullptr, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, &vf);
         if (!view || !is_srgb(vf)) continue;
-        uint64_t tkey = t->id;
+        uint64_t tkey = rt_view_key(s.trace_tex_pool, handle, t->id, nv, has_view);
         for (int i = 0; i < 3; i++) tkey = mix(tkey, (uint64_t)std::lround(tint[i] * 1000.0f));
         if (const auto known = S.tint_slot.find(tkey); known != S.tint_slot.end()) {
             S.object_material[okey] = known->second;
@@ -1574,7 +1596,7 @@ void tinted_material(State& S, const NvnState& s, const Stage& fs, const Program
 }
 
 void material_note(State& S, const NvnState& s, const Program& p, const Geo& g, bool ground = false) {
-    const uint64_t gh = GeoHash{}(g), frame = texture_frame_no();
+    const uint64_t gh = mix(GeoHash{}(g), s.trace_tex_pool.cookie), frame = texture_frame_no();
     Material& m = S.geo_material[gh];
     m.used = texture_frame_no();
     const Stage* fs = nullptr;
@@ -1591,7 +1613,7 @@ void material_note(State& S, const NvnState& s, const Program& p, const Geo& g, 
             nvn_view nv;
             bool has_view = false;
             VkFormat vf = VK_FORMAT_UNDEFINED;
-            Texture* t = (handle & 0xFFFFF) && texture_of((int)(handle & 0xFFFFF), &nt, &nv, &has_view) ? texture_get(&nt, true) : nullptr;
+            Texture* t = (handle & 0xFFFFF) && texture_of(s.trace_tex_pool, (int)(handle & 0xFFFFF), &nt, &nv, &has_view) ? texture_get(&nt, true) : nullptr;
             if (t) texture_view(t, &nt, has_view ? &nv : nullptr, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, &vf);
             n += snprintf(line + n, sizeof line - n, " [c%u+%#x type %d: #%u nvn %d image %d view %d %ux%u/%u]", td.cbuf_index, td.cbuf_offset,
                           (int)td.type, t ? t->id : 0, t ? t->nvn_format : 0, t ? (int)t->format : 0, (int)vf, t ? t->width : 0,
@@ -1618,20 +1640,21 @@ void material_note(State& S, const NvnState& s, const Program& p, const Geo& g, 
         nvn_tex nt;
         nvn_view nv;
         bool has_view = false;
-        if (!(handle & 0xFFFFF) || !texture_of((int)(handle & 0xFFFFF), &nt, &nv, &has_view)) continue;
+        if (!(handle & 0xFFFFF) || !texture_of(s.trace_tex_pool, (int)(handle & 0xFFFFF), &nt, &nv, &has_view)) continue;
         Texture* t = texture_get(&nt, true);
         if (!t || t->type != VK_IMAGE_TYPE_2D) continue;
         VkFormat vf = VK_FORMAT_UNDEFINED;
         const VkImageView view = texture_view(t, &nt, has_view ? &nv : nullptr, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, &vf);
         if (!view || !is_srgb(vf)) continue;
-        const auto known = S.tex_slot.find(t->id);
+        const uint64_t tex_key = rt_view_key(s.trace_tex_pool, handle, t->id, nv, has_view);
+        const auto known = S.tex_slot.find(tex_key);
         if (known != S.tex_slot.end()) {
             m.slot = known->second;
             return;
         }
         if (S.materials_next >= kMaterials) return;   // (full: grey from here on)
         m.slot = S.materials_next++;
-        S.tex_slot[t->id] = m.slot;
+        S.tex_slot[tex_key] = m.slot;
         S.mean_jobs.push_back({m.slot, nt, nv, has_view});
         S.slot_mean[m.slot] = S.mean_jobs.back();
         S.st_mat[5]++;
@@ -1977,7 +2000,7 @@ void capture_static_mesh(State& S, VkCommandBuffer cmd, const Program& p) {
         nvn_tex nt;
         nvn_view nv;
         bool has_view = false;
-        if (texture_of((int)(S.mesh_tex & 0xFFFFF), &nt, &nv, &has_view))
+        if (texture_of(S.mesh_tex_pool, (int)(S.mesh_tex & 0xFFFFF), &nt, &nv, &has_view))
             if (Texture* t = texture_get(&nt, true)) alpha = texture_view(t, &nt, has_view ? &nv : nullptr, VK_IMAGE_VIEW_TYPE_2D_ARRAY, ViewUse::Sample);
     }
     const bool shape = !alpha && S.mesh_shape && S.mesh_uv && make_omm(S) && S.omm_shape;
@@ -2115,19 +2138,20 @@ void capture_mesh(State& S, VkCommandBuffer cmd, const Program& p) {
         nvn_tex nt;
         nvn_view nv;
         bool has_view = false;
-        if (texture_of((int)(S.mesh_tex & 0xFFFFF), &nt, &nv, &has_view))
+        if (texture_of(S.mesh_tex_pool, (int)(S.mesh_tex & 0xFFFFF), &nt, &nv, &has_view))
             if (Texture* t = texture_get(&nt, true)) {
                 VkFormat vf = VK_FORMAT_UNDEFINED;
                 alpha = texture_view(t, &nt, has_view ? &nv : nullptr, VK_IMAGE_VIEW_TYPE_2D_ARRAY, ViewUse::Sample, &vf);
                 alpha_texture = t->id, alpha_pack = texture_pack_generation();
                 // (its material: the array whose alpha cuts the cards is their albedo, when its view is an sRGB one)
                 if (alpha && !e.material && is_srgb(vf)) {
-                    const auto known = S.tex_slot.find(t->id);
+                    const uint64_t tex_key = rt_view_key(S.mesh_tex_pool, S.mesh_tex, t->id, nv, has_view);
+                    const auto known = S.tex_slot.find(tex_key);
                     if (known != S.tex_slot.end()) {
                         e.material = known->second;
                     } else if (S.materials_next < kMaterials) {
                         e.material = S.materials_next++;
-                        S.tex_slot[t->id] = e.material;
+                        S.tex_slot[tex_key] = e.material;
                         S.mean_jobs.push_back({e.material, nt, nv, has_view, true});
                         S.st_mat[5]++;
                     }
@@ -2470,9 +2494,9 @@ void leaf_note(State& S, const NvnState& s, const Program& p, const DrawArgs& d,
         const Shader::TextureDescriptor* td = nullptr;
         for (const auto& t : fs->info.texture_descriptors)
             if (t.type == Shader::TextureType::Color2D && (!td || t.cbuf_offset < td->cbuf_offset)) td = &t;
-        if (td) k.tex = stage_cbuf_word(s, *fs, td->cbuf_index, td->cbuf_offset);
+        if (td) k.tex = stage_cbuf_word(s, *fs, td->cbuf_index, td->cbuf_offset), k.tex_pool = s.trace_tex_pool;
         if (k.format && (k.tex & 0xFFFFF) && d.ibuf) {
-            cut_key = mix(mix(mix(mix(k.buf, k.offset), d.ibuf), k.tex), (uint64_t)d.count);
+            cut_key = mix(mix(mix(mix(mix(k.buf, k.offset), d.ibuf), k.tex_pool.cookie), k.tex), (uint64_t)d.count);
             State::LeafCut& lc = S.leaf_cuts[cut_key];
             lc.used = texture_frame_no();
             if (!lc.prims) lc.c = k, lc.ibuf = d.ibuf, lc.itype = (uint32_t)d.itype, lc.prims = (uint32_t)d.count / 3, lc.base_vertex = (uint32_t)std::max(0, d.base_vertex);
@@ -2505,6 +2529,7 @@ void cut_note(const NvnState& s, const Program& p, Cut& c) {
     if (!s.vbuf[stream].address || !s.vstream[stream].stride || s.vstream[stream].divisor || s.vbuf[stream].size < (uint64_t)uv.offset + 8)
         return;
     Cut k;
+    k.tex_pool = s.trace_tex_pool;
     for (const Stage& st : p.stages) {
         const bool block = (st.info.constant_buffer_mask & (1u << 5)) != 0;
         if (st.nvn_stage == 0 && block && st.info.constant_buffer_used_sizes[5] >= 24) {
@@ -2558,6 +2583,7 @@ void holes_note(const NvnState& s, const Program& p, Cut& c) {
             if (!std::isfinite(f[i])) return;
         }
         Cut k;
+        k.tex_pool = s.trace_tex_pool;
         k.tex = stage_cbuf_word(s, st, td->cbuf_index, td->cbuf_offset);
         if (!(k.tex & 0xFFFFF) || f[20] * f[32] == 0.0f) return;
         k.m[0] = f[20] * f[32], k.m[1] = 0, k.m[2] = 0, k.m[3] = f[20] * f[32];
@@ -3153,7 +3179,7 @@ void scene_note_draw(const NvnState& s, const Program& p, const DrawArgs& d, con
             // (the texture coordinates and the layer), and an array texture in the fragment stage, its first the alpha's)
             // (or, the large leaves: its last two lines a generic's x and y, and a fragment stage that discards with no
             // texture at all, by a shape of the coordinates against the material block's threshold: rt_scene_omm.comp's SHAPE)
-            S.mesh_pending = true, S.mesh_uv = 0, S.mesh_tex = 0, S.mesh_shape = false, S.mesh_threshold = 0.5f;
+            S.mesh_pending = true, S.mesh_uv = 0, S.mesh_tex = 0, S.mesh_tex_pool = s.trace_tex_pool, S.mesh_shape = false, S.mesh_threshold = 0.5f;
             S.mesh_ccw = s.poly.front == NVN_FRONT_FACE_CCW;
             bool two = false, bare = false;
             for (const Stage& st : p.stages) {
@@ -3169,7 +3195,7 @@ void scene_note_draw(const NvnState& s, const Program& p, const DrawArgs& d, con
                     const Shader::TextureDescriptor* td = nullptr;
                     for (const auto& t : st.info.texture_descriptors)
                         if (t.type == Shader::TextureType::ColorArray2D && (!td || t.cbuf_offset < td->cbuf_offset)) td = &t;
-                    if (td) S.mesh_tex = stage_cbuf_word(s, st, td->cbuf_index, td->cbuf_offset);
+                    if (td) S.mesh_tex = stage_cbuf_word(s, st, td->cbuf_index, td->cbuf_offset), S.mesh_tex_pool = s.trace_tex_pool;
                     bare = st.info.texture_descriptors.empty();
                     if (bare && (st.info.constant_buffer_mask & (1u << 5)) && st.info.constant_buffer_used_sizes[5] >= 0x1b4) {
                         const uint32_t w = stage_cbuf_word(s, st, 5, 0x1b0);
@@ -3225,6 +3251,7 @@ void scene_note_draw(const NvnState& s, const Program& p, const DrawArgs& d, con
         d.base_vertex < 0 || !d.ibuf || d.ibuf % ((uint64_t)1 << d.itype) || S.notes.size() >= 32768)
         return leave(R_LAYOUT);
     Note n;
+    n.texture_pool_cookie = s.trace_tex_pool.cookie;
     n.g.vbuf = vbuf, n.g.vsize = vsize, n.g.ibuf = d.ibuf, n.g.stride = stride, n.g.pos = pos.offset;
     n.g.count = d.count - d.count % 3, n.g.base_vertex = d.base_vertex, n.g.itype = (uint8_t)d.itype, n.g.half = half;
     n.object = s.ubo[0][1].addr;
@@ -3290,7 +3317,7 @@ hit::Region cut_bits(const Note& n, uint64_t frame, hit::Why* why = nullptr) {
     hit::Source s;
     s.geometry = GeoHash{}(n.g), s.vbuf = n.g.vbuf, s.vsize = n.g.vsize, s.ibuf = n.g.ibuf, s.count = n.g.count, s.base_vertex = n.g.base_vertex;
     s.itype = n.g.itype, s.cbuf = n.c.buf, s.csize = n.c.size, s.cstride = n.c.stride, s.coffset = n.c.offset, s.cformat = n.c.format;
-    s.ctexture = n.c.tex, s.threshold = n.c.threshold;
+    s.ctexture = n.c.tex, s.ctexture_pool = n.c.tex_pool, s.threshold = n.c.threshold;
     std::memcpy(s.m, n.c.m, sizeof s.m);
     return hit::cut(s, frame, why);
 }
@@ -3527,9 +3554,10 @@ VkAccelerationStructureKHR scene_tlas(VkCommandBuffer cmd) {
         VkAccelerationStructureInstanceKHR in{};
         const uint64_t ngh = GeoHash{}(n.g);   // (once: the materials, the big list, the hit records and the logged frame ask it)
         std::memcpy(in.transform.matrix, m, 48);
-        const auto material = S.geo_material.find(ngh);
+        const uint64_t material_geo = mix(GeoHash{}(n.g), n.texture_pool_cookie);
+        const auto material = S.geo_material.find(material_geo);
         if (material != S.geo_material.end()) material->second.used = frame;
-        const auto tinted = n.object ? S.object_material.find(mix(GeoHash{}(n.g), n.object)) : S.object_material.end();
+        const auto tinted = n.object ? S.object_material.find(mix(material_geo, n.object)) : S.object_material.end();
         in.instanceCustomIndex = tinted != S.object_material.end() ? tinted->second : material != S.geo_material.end() ? material->second.slot : 0;
         if (n.terrain) {   // (a terrain patch: its map's material)
             const auto g = S.ground_slot.find(n.ground);
@@ -3894,7 +3922,7 @@ VkAccelerationStructureKHR scene_tlas(VkCommandBuffer cmd) {
                 nvn_tex nt;
                 nvn_view nv;
                 bool has_view = false;
-                if (texture_of((int)(n.c.tex & 0xFFFFF), &nt, &nv, &has_view))
+                if (texture_of(n.c.tex_pool, (int)(n.c.tex & 0xFFFFF), &nt, &nv, &has_view))
                     if (Texture* mt = texture_get(&nt, true))
                         hole_view = texture_view(mt, &nt, has_view ? &nv : nullptr, VK_IMAGE_VIEW_TYPE_2D_ARRAY, ViewUse::Sample);
             }
@@ -3950,7 +3978,7 @@ VkAccelerationStructureKHR scene_tlas(VkCommandBuffer cmd) {
                 nvn_tex nt;
                 nvn_view nv;
                 bool has_view = false;
-                if (texture_of((int)(n.tex & 0xFFFFF), &nt, &nv, &has_view))
+                if (texture_of(n.tex_pool, (int)(n.tex & 0xFFFFF), &nt, &nv, &has_view))
                     if (Texture* ht = texture_get(&nt, true))
                         hv = texture_view(ht, &nt, has_view ? &nv : nullptr, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample);
                 const uint64_t va = guest_address(g.vbuf, g.vsize);
@@ -4034,7 +4062,7 @@ VkAccelerationStructureKHR scene_tlas(VkCommandBuffer cmd) {
                 nvn_tex nt;
                 nvn_view nv;
                 bool has_view = false;
-                if ((cut_vertices = guest_address(n.c.buf, n.c.size)) && texture_of((int)(n.c.tex & 0xFFFFF), &nt, &nv, &has_view))
+                if ((cut_vertices = guest_address(n.c.buf, n.c.size)) && texture_of(n.c.tex_pool, (int)(n.c.tex & 0xFFFFF), &nt, &nv, &has_view))
                     if (Texture* t = texture_get(&nt, true))
                         cut_view = texture_view(t, &nt, has_view ? &nv : nullptr, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample);
             }
@@ -4403,7 +4431,7 @@ VkAccelerationStructureKHR scene_tlas(VkCommandBuffer cmd) {
             nvn_view nv;
             bool has_view = false;
             VkImageView view = VK_NULL_HANDLE;
-            if (ua0 && ia && texture_of((int)(lc.c.tex & 0xFFFFF), &nt, &nv, &has_view))
+            if (ua0 && ia && texture_of(lc.c.tex_pool, (int)(lc.c.tex & 0xFFFFF), &nt, &nv, &has_view))
                 if (Texture* t = texture_get(&nt, true)) view = texture_view(t, &nt, has_view ? &nv : nullptr, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample);
             if (!view || ostart + bytes > S.omm_arena_bytes) continue;
             VkMicromapUsageEXT usage{lc.prims, leaf_level, VK_OPACITY_MICROMAP_FORMAT_2_STATE_EXT};

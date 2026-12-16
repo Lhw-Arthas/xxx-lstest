@@ -54,6 +54,8 @@ struct SsboEntry {
 struct State {
     uint64_t reg_gen;
     uint64_t samp_gen;
+    uint64_t tex_pool_cookie, samp_pool_cookie;
+    bool have_pools;
     uint32_t gen_tag;
     uint32_t slot0_ver;
     VkSampler zero_sampler[2];
@@ -62,6 +64,20 @@ struct State {
     SsboEntry ssbo_ways[kSsboSets][kSsboWays];
     uint8_t ssbo_mru[kSsboSets];
 };
+
+// The raw handle is pool-local. Switching either namespace invalidates image/sampler memos,
+// even with identical bindings and registration generations on another NVN queue.
+inline void select_pools(State& st, uint64_t texture, uint64_t sampler) {
+    if (st.have_pools && st.tex_pool_cookie == texture && st.samp_pool_cookie == sampler) return;
+    st.have_pools = true;
+    st.tex_pool_cookie = texture, st.samp_pool_cookie = sampler;
+    if (++st.gen_tag == 0) {
+        std::memset(st.ways, 0, sizeof st.ways);
+        st.gen_tag = 1;
+    }
+    st.zero_sampler[0] = st.zero_sampler[1] = VK_NULL_HANDLE;
+    st.reg_gen = 0, st.samp_gen = 0;
+}
 
 struct HitResult {
     VkDescriptorImageInfo img;

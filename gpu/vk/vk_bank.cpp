@@ -30,15 +30,28 @@ struct TexReg {
     nvn_tex t{};
     nvn_view v{};
     bool has_view = false, ok = false, released = false;
+    pool_trace::Entry trace{};
 };
 struct SampReg {
     nvn_samp_par p{};
+    pool_trace::Entry trace{};
     bool ok = false;
 };
 std::mutex reg_mu;
-std::vector<TexReg> tex_regs;
-std::vector<SampReg> samp_regs;
-std::unordered_map<uint64_t, std::vector<int>> regs_by_serial;
+// Namespace 0 is reserved for the legacy, explicitly unscoped API. A selected pool never falls back to it.
+std::unordered_map<uint64_t, std::vector<TexReg>> tex_pools;
+std::unordered_map<uint64_t, std::vector<SampReg>> samp_pools;
+pool_trace::Ledger tex_pool_trace, samp_pool_trace;   // bounded, under reg_mu; diagnostic only
+struct RegSlot {
+    uint64_t cookie;
+    int id;
+    bool operator==(const RegSlot&) const = default;
+};
+std::unordered_map<uint64_t, std::vector<RegSlot>> regs_by_serial;
+bool pool_slot_valid(const nvn_pool_trace& pool, int id, int kind) {
+    if (id < 0 || id >= (kind ? 1 << 12 : 1 << 20)) return false;
+    return !pool.cookie || (pool.kind == kind && pool.size > 0 && id < pool.size);
+}
 std::atomic<uint64_t> reg_gen{1};   // (bumped by every texture registration: resolved handles go stale)
 std::atomic<uint64_t> samp_gen{1};  // (bumped when a sampler registration's contents change: sampler_for's cache, vk_draw.cpp)
 // (and a version a slot: caches of what a slot resolves to check theirs, not every registration's)
@@ -147,18 +160,20 @@ const void* descriptor_ok(const void* p, size_t n) {
     if (logged++ < 8) logf("vk: descriptor outside guest memory: refused");
     return nullptr;
 }
-void register_texture(int id, const nvn_tex* t, const nvn_view* v) {
+void register_texture(int id, const nvn_tex* t, const nvn_view* v, const nvn_pool_trace* trace) {
     if (id < 0 || id >= (1 << 20) || !t) return;
     t = (const nvn_tex*)descriptor_ok(t, sizeof(nvn_tex));
     if (!t) return;
     v = (const nvn_view*)descriptor_ok(v, sizeof(nvn_view));   // a bad view only loses the view
-    register_texture_copy(id, *t, v);
+    register_texture_copy(id, *t, v, trace);
 }
-void register_texture_copy(int id, const nvn_tex& tex, const nvn_view* v) {
-    if (id < 0 || id >= (1 << 20)) return;
+void register_texture_copy(int id, const nvn_tex& tex, const nvn_view* v, const nvn_pool_trace* trace) {
+    const nvn_pool_trace pool = trace ? *trace : nvn_pool_trace{};
+    if (!pool_slot_valid(pool, id, 0)) return;
     const nvn_tex* t = &tex;
     std::lock_guard lk(reg_mu);
-    if ((size_t)id >= tex_regs.size()) tex_regs.resize((size_t)id + 1024);
+    auto& tex_regs = tex_pools[pool.cookie];
+    if ((size_t)id >= tex_regs.size()) tex_regs.resize((size_t)id + 1);
     TexReg& r = tex_regs[id];
     {   // (slots registered again at another size: the dynamic resolution's steps, counted and logged now and then)
         static int64_t resized, all;
@@ -176,7 +191,7 @@ void register_texture_copy(int id, const nvn_tex& tex, const nvn_view* v) {
     if (r.ok) {
         auto it = regs_by_serial.find(r.t.serial);
         if (it != regs_by_serial.end()) {
-            std::erase(it->second, id);
+            std::erase(it->second, RegSlot{pool.cookie, id});
             if (it->second.empty()) regs_by_serial.erase(it);
         }
     }
@@ -185,7 +200,12 @@ void register_texture_copy(int id, const nvn_tex& tex, const nvn_view* v) {
     r.v = v ? *v : nvn_view{};
     r.ok = true;
     r.released = false;
-    regs_by_serial[t->serial].push_back(id);
+    static const bool tracing = env_on("RX_VK_POOL_TRACE");
+    if (tracing) {
+        r.trace = pool_trace::texture(trace, tex, v);
+        tex_pool_trace.note((uint32_t)id, r.trace);
+    }
+    regs_by_serial[t->serial].push_back({pool.cookie, id});
     slot_versions[id].fetch_add(1, std::memory_order_acq_rel);
     reg_gen++;   // (after the slot's version: the note at reg_gen)
 }
@@ -195,23 +215,30 @@ uint32_t texture_slot_version(int id) {
 uint64_t registrations_generation() {
     return reg_gen.load(std::memory_order_acquire);
 }
-void register_sampler(int id, const nvn_samp_par* p) {
+void register_sampler(int id, const nvn_samp_par* p, const nvn_pool_trace* trace) {
     if (id < 0 || id >= (1 << 12) || !p) return;
     p = (const nvn_samp_par*)descriptor_ok(p, sizeof(nvn_samp_par));
     if (!p) return;
-    register_sampler_copy(id, *p);
+    register_sampler_copy(id, *p, trace);
 }
-void register_sampler_copy(int id, const nvn_samp_par& par) {
-    if (id < 0 || id >= (1 << 12)) return;
+void register_sampler_copy(int id, const nvn_samp_par& par, const nvn_pool_trace* trace) {
+    const nvn_pool_trace pool = trace ? *trace : nvn_pool_trace{};
+    if (!pool_slot_valid(pool, id, 1)) return;
     const nvn_samp_par* p = &par;
     std::lock_guard lk(reg_mu);
-    if ((size_t)id >= samp_regs.size()) samp_regs.resize((size_t)id + 256);
+    auto& samp_regs = samp_pools[pool.cookie];
+    if ((size_t)id >= samp_regs.size()) samp_regs.resize((size_t)id + 1);
     // (sampler_for's cache goes stale only when a registration's contents change, not at each rewrite of the same)
     const bool same = samp_regs[id].ok && !std::memcmp(&samp_regs[id].p, p, sizeof *p);
     samp_regs[id].p = *p;
     samp_regs[id].ok = true;
-    if (!same) samp_gen.fetch_add(1, std::memory_order_acq_rel);
-    samp_versions[id].fetch_add(1, std::memory_order_acq_rel);   // (longshot: caches of what an id resolves to check this)
+    static const bool tracing = env_on("RX_VK_POOL_TRACE");
+    if (tracing) {
+        samp_regs[id].trace = pool_trace::sampler(trace, par);
+        samp_pool_trace.note((uint32_t)id, samp_regs[id].trace);
+    }
+    samp_versions[id].fetch_add(1, std::memory_order_acq_rel);
+    if (!same) samp_gen.fetch_add(1, std::memory_order_acq_rel); // publish the generation LAST, as for textures
 }
 uint32_t sampler_slot_version(int id) {
     return id >= 0 && id < kSampVersions ? samp_versions[id].load(std::memory_order_acquire) : 0;
@@ -226,22 +253,77 @@ void texture_released(uint64_t serial) {
     std::lock_guard lk(reg_mu);
     auto it = regs_by_serial.find(serial);
     if (it == regs_by_serial.end()) return;
-    for (int id : it->second)
-        if (id >= 0 && (size_t)id < tex_regs.size()) tex_regs[id].released = true, slot_versions[id].fetch_add(1);
+    for (const RegSlot& slot : it->second) {
+        auto p = tex_pools.find(slot.cookie);
+        if (p != tex_pools.end() && (size_t)slot.id < p->second.size()) {
+            p->second[slot.id].released = true;
+            slot_versions[slot.id].fetch_add(1);
+        }
+    }
     reg_gen++;   // (after the slots' versions: the note at reg_gen)
 }
-bool texture_of(int id, nvn_tex* t, nvn_view* v, bool* has_view) {
+bool texture_of(const nvn_pool_trace& pool, int id, nvn_tex* t, nvn_view* v, bool* has_view) {
+    if (!pool_slot_valid(pool, id, 0)) return false;
     std::lock_guard lk(reg_mu);
-    if (id < 0 || (size_t)id >= tex_regs.size() || !tex_regs[id].ok) return false;
-    const TexReg& r = tex_regs[id];
+    const auto p = tex_pools.find(pool.cookie);
+    if (p == tex_pools.end() || (size_t)id >= p->second.size() || !p->second[id].ok) return false;
+    const TexReg& r = p->second[id];
     *t = r.t, *v = r.v, *has_view = r.has_view;
     return true;
 }
-bool sampler_of(int id, nvn_samp_par* p) {
+bool sampler_of(const nvn_pool_trace& pool, int id, nvn_samp_par* p) {
+    if (!pool_slot_valid(pool, id, 1)) return false;
     std::lock_guard lk(reg_mu);
-    if (id < 0 || (size_t)id >= samp_regs.size() || !samp_regs[id].ok) return false;
-    *p = samp_regs[id].p;
+    const auto bank = samp_pools.find(pool.cookie);
+    if (bank == samp_pools.end() || (size_t)id >= bank->second.size() || !bank->second[id].ok) return false;
+    *p = bank->second[id].p;
     return true;
+}
+// Called in the same FIFO as registrations and submits; a new Initialize has a fresh cookie.
+void descriptor_pool_released(const nvn_pool_trace& pool) {
+    if (!pool.cookie) return;
+    std::lock_guard lk(reg_mu);
+    if (pool.kind == 0) {
+        const auto p = tex_pools.find(pool.cookie);
+        if (p == tex_pools.end()) return;
+        for (size_t id = 0; id < p->second.size(); ++id) {
+            const TexReg& r = p->second[id];
+            if (!r.ok) continue;
+            const auto it = regs_by_serial.find(r.t.serial);
+            if (it != regs_by_serial.end()) {
+                std::erase(it->second, RegSlot{pool.cookie, (int)id});
+                if (it->second.empty()) regs_by_serial.erase(it);
+            }
+            slot_versions[id].fetch_add(1, std::memory_order_acq_rel);
+        }
+        tex_pools.erase(p);
+        reg_gen.fetch_add(1, std::memory_order_acq_rel);
+    } else if (pool.kind == 1) {
+        const auto p = samp_pools.find(pool.cookie);
+        if (p == samp_pools.end()) return;
+        for (size_t id = 0; id < p->second.size(); ++id)
+            if (p->second[id].ok) samp_versions[id].fetch_add(1, std::memory_order_acq_rel);
+        samp_pools.erase(p);
+        samp_gen.fetch_add(1, std::memory_order_acq_rel);
+    }
+}
+
+void registration_pool_trace(bool sampler, const nvn_pool_trace& pool, uint32_t slot,
+                             pool_trace::Entry* expected, pool_trace::Entry* winner, uint64_t* dropped) {
+    std::lock_guard lk(reg_mu);
+    const auto& ledger = sampler ? samp_pool_trace : tex_pool_trace;
+    *expected = ledger.get(pool, slot);
+    *winner = {};
+    if (sampler) {
+        const auto p = samp_pools.find(pool.cookie);
+        if (pool_slot_valid(pool, (int)slot, 1) && p != samp_pools.end() && slot < p->second.size() && p->second[slot].ok)
+            *winner = p->second[slot].trace;
+    } else {
+        const auto p = tex_pools.find(pool.cookie);
+        if (pool_slot_valid(pool, (int)slot, 0) && p != tex_pools.end() && slot < p->second.size() && p->second[slot].ok)
+            *winner = p->second[slot].trace;
+    }
+    *dropped = ledger.dropped;
 }
 
 void driver_bank(const NvnState& s, int bank, int stage, uint8_t d[0xA00]) {

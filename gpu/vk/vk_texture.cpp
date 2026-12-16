@@ -5943,7 +5943,9 @@ VkImageView texture_view(Texture* tex, const nvn_tex* t, const nvn_view* v, VkIm
         if (type == VK_IMAGE_VIEW_TYPE_2D) nlayers = 1;
         break;
     case VK_IMAGE_VIEW_TYPE_3D:
-        if (tex->type != VK_IMAGE_TYPE_3D) { if (tex->type == VK_IMAGE_TYPE_2D && use == ViewUse::Sample) { type = VK_IMAGE_VIEW_TYPE_2D; layer0 = 0; nlayers = 1; break; } return VK_NULL_HANDLE; }
+        // The SPIR-V image Dim is 3D: a 2D view of a 2D image is not a compatible descriptor,
+        // even when the game's texture handle names a 2D NVN target.
+        if (tex->type != VK_IMAGE_TYPE_3D) return VK_NULL_HANDLE;
         layer0 = 0, nlayers = 1;
         break;
     case VK_IMAGE_VIEW_TYPE_CUBE: case VK_IMAGE_VIEW_TYPE_CUBE_ARRAY:

@@ -5,6 +5,7 @@
 #include <cstdint>
 
 #include "vk_api.h"
+#include "pool_trace.h"
 
 namespace mkwvk {
 
@@ -16,6 +17,8 @@ struct NvnState {
     bool has_prog = false;
     nvn_p_bind_buf ubo[kNvnStages][16]{}, ssbo[kNvnStages][16]{};
     uint64_t tex[kNvnStages][128]{}, samp[kNvnStages][128]{}, img[kNvnStages][32]{};
+    // Immutable pool instance identities, copied with state/jobs; required even when tracing is off.
+    nvn_pool_trace trace_tex_pool{}, trace_samp_pool{};
     nvn_blend_st blend[8]{};
     nvn_color_st color{};
     nvn_chmask_st chmask{0xffffffffu};
@@ -61,21 +64,31 @@ struct NvnState {
     uint64_t xfb_counter_addr = 0;
 };
 
+/// Keep the command buffer's pool snapshot, not its mutable guest object.
+inline void trace_pool_selection(NvnState& s, bool texture, const nvn_pool_trace& pool) {
+    if (texture) s.trace_tex_pool = pool;
+    else s.trace_samp_pool = pool;
+}
+
 // texture / sampler pool registrations (by handle id), as nvn_register_* keep them in the WebGPU renderer
-void register_texture(int id, const nvn_tex* t, const nvn_view* v);
-void register_sampler(int id, const nvn_samp_par* p);
+void register_texture(int id, const nvn_tex* t, const nvn_view* v, const nvn_pool_trace* trace = nullptr);
+void register_sampler(int id, const nvn_samp_par* p, const nvn_pool_trace* trace = nullptr);
 /// (the same with a copy already checked: the replay thread's, in order with the submits)
-void register_texture_copy(int id, const nvn_tex& t, const nvn_view* v);
-void register_sampler_copy(int id, const nvn_samp_par& p);
+void register_texture_copy(int id, const nvn_tex& t, const nvn_view* v, const nvn_pool_trace* trace = nullptr);
+void register_sampler_copy(int id, const nvn_samp_par& p, const nvn_pool_trace* trace = nullptr);
 /// The pointers' checks for a registration's copy (null when refused)
 const void* descriptor_ok(const void* p, size_t n);
 void texture_released(uint64_t serial);
-bool texture_of(int id, nvn_tex* t, nvn_view* v, bool* has_view);
+// Coherent diagnostic snapshot, protected by the registration lock. Never changes a lookup result.
+void registration_pool_trace(bool sampler, const nvn_pool_trace& pool, uint32_t slot,
+                             pool_trace::Entry* expected, pool_trace::Entry* winner, uint64_t* dropped);
+bool texture_of(const nvn_pool_trace& pool, int id, nvn_tex* t, nvn_view* v, bool* has_view);
+void descriptor_pool_released(const nvn_pool_trace& pool);
 void cs_slot_counts(const NvnState& s, uint32_t* tex, uint32_t* img);   // (longshot) the compute program's slot counts
 /// (longshot) set while a seed compute program is translated: its control section, which the c0 layout is read from in place of
 /// the bound program's (vk_bank.cpp)
 extern thread_local const uint8_t* seed_cs_control;
-bool sampler_of(int id, nvn_samp_par* p);
+bool sampler_of(const nvn_pool_trace& pool, int id, nvn_samp_par* p);
 /// Changes whenever a texture slot may resolve to another texture (a registration, a texture finalized)
 uint64_t registrations_generation();
 /// Changes whenever the slot may resolve to another texture (its registrations, its texture finalized)

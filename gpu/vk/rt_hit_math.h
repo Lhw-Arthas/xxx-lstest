@@ -207,12 +207,14 @@ inline uint32_t bits_of(float f) {
 struct CutKey {
     uint64_t geometry = 0;   // (the scene's hash of the draw's vertex stream and index range)
     uint64_t buffer = 0;     // (the coordinates' vertex stream)
+    uint64_t texture_pool = 0; // (descriptor-pool instance: local handles can alias across pools)
     uint32_t offset = 0, stride = 0, format = 0, texture = 0, level = 0;
     float m[6]{};
     float threshold = 0;
     uint64_t hash() const {
         uint64_t h = mix(0x7a1fa5ull, geometry);
         h = mix(h, buffer);
+        h = mix(h, texture_pool);
         for (uint32_t v : {offset, stride, format, texture, level}) h = mix(h, v);
         for (float f : m) h = mix(h, bits_of(f));
         return mix(h, bits_of(threshold));

@@ -366,7 +366,7 @@ Region cut(const Source& s, uint64_t frame, Why* why) {
     if (!make_once(S) || s.count < 3 || s.itype < 1 || s.itype > 2) return done({}, Why::kNotBaked);
     rt_hit::CutKey key;
     key.geometry = s.geometry, key.buffer = s.cbuf, key.offset = s.coffset, key.stride = s.cstride, key.format = s.cformat;
-    key.texture = s.ctexture, key.level = kLevel, key.threshold = s.threshold;
+    key.texture = s.ctexture, key.texture_pool = s.ctexture_pool.cookie, key.level = kLevel, key.threshold = s.threshold;
     std::memcpy(key.m, s.m, sizeof key.m);
     const uint64_t h = key.hash();
     Entry& e = S.entries[h];
@@ -391,7 +391,7 @@ Region cut(const Source& s, uint64_t frame, Why* why) {
     bool has_view = false;
     VkImageView view = VK_NULL_HANDLE;
     uint32_t texture_id = 0;
-    if (ia && ca && texture_of(static_cast<int>(s.ctexture & 0xFFFFF), &nt, &nv, &has_view))
+    if (ia && ca && texture_of(s.ctexture_pool, static_cast<int>(s.ctexture & 0xFFFFF), &nt, &nv, &has_view))
         if (Texture* t = texture_get(&nt, true))
             view = texture_view(t, &nt, has_view ? &nv : nullptr, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample), texture_id = t->id;
     if (!view) {   // (its texture is not there yet: asked again in a little while)

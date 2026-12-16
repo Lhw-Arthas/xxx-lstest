@@ -138,6 +138,7 @@ extern std::atomic<uint32_t> g_table_check_unchecked;
 
 namespace mkwvk {
 static bool route_scene_format(VkFormat f);   // (the FPS counter footer's, below upscale_stub)
+static bool xc3_sdr_composite(VkCommandBuffer cmd, Texture* src, Texture* dst);
 // (EvilOOT, RX_VK_DRAW_STATS: the pointer table's regions, vk_bank.cpp)
 struct PointerEntry { uint64_t addr, size; };
 const PointerEntry* pointer_table(const NvnState& s, int stage);
@@ -1547,7 +1548,6 @@ bool pcache_drop_stale() {
     return dropped;
 }
 static bool movie_upscale_prewarm();
-static bool xc3_sdr_composite(VkCommandBuffer cmd, Texture* src, Texture* dst);
 
 static VkPipeline movie_upscale_pipe = VK_NULL_HANDLE;
 static VkPipelineLayout movie_upscale_layout = VK_NULL_HANDLE;
@@ -4504,40 +4504,47 @@ float upscale_lod_bias() {
 }
 /// compare: the shader reads depth with a reference (a sampler without one cannot compare). one_level: the image bound with it
 /// has a single level, and the Anisotropic filtering row's anisotropy is not added (the game's own stays)
-VkSampler sampler_make(int id, bool compare, bool one_level);
+VkSampler sampler_make(const nvn_pool_trace& pool, int id, bool compare, bool one_level);
 // (each texture of each draw found its sampler through reg_mu, a copy of the registration, a hash of it and a map lookup:
 // ~48000 times a frame at 3000 draws. Now a thread's table by id and compare, good while no sampler registration's contents
 // changed (sampler_registrations_generation). RX_VK_SAMPLER_CACHE=0 turns off both this table and the parameters' cache inside
 // sampler_make; =1 or the Sampler cache row turns the parameters' cache on (this table stays on, as it is without the option)
 bool sampler_cache_on();   // (longshot, RX_VK_SAMPLER_CACHE and the Sampler cache row: defined below with the descriptor fingerprint's)
-VkSampler sampler_for(int id, bool compare, bool one_level) {
+VkSampler sampler_for(const nvn_pool_trace& pool, int id, bool compare, bool one_level) {
     static const bool on = !getenv("RX_VK_SAMPLER_CACHE") || atoi(getenv("RX_VK_SAMPLER_CACHE")) != 0;
-    if (!on || id < 0 || id >= 4096) return sampler_make(id, compare, one_level);
-    struct Entry { uint64_t gen; VkSampler s; uint64_t frame; };
+    if (!on || id < 0 || id >= 4096) return sampler_make(pool, id, compare, one_level);
+    struct Entry { uint64_t gen; VkSampler s; uint64_t frame; uint64_t cookie; };
     static thread_local Entry table[2][2][4096];   // (gen 0: never filled; the generation starts at 1)
     const uint64_t gen = sampler_registrations_generation();   // (read first: a registration after it makes the next call miss)
     // (near the device's sampler limit, an entry lasts a present: the book sees the samplers in use, sampler_book)
     const uint64_t frame = sampler_book.watching.load(std::memory_order_relaxed) ? texture_frame_no() : 0;
     Entry& e = table[compare ? 1 : 0][one_level ? 1 : 0][id];
-    if (e.gen == gen && e.frame == frame) return e.s;
-    const VkSampler made = sampler_make(id, compare, one_level);
-    if (made) e = {gen, made, frame};   // (a failed creation is retryable without a new registration)
+    if (e.gen == gen && e.frame == frame && e.cookie == pool.cookie) return e.s;
+    const VkSampler made = sampler_make(pool, id, compare, one_level);
+    if (made) e = {gen, made, frame, pool.cookie};   // (a failed creation is retryable without a new registration)
     return made;
 }
-VkSampler sampler_make(int id, bool compare, bool one_level) {
+bool sampler_parameters(const nvn_pool_trace& pool, int id, nvn_samp_par* result) {
     nvn_samp_par p{};
     bool known = false;
     if (sampler_cache_on()) {   // (longshot: what an id holds stays cached with its version on this thread: resolving an id
-        static thread_local std::unordered_map<int, std::pair<uint32_t, nvn_samp_par>> seen;   // (that was not registered
+        struct Params { uint64_t cookie; uint32_t version; nvn_samp_par p; };
+        static thread_local std::unordered_map<int, Params> seen;   // (that was not registered
         const uint32_t v = sampler_slot_version(id);                                            // (anew takes no lock)
-        if (auto it = seen.find(id); it != seen.end() && it->second.first == v)
-            p = it->second.second, known = true;
-        else if (sampler_of(id, &p)) {
+        if (auto it = seen.find(id); it != seen.end() && it->second.cookie == pool.cookie && it->second.version == v)
+            p = it->second.p, known = true;
+        else if (sampler_of(pool, id, &p)) {
             known = true;
-            try { seen[id] = {v, p}; } catch (const std::exception&) {}   // (only an acceleration cache)
+            try { seen[id] = {pool.cookie, v, p}; } catch (const std::exception&) {}   // (only an acceleration cache)
         }
     } else
-        known = sampler_of(id, &p);
+        known = sampler_of(pool, id, &p);
+    *result = p;
+    return known;
+}
+VkSampler sampler_make(const nvn_pool_trace& pool, int id, bool compare, bool one_level) {
+    nvn_samp_par p{};
+    const bool known = sampler_parameters(pool, id, &p);
     if (!known) p.minf = NVN_MIN_FILTER_LINEAR, p.magf = NVN_MAG_FILTER_LINEAR, p.lod_max = 1000.0f;
     const float up_bias = p.lod_bias < 0.0f ? upscale_lod_bias() : 0.0f;   // (the game's upscaled materials only)
     uint32_t up_bits;
@@ -4805,6 +4812,7 @@ struct HandleHit {
     bool sampling;    // (its use reads the texture's contents)
     uint32_t tex_id;  // (the texture's creation number, 0 for none: texture_still_resolved)
     VkFormat format;  // (the resolved view format, which can differ from the image format)
+    uint64_t pool_cookie;
 };
 TLS_OBJECT(handle_hits, FlatMap<uint64_t, HandleHit>)
 // (longshot) RX_VK_TRACE_TEX=<w>x<h>,...: each draw sampling a texture of that size is logged with its state, every 30th frame, 600 lines: a
@@ -4843,7 +4851,7 @@ bool log_img_wanted(uint64_t key) {   // (longshot) RX_VK_LOG_IMG=<key prefix,..
     return false;
 }
 
-VkImageView texture_view_of(uint32_t handle, VkImageViewType want, ViewUse use, VkFormat storage_as = VK_FORMAT_UNDEFINED,
+VkImageView texture_view_of(const nvn_pool_trace& pool, uint32_t handle, VkImageViewType want, ViewUse use, VkFormat storage_as = VK_FORMAT_UNDEFINED,
                             Texture** tex_out = nullptr, uint32_t* level_out = nullptr) {
     const uint32_t version = texture_slot_version((int)(handle & 0xFFFFF));
     const uint64_t dgen = texture_destroy_generation();
@@ -4857,18 +4865,18 @@ VkImageView texture_view_of(uint32_t handle, VkImageViewType want, ViewUse use, 
             logf("vk: handle hits %lld, new %lld, slot re-registered %lld, a texture destroyed %lld", (long long)st_hit,
                  (long long)st_new, (long long)st_ver, (long long)st_gen);
         if (it == handle_hits().end()) st_new++;
-        else if (it->second.version != version) st_ver++;
+        else if (it->second.pool_cookie != pool.cookie || it->second.version != version) st_ver++;
         else if (it->second.destroy_gen != dgen) st_gen++;
         else st_hit++;
     }
     // (RX_VK_EXACT_STALE=0: as before) a texture went since, but not this handle's: what it resolved to stands
     static const bool exact = [] { const char* e = getenv("RX_VK_EXACT_STALE"); return !(e && env_value_off(e)); }();
-    if (exact && it != handle_hits().end() && it->second.version == version && it->second.destroy_gen != dgen &&
+    if (exact && it != handle_hits().end() && it->second.pool_cookie == pool.cookie && it->second.version == version && it->second.destroy_gen != dgen &&
         texture_still_resolved(it->second.tex_id, it->second.destroy_gen, dgen))
         it->second.destroy_gen = dgen;
     // (longshot) and a texture pack's override that came or went since stands for no resolved view: not even one the exact
     // path above kept (texture_pack_generation moves without destroy_gen)
-    if (it != handle_hits().end() && it->second.version == version && it->second.destroy_gen == dgen &&
+    if (it != handle_hits().end() && it->second.pool_cookie == pool.cookie && it->second.version == version && it->second.destroy_gen == dgen &&
         it->second.pack_gen == pgen) {
         if (it->second.tex && it->second.tex_epoch != texture_epoch()) {   // (once a submission: its age and contents)
             if (!texture_touch_quick(it->second.tex, it->second.sampling)) texture_touch(it->second.tex, it->second.sampling);
@@ -4886,7 +4894,7 @@ VkImageView texture_view_of(uint32_t handle, VkImageViewType want, ViewUse use, 
     Texture* tex = nullptr;
     uint32_t level = 0;
     last_view_format = VK_FORMAT_UNDEFINED;
-    const bool known = texture_of((int)(handle & 0xFFFFF), &t, &v, &has_view);
+    const bool known = texture_of(pool, (int)(handle & 0xFFFFF), &t, &v, &has_view);
     if (known) {
         tex = texture_get(&t, use == ViewUse::Sample || use == ViewUse::Storage);
         if (tex) view = texture_view(tex, &t, has_view ? &v : nullptr, want, use, &last_view_format, storage_as);
@@ -4906,7 +4914,7 @@ VkImageView texture_view_of(uint32_t handle, VkImageViewType want, ViewUse use, 
         }
     }
     handle_hits()[key] = {view, tex, dgen, pgen, level, version, texture_epoch(), use == ViewUse::Sample || use == ViewUse::Storage,
-                          tex && view ? tex->id : 0, last_view_format};
+                          tex && view ? tex->id : 0, last_view_format, pool.cookie};
     if (tex_out) *tex_out = tex;
     if (level_out) *level_out = level;
     return view;
@@ -5427,7 +5435,7 @@ bool dump_sampled_wanted(uint64_t key) {
 TLS_OBJECT(dump_inputs, std::string)               // (and what it samples)
 int64_t st_dummy_textures;               // (textures sampled as the dummy: no image for the handle)
 
-void dump_input(char kind, uint32_t index, uint32_t handle, const Texture* tex) {
+void dump_input(const nvn_pool_trace& pool, char kind, uint32_t index, uint32_t handle, const Texture* tex) {
     char b[160];
     if (!tex)
         snprintf(b, sizeof b, " %c%u:none(%#x)", kind, index, handle);
@@ -5436,13 +5444,52 @@ void dump_input(char kind, uint32_t index, uint32_t handle, const Texture* tex) 
         nvn_tex t;
         nvn_view v;
         bool has_view = false;
-        const int nf = texture_of((int)(handle & 0xFFFFF), &t, &v, &has_view)
+        const int nf = texture_of(pool, (int)(handle & 0xFFFFF), &t, &v, &has_view)
                            ? (has_view && v.set_format ? (int)v.format : (int)t.d.format) : -1;
-        snprintf(b, sizeof b, " %c%u:#%u:%llx/f%d/n%#x/%ux%ux%u%s%s", kind, index, tex->id, (unsigned long long)tex->gpu,
-                 (int)tex->format, nf, tex->width, tex->height, tex->type == VK_IMAGE_TYPE_3D ? tex->depth : tex->layers,
-                 tex->gpu_written ? "/G" : "", tex->uploaded ? "/U" : "");
+        snprintf(b, sizeof b, " %c%u:#%u:h%08x:%llx/f%d/n%#x/%ux%ux%u%s%s", kind, index, tex->id, handle,
+                 (unsigned long long)tex->gpu, (int)tex->format, nf, tex->width, tex->height,
+                 tex->type == VK_IMAGE_TYPE_3D ? tex->depth : tex->layers, tex->gpu_written ? "/G" : "",
+                 tex->uploaded ? "/U" : "");
     }
     dump_inputs() += b;
+}
+
+// Log the actual descriptor constructed for this binding, not gfx_sampled() or a re-decoded inventory.
+void log_pool_descriptor(const NvnState& s, const Program& p, const Stage& st, uint32_t binding, uint32_t element,
+                         uint32_t cbuf, uint32_t offset, uint32_t handle, const VkDescriptorImageInfo& image,
+                         const Texture* tex, bool real_view) {
+    static const bool enabled = env_on("RX_VK_POOL_TRACE");
+    if (!enabled || !dump_on() || p.key != 0xc2af664cf280cafaull) return;
+    static thread_local uint64_t frame = ~0ull;
+    static thread_local uint32_t count = 0;
+    const uint64_t now = texture_frame_no();
+    if (frame != now) frame = now, count = 0;
+    if (count++ >= 128) return;
+    pool_trace::Entry expected{}, winner{}, se{}, sw{};
+    uint64_t dropped = 0, sdropped = 0;
+    registration_pool_trace(false, s.trace_tex_pool, handle & 0xfffff, &expected, &winner, &dropped);
+    registration_pool_trace(true, s.trace_samp_pool, handle >> 20, &se, &sw, &sdropped);
+    logf("vk: pool-bind %03d prog %016llx var %016llx stage %d binding %u[%u] c%u+%#x handle %08x slot %u sampler %u "
+         "active obj %llx cookie %llu size %d gpu %llx; expected known %d cookie %llu serial %llu gpu %llx %ux%u n%#x fp %016llx; "
+         "winner known %d cookie %llu serial %llu gpu %llx %ux%u n%#x fp %016llx; cross-pool-diff %d dropped %llu",
+         dump_seq(), (unsigned long long)p.key, (unsigned long long)p.variant, st.nvn_stage, binding, element, cbuf, offset,
+         handle, handle & 0xfffff, handle >> 20, (unsigned long long)s.trace_tex_pool.object,
+         (unsigned long long)s.trace_tex_pool.cookie, s.trace_tex_pool.size, (unsigned long long)s.trace_tex_pool.gpu,
+         expected.known, (unsigned long long)expected.pool.cookie, (unsigned long long)expected.serial,
+         (unsigned long long)expected.gpu, expected.width, expected.height, expected.format, (unsigned long long)expected.fingerprint,
+         winner.known, (unsigned long long)winner.pool.cookie, (unsigned long long)winner.serial,
+         (unsigned long long)winner.gpu, winner.width, winner.height, winner.format, (unsigned long long)winner.fingerprint,
+         pool_trace::disagrees(expected, winner), (unsigned long long)dropped);
+    logf("vk: pool-final %03d binding %u[%u] real %d texture #%u gpu %llx %ux%u vkfmt %d sampler %p view %p layout %d; "
+         "sampler-active obj %llx cookie %llu size %d expected-known %d cookie %llu fp %016llx "
+         "winner-known %d cookie %llu fp %016llx cross-pool-diff %d dropped %llu",
+         dump_seq(), binding, element, real_view, tex ? tex->id : 0, (unsigned long long)(tex ? tex->gpu : 0),
+         tex ? tex->width : 0, tex ? tex->height : 0, tex ? (int)tex->format : 0,
+         (void*)image.sampler, (void*)image.imageView, (int)image.imageLayout,
+         (unsigned long long)s.trace_samp_pool.object, (unsigned long long)s.trace_samp_pool.cookie, s.trace_samp_pool.size,
+         se.known, (unsigned long long)se.pool.cookie, (unsigned long long)se.fingerprint,
+         sw.known, (unsigned long long)sw.pool.cookie, (unsigned long long)sw.fingerprint,
+         pool_trace::disagrees(se, sw), (unsigned long long)sdropped);
 }
 
 /// A descriptor over 2 ms is logged, 40 times, and only while RX_VK_SLOW_DESC is set. Off, the clock is not read.
@@ -5664,7 +5711,7 @@ void tex_desc_memo_begin_recording() {
     e.tex_epoch = build_epoch;
 }
 
-VkSampler tex_desc_zero_sampler(bool is_depth) { return sampler_for(0, is_depth, false); }
+VkSampler tex_desc_zero_sampler(const nvn_pool_trace& pool, bool is_depth) { return sampler_for(pool, 0, is_depth, false); }
 
 bool program_ubo_delta_safe(const Program& p) {
     if (p.stages.size() > 8) return false;
@@ -5702,6 +5749,9 @@ void build_descriptors(const NvnState& s, const Program& p) {
     const UbReadsScope ub_reads;   // (the uniform copies' reads made together when the build is over: ub_read_batch_mode)
     DescWriter& out = dw();
     out.reset();
+    auto tm_zero_sampler = [&](bool depth) { return tex_desc_zero_sampler(s.trace_samp_pool, depth); };
+    if (tex_desc_memo_mode != 0)
+        tex_desc_memo::select_pools(tex_desc_memo_tls(), s.trace_tex_pool.cookie, s.trace_samp_pool.cookie);
     out.prog = &p;
     static thread_local uint64_t build_seq = 0;
     out.build_id = ++build_seq;
@@ -6146,7 +6196,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                     nvn_view v;
                     bool has_view = false;
                     VkBufferView bv = VK_NULL_HANDLE;
-                    if (handle && texture_of((int)(handle & 0xFFFFF), &t, &v, &has_view))
+                    if (handle && texture_of(s.trace_tex_pool, (int)(handle & 0xFFFFF), &t, &v, &has_view))
                         bv = texel_buffer_view(&t, has_view ? &v : nullptr, storage);
                     out.views.push_back(bv);
                 }
@@ -6206,7 +6256,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                     tex_desc_memo::HitResult hr;
                     if (tex_desc_memo::lookup(*tm_st, handle, vt, d.is_depth, tm_defer, tm_epoch, tm_dgen,
                                               tex_desc_exact_stale, dummy_view, hr, texture_still_resolved,
-                                              tex_desc_zero_sampler, tm_touch_cb, texture_slot_version)) {
+                                              tm_zero_sampler, tm_touch_cb, texture_slot_version)) {
                         if (tm_fp) {
                             tm_fp->push_back(hr.fp_word);
                             if (hr.fp_dummy) desc_fp_dummy = true;
@@ -6222,7 +6272,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                     desc_fp_note(handle);
                     Texture* tex = nullptr;
                     upload_defer_ok = tm_defer;
-                    VkImageView raw_view = handle ? texture_view_of(handle, vt, ViewUse::Sample, VK_FORMAT_UNDEFINED, &tex)
+                    VkImageView raw_view = handle ? texture_view_of(s.trace_tex_pool, handle, vt, ViewUse::Sample, VK_FORMAT_UNDEFINED, &tex)
                                                   : VK_NULL_HANDLE;
                     upload_defer_ok = false;
                     guard_depth_comparison(raw_view, tex, last_view_format, d.is_depth, false, p.key, k);
@@ -6230,7 +6280,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                     if (raw_view && tex && tex->gpu_written) tm_sampled->push_back(tex);
                     if (depth_img) out.depth_samples.push_back({tex, out.imgs.size()});
                     const VkImageView view = raw_view ? raw_view : (st_dummy_textures += handle != 0, dummy_view);
-                    const VkSampler samp = sampler_for((int)(handle >> 20), d.is_depth, tex && tex->levels <= 1);
+                    const VkSampler samp = sampler_for(s.trace_samp_pool, (int)(handle >> 20), d.is_depth, tex && tex->levels <= 1);
                     const VkDescriptorImageInfo img{samp, view,
                         depth_img ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL};
                     if (draw_overhead_lean::image_unbindable(img, dev.null_descriptor)) out.unbindable_image = true;
@@ -6292,7 +6342,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                     };
                     check_lookup = tex_desc_memo::lookup(*tm_st, fast_handle, vt, d.is_depth, tm_defer, tm_epoch, tm_dgen,
                                                         tex_desc_exact_stale, dummy_view, check_hit,
-                                                        texture_still_resolved, tex_desc_zero_sampler, check_touch,
+                                                        texture_still_resolved, tm_zero_sampler, check_touch,
                                                         texture_slot_version);
                 }
                 const uint32_t pre_slot_ver = (tm_mode == 2 && !is_table) ? texture_slot_version((int)(handle & 0xFFFFF)) : 0;
@@ -6305,7 +6355,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                     view = prev_view, tex = prev_tex;
                 } else {
                     upload_defer_ok = st.vk_stage != VK_SHADER_STAGE_COMPUTE_BIT;   // (a draw's: its new ASTC textures may wait a frame)
-                    view = handle ? texture_view_of(handle, vt, ViewUse::Sample, VK_FORMAT_UNDEFINED, &tex) : VK_NULL_HANDLE;
+                    view = handle ? texture_view_of(s.trace_tex_pool, handle, vt, ViewUse::Sample, VK_FORMAT_UNDEFINED, &tex) : VK_NULL_HANDLE;
                     upload_defer_ok = false;
                     guard_depth_comparison(view, tex, last_view_format, d.is_depth, is_table, p.key, k);
                     if (is_table) prev_handle = handle, prev_view = view, prev_tex = tex, have_prev = true;
@@ -6319,7 +6369,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                              "entries than the array, and those take this texture (said once)", k, (unsigned long long)p.key,
                              tex ? tex->id : 0);
                 }
-                if (dump_on()) dump_input('t', (uint32_t)(out.imgs.size() - 0), handle, view ? tex : nullptr);
+                if (dump_on()) dump_input(s.trace_tex_pool, 't', (uint32_t)(out.imgs.size() - 0), handle, view ? tex : nullptr);
                 if (view && tex && trace_tex_wanted(tex)) trace_tex_hit = tex;
                 if (log_img_wanted(p.key)) {
                     static std::atomic<int> told{0};
@@ -6349,9 +6399,11 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 if (depth_img) out.depth_samples.push_back({tex, out.imgs.size()});
                 if (!view) view = dummy_view, st_dummy_textures += handle != 0;
                 // (an image of one level: no anisotropy of the row's, sampler_make)
-                const VkSampler samp = sampler_for((int)(handle >> 20), d.is_depth, tex && tex->levels <= 1);
+                const VkSampler samp = sampler_for(s.trace_samp_pool, (int)(handle >> 20), d.is_depth, tex && tex->levels <= 1);
                 const VkDescriptorImageInfo actual_img{samp, view,
                     depth_img ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL};
+                log_pool_descriptor(s, p, st, w.dstBinding, k, d.cbuf_index, d.cbuf_offset, handle,
+                                    actual_img, tex, raw_view != VK_NULL_HANDLE);
                 if (draw_overhead_lean::image_unbindable(actual_img, dev.null_descriptor)) out.unbindable_image = true;
                 out.imgs.push_back(actual_img);
                 if (tm_mode == 2 && !is_table) {
@@ -6410,7 +6462,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 desc_fp_note(handle);   // (Descriptor reuse)
                 Texture* tex = nullptr;
                 uint32_t level = 0;
-                VkImageView view = handle ? texture_view_of(handle, vt, ViewUse::Storage, image_format(d.format), &tex, &level)
+                VkImageView view = handle ? texture_view_of(s.trace_tex_pool, handle, vt, ViewUse::Storage, image_format(d.format), &tex, &level)
                                           : VK_NULL_HANDLE;
                 if (view && tex && d.is_written) texture_written(tex, "a storage image of a draw");
                 if (view && tex) draw_sampled().push_back(tex);
@@ -6430,7 +6482,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                              view ? "view made" : "NO view");
                 }
                 if (view && tex && d.is_written && (dump_on() || probe_on())) dump_written().push_back({tex, level});
-                if (dump_on()) dump_input(d.is_written ? 'W' : 'R', (uint32_t)out.imgs.size(), handle, view ? tex : nullptr);
+                if (dump_on()) dump_input(s.trace_tex_pool, d.is_written ? 'W' : 'R', (uint32_t)out.imgs.size(), handle, view ? tex : nullptr);
                 if (!view && !dev.null_descriptor) view = dummies.view[(int)vt];
                 out.imgs.push_back({VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL});
             }
@@ -7311,6 +7363,7 @@ struct DescBound {
     bool valid = false;
     const Program* prog = nullptr;
     uint64_t bind = 0, reg = 0, ub = 0, dgen = 0;
+    uint64_t tex_pool_cookie = 0, samp_pool_cookie = 0;
     uint64_t pgen = 0;   // (longshot: texture_pack_generation when built: a texture pack's override came or went since)
     uint64_t build_id = 0;
     uint64_t tex_gen[8]{}, ssbo_gen[8]{}, ubo_gen[8]{};
@@ -7645,6 +7698,9 @@ namespace {
 /// (Descriptor reuse) Whether every slot the last build resolved still holds what it did: no registration since touched a
 /// slot this draw samples, so its descriptors stand through the streaming's churn. A build that sampled an unregistered slot
 /// keeps the old check: a registration is the only thing that could make such a handle resolve, and no slot version moved.
+bool desc_pools_match(const DescBound& k, const NvnState& s) {
+    return k.tex_pool_cookie == s.trace_tex_pool.cookie && k.samp_pool_cookie == s.trace_samp_pool.cookie;
+}
 bool desc_slots_kept(const DescBound& k, uint64_t reg_gen) {
     if (k.samp != sampler_registrations_generation()) return false;
     if (k.destroy != texture_destroy_generation()) return false;   // (an eviction sweep: destroy_later retires the
@@ -7654,6 +7710,7 @@ bool desc_slots_kept(const DescBound& k, uint64_t reg_gen) {
     return true;
 }
 void desc_stages_record(DescBound& k, const NvnState& s, const Program& p) {
+    k.tex_pool_cookie = s.trace_tex_pool.cookie, k.samp_pool_cookie = s.trace_samp_pool.cookie;
     uint8_t mask = 0;
     for (const Stage& st : p.stages)
         if (st.nvn_stage >= 0 && st.nvn_stage < 8) mask |= (uint8_t)(1u << st.nvn_stage);
@@ -7667,6 +7724,7 @@ void desc_stages_record(DescBound& k, const NvnState& s, const Program& p) {
     }
 }
 bool desc_stages_match(const DescBound& k, const NvnState& s, const Program& p, bool allow_ubo_diff) {
+    if (!desc_pools_match(k, s)) return false;
     (void)p;
     const uint64_t* ug = allow_ubo_diff ? nullptr : state_ubo_gen(s);
     if (!allow_ubo_diff && !ug) return false;
@@ -9263,9 +9321,16 @@ void log_dump_draw(const NvnState& s, const Program& p, const DrawArgs& d) {
     }();
     if (want.empty() || (want[0] != 1 && std::find(want.begin(), want.end(), p.key) == want.end())) return;
     char line[4096];
+    const int draw_seq = dump_seq();
     int n = snprintf(line, sizeof line, "vk: dump-draw %03d prog %016llx prim %d count %d first %d inst %d bv %d bi %d idx %d/%d ibuf %#llx",
-                     dump_seq(), (unsigned long long)p.key, d.prim, d.count, d.first, d.instances, d.base_vertex, d.base_instance,
+                     draw_seq, (unsigned long long)p.key, d.prim, d.count, d.first, d.instances, d.base_vertex, d.base_instance,
                      (int)d.indexed, d.itype, (unsigned long long)d.ibuf);
+    uint16_t vertex_inputs = 0;
+    for (const Stage& st : p.stages)
+        if (st.nvn_stage == 0)
+            for (uint32_t i = 0; i < 16; i++)
+                if (st.info.loads.Generic(i)) vertex_inputs |= (uint16_t)(1u << i);
+    n += snprintf(line + n, sizeof line - n, " vin=%04x", vertex_inputs);
     if (d.indirect) {
         uint32_t a[5] = {};
         host->gpu_read(d.indirect, a, sizeof a);
@@ -9305,10 +9370,23 @@ void log_dump_draw(const NvnState& s, const Program& p, const DrawArgs& d) {
     for (int i = 0; i < 4 && n < 1500; i++)
         if (s.vbuf[i].address) n += snprintf(line + n, sizeof line - n, " vb%d %#llx+%#llx", i, (unsigned long long)s.vbuf[i].address,
                                              (unsigned long long)s.vbuf[i].size);
-    for (int i = 0; i < s.nvattr && i < 4 && n < 1500; i++) {   // (the attributes: format, offset, stream; the streams' strides)
+    for (int i = 0; i < s.nvattr && i < 16 && n < 1500; i++) {   // (all vertex attributes, especially skin weights/joints at 4..7)
         const nvn_va_st a = *reinterpret_cast<const nvn_va_st*>(&s.vattr[i]);
         n += snprintf(line + n, sizeof line - n, " va%d f%u+%u s%u/%u", i, (unsigned)a.fmt, (unsigned)a.offset, (unsigned)a.stream,
                       s.vstream[a.stream & 15].stride);
+    }
+    if (vertex_inputs & (1u << 6)) {   // (the draws which read generic 6: whether either known bone-palette binding is present)
+        const nvn_va_st w0 = s.nvattr > 4 ? *reinterpret_cast<const nvn_va_st*>(&s.vattr[4]) : nvn_va_st{};
+        const nvn_va_st w1 = s.nvattr > 5 ? *reinterpret_cast<const nvn_va_st*>(&s.vattr[5]) : nvn_va_st{};
+        const nvn_va_st j0 = s.nvattr > 6 ? *reinterpret_cast<const nvn_va_st*>(&s.vattr[6]) : nvn_va_st{};
+        const nvn_va_st j1 = s.nvattr > 7 ? *reinterpret_cast<const nvn_va_st*>(&s.vattr[7]) : nvn_va_st{};
+        const nvn_p_bind_buf& b3 = s.ubo[0][3];
+        const nvn_p_bind_buf& b4 = s.ubo[0][4];
+        logf("vk: dump-skin-draw %03d prog %016llx count %d inst %d attrs %u/%u/%u/%u offsets %u/%u/%u/%u streams %u/%u/%u/%u palette-c6 %#llx+%#llx palette-c7 %#llx+%#llx",
+             draw_seq, (unsigned long long)p.key, d.count, d.instances, (unsigned)w0.fmt, (unsigned)w1.fmt, (unsigned)j0.fmt,
+             (unsigned)j1.fmt, (unsigned)w0.offset, (unsigned)w1.offset, (unsigned)j0.offset, (unsigned)j1.offset, (unsigned)w0.stream,
+             (unsigned)w1.stream, (unsigned)j0.stream, (unsigned)j1.stream, (unsigned long long)b3.addr, (unsigned long long)b3.size,
+             (unsigned long long)b4.addr, (unsigned long long)b4.size);
     }
     for (int i = 0; i < 16 && n < 1500; i++) {   // (the vertex stage's storage buffers: their first 8 words)
         const nvn_p_bind_buf& b = s.ssbo[0][i];
@@ -9331,6 +9409,24 @@ void log_dump_draw(const NvnState& s, const Program& p, const DrawArgs& d) {
         n += snprintf(line + n, sizeof line - n, "]");
     }
     logf("%s", line);
+
+}
+void log_skin_draw(const NvnState& s, const Program& p, const DrawArgs& d) {
+    static std::atomic<int> logged{0};
+    bool reads_joint = false;
+    for (const Stage& st : p.stages)
+        if (st.nvn_stage == 0 && st.info.loads.Generic(6)) reads_joint = true;
+    if (!reads_joint || logged.fetch_add(1, std::memory_order_relaxed) >= 512) return;
+    const auto attr = [&](int i) { return i < s.nvattr ? *reinterpret_cast<const nvn_va_st*>(&s.vattr[i]) : nvn_va_st{}; };
+    const nvn_va_st w0 = attr(4), w1 = attr(5), j0 = attr(6), j1 = attr(7);
+    const nvn_p_bind_buf& b3 = s.ubo[0][3];
+    const nvn_p_bind_buf& b4 = s.ubo[0][4];
+    logf("vk: skin-trace draw prog %016llx count %d inst %d attrs %u/%u/%u/%u offsets %u/%u/%u/%u streams %u/%u/%u/%u strides %u/%u/%u/%u c6 %#llx+%#llx c7 %#llx+%#llx",
+         (unsigned long long)p.key, d.count, d.instances, (unsigned)w0.fmt, (unsigned)w1.fmt, (unsigned)j0.fmt, (unsigned)j1.fmt,
+         (unsigned)w0.offset, (unsigned)w1.offset, (unsigned)j0.offset, (unsigned)j1.offset, (unsigned)w0.stream, (unsigned)w1.stream,
+         (unsigned)j0.stream, (unsigned)j1.stream, s.vstream[w0.stream & 15].stride, s.vstream[w1.stream & 15].stride,
+         s.vstream[j0.stream & 15].stride, s.vstream[j1.stream & 15].stride, (unsigned long long)b3.addr,
+         (unsigned long long)b3.size, (unsigned long long)b4.addr, (unsigned long long)b4.size);
 }
 extern int64_t presents_now;   // (vk_replay.cpp)
 uint32_t stage_cbuf_word(const NvnState& s, const Stage& st, uint32_t index, uint32_t offset);   // (vk_shader.cpp)
@@ -11889,12 +11985,20 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         static const int no_mesh = getenv("RX_VK_NO_MESH") ? atoi(getenv("RX_VK_NO_MESH")) : 0;
         if ((no_mesh == 1 && d.mesh) || (no_mesh == 2 && !d.mesh)) return;
     }
-    if (!cp) {   // (longshot) which draw has no program, 12 times: its stages' native code keys
+    if (!cp) {   // (longshot) which draw has no program, 12 times: its stages' code keys and raw NVN stage slots
         static std::atomic<int> told{0};
-        if (told++ < 12) logf("vk: a draw without a program (frame %llu); its code:%s", (unsigned long long)texture_frame_no(),
-                              program_code_keys(s).c_str());
+        if (told++ < 12) {
+            logf("vk: a draw without a program (frame %llu); its parsed code:%s", (unsigned long long)texture_frame_no(),
+                 program_code_keys(s).c_str());
+            logf("vk: rejected draw state: mesh=%d indexed=%d prim=%d count=%d instances=%d raster_discard=%d xfb=%d target=%ux%u",
+                 (int)d.mesh, (int)d.indexed, d.prim, d.count, d.instances, (int)s.raster_discard, (int)g_xfb.active, at.width,
+                 at.height);
+            log_program_stages(s, "draw without a program");
+        }
         SKIP_HERE();
     }
+    // (longshot) bounded, frame-independent trace of candidate skin draws; no environment switch is needed
+    log_skin_draw(s, *cp, d);
     // (longshot: a watched program's last draw, gfx.programs.seen, even if a skip or a pipeline not yet made leaves this draw
     // out below; nothing with none watched)
     program_hooks_drawn(cp->key);
@@ -12304,13 +12408,13 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
                               std::find(gfx_depth_sampled().begin(), gfx_depth_sampled().end(), at.depth) !=
                                   gfx_depth_sampled().end();
     const bool same_desc = !no_reuse && !early_rebind && !prev_depth_fb && !may_depth_fb &&
-                           cb.desc.valid && cb.desc.prog == &p &&
+                           cb.desc.valid && cb.desc.prog == &p && desc_pools_match(cb.desc, s) &&
                            (cb.desc.bind == s.bind_gen || (desc_delta_on() && desc_stages_match(cb.desc, s, p, false))) &&
                            cb.desc.ub == ub_gen && cb.desc.dgen == dgen && cb.desc.pgen == pgen &&
                            (slotgen ? cb.desc.fp_on && desc_slots_kept(cb.desc, reg_gen) : cb.desc.reg == reg_gen) &&
                            (!p.fallback || dw().prog == &p);
     const bool ubo_delta = !same_desc && desc_delta_on() && !no_reuse && !early_rebind &&
-                           !prev_depth_fb && !may_depth_fb && cb.desc.valid && cb.desc.prog == &p &&
+                           !prev_depth_fb && !may_depth_fb && cb.desc.valid && cb.desc.prog == &p && desc_pools_match(cb.desc, s) &&
                            cb.desc.dgen == dgen && cb.desc.pgen == pgen &&
                            (slotgen ? cb.desc.fp_on && desc_slots_kept(cb.desc, reg_gen) : cb.desc.reg == reg_gen) &&
                            dw().prog == &p && dw().build_id == cb.desc.build_id &&
@@ -12549,8 +12653,14 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         }
         end_pass(cmd);
         full_barrier(cmd, "xc3_blit_pre");
-        const bool sdr_composited = xc3_sdr_composite(cmd, src, dst);
+        const bool xc3_sdr_composite_enabled = env_on_or("LONGSHOT_XC3_SDR_COMPOSITE", 1);
+        const bool sdr_composited = xc3_sdr_composite_enabled && xc3_sdr_composite(cmd, src, dst);
         if (!sdr_composited) {
+            if (!xc3_sdr_composite_enabled) {
+                static std::atomic<bool> logged_xc3_sdr_disabled{false};
+                if (!logged_xc3_sdr_disabled.exchange(true, std::memory_order_relaxed))
+                    logf("vk: XC3 SDR composite disabled by LONGSHOT_XC3_SDR_COMPOSITE; using linear blit fallback");
+            }
             VkImageBlit reg{};
             reg.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             reg.srcOffsets[1] = {(int32_t)src->width, (int32_t)src->height, 1};
@@ -12560,7 +12670,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         } else {
             static std::atomic<bool> logged_xc3_sdr{false};
             if (!logged_xc3_sdr.exchange(true, std::memory_order_relaxed))
-                logf("vk: XC3 SDR composite: ACES shoulder + sRGB encoding, %ux%u fmt %d -> %ux%u fmt %d",
+                logf("vk: XC3 SDR composite: ACES shoulder, no sRGB transfer, %ux%u fmt %d -> %ux%u fmt %d",
                      src->width, src->height, (int)src->format, dst->width, dst->height, (int)dst->format);
         }
         full_barrier(cmd, "xc3_blit_post");
@@ -12625,7 +12735,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         FINE_SCOPE(FT_DYN);
         dynamic_state(cmd, s, at, topo, d.mesh && !p.fallback, p);
     }
-    if (p.key == 0xc2af664cf280cafaull) { vkCmdSetDepthTestEnable(cmd, VK_FALSE); cb.dyn_valid = false; }
+    if (p.key == 0xc2af664cf280cafaull && !env_on_or("LONGSHOT_XC3_C2AF_DEPTH_TEST", 0)) { vkCmdSetDepthTestEnable(cmd, VK_FALSE); cb.dyn_valid = false; }
     if (p.key == 0x8e6e104c927ecaefull || p.key == 0x4ea878a90ad2a5bbull || p.key == 0xa6c216547fd47aadull || p.key == 0x589577b2d7c36e95ull || p.key == 0x2768006207cf4b37ull) { vkCmdSetDepthBiasEnable(cmd, VK_TRUE); vkCmdSetDepthBias(cmd, 8.0f, 0.0f, 4.0f); cb.dyn_valid = false; }
     if (trace_tex_hit && texture_frame_no() % 30 == 0) {
         static std::atomic<int> told{0};
@@ -12989,13 +13099,13 @@ struct DispatchClock {   // (a dispatch over 2 ms: logged, with where its time w
 /// The first replacement of each program is logged.
 /// (shaders/movie_upscale.comp) The upscale in a shader: it reads and writes the two images as the network's own passes do, where a blit came
 /// out black on an RX 9070 XT. False: no way to, the blit is tried
-bool movie_upscale(VkCommandBuffer cmd, uint32_t in_handle, uint32_t out_handle, const Texture* out) {
+bool movie_upscale(VkCommandBuffer cmd, const nvn_pool_trace& pool, uint32_t in_handle, uint32_t out_handle, const Texture* out) {
     if (!dev.push_descriptor || !vkCmdPushDescriptorSetKHR) return false;
     Texture* a = nullptr;
     Texture* b = nullptr;
     uint32_t la = 0, lb = 0;
-    const VkImageView in = texture_view_of(in_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_UNDEFINED, &a, &la);
-    const VkImageView to = texture_view_of(out_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, VK_FORMAT_R8G8B8A8_UNORM, &b, &lb);
+    const VkImageView in = texture_view_of(pool, in_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_UNDEFINED, &a, &la);
+    const VkImageView to = texture_view_of(pool, out_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, VK_FORMAT_R8G8B8A8_UNORM, &b, &lb);
     if (!in || !to || !b) return false;
     if (!movie_upscale_init()) return false;
     const VkPipeline pipe = movie_upscale_pipe;
@@ -13109,13 +13219,13 @@ bool upscale_stub(VkCommandBuffer cmd, const NvnState& s, uint64_t key) {
         nvn_tex t;
         nvn_view v;
         bool hv = false;
-        if (s.tex[5][i] && texture_of((int)(s.tex[5][i] & 0xFFFFF), &t, &v, &hv)) tex_gpu[ntex++] = t.gpu;
+        if (s.tex[5][i] && texture_of(s.trace_tex_pool, (int)(s.tex[5][i] & 0xFFFFF), &t, &v, &hv)) tex_gpu[ntex++] = t.gpu;
     }
     for (uint32_t i = 0; i < nimg_slots; i++) {
         nvn_tex t;
         nvn_view v;
         bool hv = false;
-        if (!s.img[5][i] || !texture_of((int)(s.img[5][i] & 0xFFFFF), &t, &v, &hv)) continue;
+        if (!s.img[5][i] || !texture_of(s.trace_tex_pool, (int)(s.img[5][i] & 0xFFFFF), &t, &v, &hv)) continue;
         img_gpu[nimg++] = t.gpu;
         if (std::find(tex_gpu, tex_gpu + ntex, t.gpu) != tex_gpu + ntex) continue;
         const uint64_t a = (uint64_t)t.d.width * t.d.height;
@@ -13126,7 +13236,7 @@ bool upscale_stub(VkCommandBuffer cmd, const NvnState& s, uint64_t key) {
         nvn_tex t;
         nvn_view v;
         bool hv = false;
-        if (!s.tex[5][i] || !texture_of((int)(s.tex[5][i] & 0xFFFFF), &t, &v, &hv)) continue;
+        if (!s.tex[5][i] || !texture_of(s.trace_tex_pool, (int)(s.tex[5][i] & 0xFFFFF), &t, &v, &hv)) continue;
         if (t.d.depth > 1 || t.d.target != out.d.target) continue;
         if (std::find(img_gpu, img_gpu + nimg, t.gpu) != img_gpu + nimg) continue;   // (the network's own buffers)
         const uint64_t a = (uint64_t)t.d.width * t.d.height;
@@ -13178,7 +13288,7 @@ bool upscale_stub(VkCommandBuffer cmd, const NvnState& s, uint64_t key) {
         return false;
     end_pass(cmd);
     full_barrier(cmd);
-    if (dst->format == VK_FORMAT_R8G8B8A8_UNORM && movie_upscale(cmd, in_h, out_h, dst)) {
+    if (dst->format == VK_FORMAT_R8G8B8A8_UNORM && movie_upscale(cmd, s.trace_tex_pool, in_h, out_h, dst)) {
         full_barrier(cmd);
         texture_written(dst);
         static std::atomic<bool> logged_movie_upscale{false};
@@ -13202,8 +13312,8 @@ bool upscale_stub(VkCommandBuffer cmd, const NvnState& s, uint64_t key) {
         nvn_tex selected_in{}, selected_out{};
         nvn_view iv{}, ov{};
         bool ihv = false, ohv = false;
-        if (texture_of((int)(in_h & 0xFFFFF), &selected_in, &iv, &ihv) &&
-            texture_of((int)(out_h & 0xFFFFF), &selected_out, &ov, &ohv) && !ihv && !ohv &&
+        if (texture_of(s.trace_tex_pool, (int)(in_h & 0xFFFFF), &selected_in, &iv, &ihv) &&
+            texture_of(s.trace_tex_pool, (int)(out_h & 0xFFFFF), &selected_out, &ov, &ohv) && !ihv && !ohv &&
             selected_in.serial == in.serial && selected_out.serial == out.serial) {
             VkFormat input_format = VK_FORMAT_UNDEFINED, output_format = VK_FORMAT_UNDEFINED;
             const VkImageView input_view = texture_view(src, &in, nullptr, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample,
@@ -13235,8 +13345,8 @@ bool upscale_stub(VkCommandBuffer cmd, const NvnState& s, uint64_t key) {
         nvn_view iv{}, ov{};
         bool ihv = false, ohv = false;
         if ((e5.optimalTilingFeatures & sampled) == sampled &&
-            texture_of((int)(in_h & 0xFFFFF), &selected_in, &iv, &ihv) &&
-            texture_of((int)(out_h & 0xFFFFF), &selected_out, &ov, &ohv) && !ihv && !ohv &&
+            texture_of(s.trace_tex_pool, (int)(in_h & 0xFFFFF), &selected_in, &iv, &ihv) &&
+            texture_of(s.trace_tex_pool, (int)(out_h & 0xFFFFF), &selected_out, &ov, &ohv) && !ihv && !ohv &&
             selected_in.serial == in.serial && selected_out.serial == out.serial) {
             VkFormat input_format = VK_FORMAT_UNDEFINED, output_format = VK_FORMAT_UNDEFINED;
             const VkImageView input_view = texture_view(src, &in, nullptr, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, &input_format);
@@ -13560,16 +13670,16 @@ bool fsr3_stand_in(VkCommandBuffer cmd, const NvnState& s, const Program& p) {
     if (dw().imgs.size() <= ntex || !dw().imgs[0].imageView || !dw().imgs[ntex].imageView) return false;
     Texture* in = nullptr;
     const uint32_t in_handle = handle_of(s, st, st.info.texture_descriptors[0], 0);
-    if (in_handle) texture_view_of(in_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_UNDEFINED, &in);
+    if (in_handle) texture_view_of(s.trace_tex_pool, in_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_UNDEFINED, &in);
     const auto& od = st.info.image_descriptors[0];
     Texture* out = nullptr;
     uint32_t level = 0;
     const uint32_t out_handle = handle_of(s, st, od, 0);
-    if (out_handle) texture_view_of(out_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, image_format(od.format), &out, &level);
+    if (out_handle) texture_view_of(s.trace_tex_pool, out_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, image_format(od.format), &out, &level);
     VkImageView input_view = dw().imgs[0].imageView, output_view = dw().imgs[ntex].imageView;
     if (in && out && fsr3_inputs::colour_pair(in->format, out->format) && out->format == VK_FORMAT_R16G16B16A16_SFLOAT) {
-        input_view = texture_view_of(in_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_R16G16B16A16_SFLOAT);
-        output_view = texture_view_of(out_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, VK_FORMAT_R16G16B16A16_SFLOAT);
+        input_view = texture_view_of(s.trace_tex_pool, in_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_R16G16B16A16_SFLOAT);
+        output_view = texture_view_of(s.trace_tex_pool, out_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, VK_FORMAT_R16G16B16A16_SFLOAT);
     }
     return fsr3_upscale(cmd, p.key, gameplay_network(p.key), in, input_view, out, output_view, level);
 }
@@ -13586,12 +13696,12 @@ static void world_depth_at(VkCommandBuffer cmd, const NvnState& s, const Program
     if (st.info.texture_descriptors.empty() || st.info.image_descriptors.empty()) return;
     Texture* in = nullptr;
     const uint32_t in_handle = handle_of(s, st, st.info.texture_descriptors[0], 0);
-    if (in_handle) texture_view_of(in_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_UNDEFINED, &in);
+    if (in_handle) texture_view_of(s.trace_tex_pool, in_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_UNDEFINED, &in);
     const auto& od = st.info.image_descriptors[0];
     Texture* out = nullptr;
     uint32_t level = 0;
     const uint32_t out_handle = handle_of(s, st, od, 0);
-    if (out_handle) texture_view_of(out_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, image_format(od.format), &out, &level);
+    if (out_handle) texture_view_of(s.trace_tex_pool, out_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, image_format(od.format), &out, &level);
     temporal_world_depth(cmd, known, in, out, level);
 }
 /// (longshot) Any gameplay upscale dispatch (whichever path draws it: fsr3_stand_in, temporal_stand_in, taau_stand_in or
@@ -13602,12 +13712,12 @@ static void scene_upscale_at(const NvnState& s, const Program& p) {
     if (st.info.texture_descriptors.empty() || st.info.image_descriptors.empty()) return;
     Texture* in = nullptr;
     if (const uint32_t h = handle_of(s, st, st.info.texture_descriptors[0], 0))
-        texture_view_of(h, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_UNDEFINED, &in);
+        texture_view_of(s.trace_tex_pool, h, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_UNDEFINED, &in);
     const auto& od = st.info.image_descriptors[0];
     Texture* out = nullptr;
     uint32_t level = 0;
     if (const uint32_t h = handle_of(s, st, od, 0))
-        texture_view_of(h, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, image_format(od.format), &out, &level);
+        texture_view_of(s.trace_tex_pool, h, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, image_format(od.format), &out, &level);
     temporal_note_scene_upscale(gameplay_network(p.key), in, out, level);
 }
 /// (longshot) A temporal upscaler (NVIDIA DLSS, AMD FSR 4: vk_temporal.cpp) in place of the gameplay upscale network, when
@@ -13623,7 +13733,7 @@ static bool rt_ssao_stand_in(const NvnState& s, const Program& p) {
     if (!handle) return false;
     Texture* out = nullptr;
     uint32_t level = 0;
-    texture_view_of(handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, image_format(od.format), &out, &level);
+    texture_view_of(s.trace_tex_pool, handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, image_format(od.format), &out, &level);
     return out && rt::mask_ssao_stand_in(p.key, out, level, 0);
 }
 bool temporal_stand_in(VkCommandBuffer cmd, const NvnState& s, const Program& p) {
@@ -13643,16 +13753,16 @@ bool temporal_stand_in(VkCommandBuffer cmd, const NvnState& s, const Program& p)
     if (dw().imgs.size() <= ntex || !dw().imgs[0].imageView || !dw().imgs[ntex].imageView) return false;
     Texture* in = nullptr;
     const uint32_t in_handle = handle_of(s, st, st.info.texture_descriptors[0], 0);
-    if (in_handle) texture_view_of(in_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_UNDEFINED, &in);
+    if (in_handle) texture_view_of(s.trace_tex_pool, in_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_UNDEFINED, &in);
     const auto& od = st.info.image_descriptors[0];
     Texture* out = nullptr;
     uint32_t level = 0;
     const uint32_t out_handle = handle_of(s, st, od, 0);
-    if (out_handle) texture_view_of(out_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, image_format(od.format), &out, &level);
+    if (out_handle) texture_view_of(s.trace_tex_pool, out_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, image_format(od.format), &out, &level);
     VkImageView in_view = dw().imgs[0].imageView, out_view = dw().imgs[ntex].imageView;
     if (in && out && temporal_colour_pair(in->format, out->format) && out->format == VK_FORMAT_R16G16B16A16_SFLOAT) {
-        in_view = texture_view_of(in_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_R16G16B16A16_SFLOAT);
-        out_view = texture_view_of(out_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, VK_FORMAT_R16G16B16A16_SFLOAT);
+        in_view = texture_view_of(s.trace_tex_pool, in_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_R16G16B16A16_SFLOAT);
+        out_view = texture_view_of(s.trace_tex_pool, out_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, VK_FORMAT_R16G16B16A16_SFLOAT);
     }
     const bool done = temporal_upscale(cmd, p.key, gameplay_network(p.key), in, in_view, out, out_view, level);
     // (its actor motion may have drawn with a pipeline, viewport and descriptors of its own: the next draw sets all of its again)
@@ -13684,11 +13794,11 @@ static Texture* upscale_picture(const NvnState& s, const Program& p, uint32_t* l
     if (st.info.texture_descriptors.empty() || st.info.image_descriptors.empty()) return nullptr;
     Texture* in = nullptr;
     const uint32_t in_handle = handle_of(s, st, st.info.texture_descriptors[0], 0);
-    if (in_handle) texture_view_of(in_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_UNDEFINED, &in);
+    if (in_handle) texture_view_of(s.trace_tex_pool, in_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_UNDEFINED, &in);
     const auto& od = st.info.image_descriptors[0];
     Texture* out = nullptr;
     const uint32_t out_handle = handle_of(s, st, od, 0);
-    if (out_handle) texture_view_of(out_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, image_format(od.format), &out, level);
+    if (out_handle) texture_view_of(s.trace_tex_pool, out_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, image_format(od.format), &out, level);
     if (!in || !out) return nullptr;
     *sharpen_only = !temporal_colour_pair(in->format, out->format);
     if (*sharpen_only && ((!sharpen_on() && !world_layer_any()) || !temporal_sharpen_pair(in->format, out->format)))
@@ -13701,7 +13811,7 @@ static Texture* upscale_picture(const NvnState& s, const Program& p, uint32_t* l
         nvn_tex t;
         nvn_view v;
         bool hv = false;
-        const bool known_view = (scene_format || scene_swizzled) && texture_of((int)(in_handle & 0xFFFFF), &t, &v, &hv);
+        const bool known_view = (scene_format || scene_swizzled) && texture_of(s.trace_tex_pool, (int)(in_handle & 0xFFFFF), &t, &v, &hv);
         if (scene_format)
             *scene_format = known_view ? view_format_of(in->format, in->astc, in->bc, view_nvn_format(&t, hv ? &v : nullptr),
                                                         ViewUse::Sample, VK_FORMAT_UNDEFINED)
@@ -13726,9 +13836,9 @@ static void route_network_drawn(const NvnState& s, const Program& p) {
     uint32_t level = 0;
     const auto& od = st.info.image_descriptors[0];
     if (const uint32_t h = handle_of(s, st, st.info.texture_descriptors[0], 0))
-        texture_view_of(h, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_UNDEFINED, &in);
+        texture_view_of(s.trace_tex_pool, h, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_UNDEFINED, &in);
     if (const uint32_t h = handle_of(s, st, od, 0))
-        texture_view_of(h, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, image_format(od.format), &out, &level);
+        texture_view_of(s.trace_tex_pool, h, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, image_format(od.format), &out, &level);
     if (in && out && (known || in->format == out->format)) route_publish(upscale_route::Route::Network, known, in, out, level);
 }
 /// (longshot) A gameplay upscale's picture written, whoever wrote it: the mods' world layer drawn in it (vk_world_layer.h, part
@@ -13803,17 +13913,17 @@ bool taau_stand_in(VkCommandBuffer cmd, const NvnState& s, const Program& p) {
     uint32_t level = 0;
     const uint32_t handle = handle_of(s, st, od, 0);
     if (!handle) return false;
-    texture_view_of(handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, image_format(od.format), &out, &level);
+    texture_view_of(s.trace_tex_pool, handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, image_format(od.format), &out, &level);
     if (!out) return false;
     VkImageView input_view = dw().imgs[0].imageView, output_view = dw().imgs[ntex].imageView;
     if (out->format == VK_FORMAT_R16G16B16A16_SFLOAT && scene_rgba16f()) {
         const uint32_t input_handle = handle_of(s, st, st.info.texture_descriptors[0], 0);
         Texture* input = nullptr;
         if (!input_handle) return false;
-        texture_view_of(input_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_UNDEFINED, &input);
+        texture_view_of(s.trace_tex_pool, input_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_UNDEFINED, &input);
         if (!input || input->format != VK_FORMAT_R16G16B16A16_SFLOAT) return false;
-        input_view = texture_view_of(input_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_R16G16B16A16_SFLOAT);
-        output_view = texture_view_of(handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, VK_FORMAT_R16G16B16A16_SFLOAT);
+        input_view = texture_view_of(s.trace_tex_pool, input_handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_R16G16B16A16_SFLOAT);
+        output_view = texture_view_of(s.trace_tex_pool, handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, VK_FORMAT_R16G16B16A16_SFLOAT);
         if (!input_view || !output_view) return false;
     } else if (out->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32) {
         return false;
@@ -13823,7 +13933,7 @@ bool taau_stand_in(VkCommandBuffer cmd, const NvnState& s, const Program& p) {
     if (upscale_route::wanted()) {   // (its input's size, for the footer: FXAA over a linear upscale, in the network's place)
         Texture* input = nullptr;
         if (const uint32_t h = handle_of(s, st, st.info.texture_descriptors[0], 0))
-            texture_view_of(h, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_UNDEFINED, &input);
+            texture_view_of(s.trace_tex_pool, h, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, VK_FORMAT_UNDEFINED, &input);
         route_publish(upscale_route::Route::StandIn, gameplay_network(p.key), input, out, level, upscaler_rows::GAME, true);
     }
     return true;
@@ -13847,7 +13957,7 @@ static bool game_aa_left_out(VkCommandBuffer cmd, const NvnState& s, const Progr
     const uint32_t handle = handle_of(s, st, od, 0);
     Texture* out = nullptr;
     uint32_t level = 0;
-    if (handle) texture_view_of(handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, image_format(od.format), &out, &level);
+    if (handle) texture_view_of(s.trace_tex_pool, handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, image_format(od.format), &out, &level);
     if (!out || !out->image || out->aspect != VK_IMAGE_ASPECT_COLOR_BIT || out->format != VK_FORMAT_R8G8B8A8_UNORM)
         return false;   // (not the image this was written for: the pass runs as the game has it)
     // (cleared at each frame's weights dispatch: whatever an earlier frame with the pass on left there would be blended)
@@ -15876,7 +15986,7 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
                 nvn_tex t;
                 nvn_view v;
                 bool hv = false;
-                if (!h || !texture_of((int)(h & 0xFFFFF), &t, &v, &hv)) return;
+                if (!h || !texture_of(s.trace_tex_pool, (int)(h & 0xFFFFF), &t, &v, &hv)) return;
                 if (n < (int)sizeof line - 96)
                     n += snprintf(line + n, sizeof line - n, " %s %#llx %ux%ux%u fmt %#x;", what,
                                   (unsigned long long)t.gpu, t.d.width, t.d.height, t.d.depth, (unsigned)t.d.format);

@@ -76,6 +76,7 @@ CODE = r"""
 #include "shader_recompiler/frontend/ampere/program_capture.h"
 #include "shader_recompiler/program_header.h"
 #include "program_hooks.h"   // (a program's code words, which Code keeps for the mods' hooks)
+#include "../render/nvn_api.h"
 
 static std::vector<std::string> logged;
 void logf(const char* fmt, ...) {
@@ -178,6 +179,18 @@ static bool far(const Code& c, uint32_t at, uint32_t to, uint64_t op, uint32_t p
 }
 
 int main() {
+    {
+        const std::vector<Instruction> geometry{
+            insn(0x734e,0,0,0x000fe200), insn(0x37802,9*16,0xf00,0x000fe200),
+            insn(0x7210,3,0x07f1e0ff,0x000fe200), insn(0x01017210,255,0x007fe4ff,0x000fe200),
+            insn(0x7357,0,0,0x000fe200), insn(0x7802,0,0xf00,0x000fe200),
+            exit_pt, insn(0x00007324,255,0x8000,0x000fe200), exit_pt,
+            insn(0x00ff7324,255,0,0x000fe200), insn(0x7957,0,0,0x000fe200), exit_pt
+        };
+        const Code c = parse(package(NVN_SHADER_STAGE_GEOMETRY, geometry));
+        check(c.ok, "geometry: captures and lowers through the exit handler", c.why);
+        if (c.ok) check(near(c,6,9,0xe24,7), "geometry: body EXIT branches to finalization");
+    }
     // the program: a loop that leaves only by @P0 EXIT, its jump back and NVIDIA's closing branch to itself
     const std::vector<Instruction> loop{exit_p0, bra(1, 0), bra(2, 2)};
     struct Word { const char* name; uint32_t at; Instruction word; };

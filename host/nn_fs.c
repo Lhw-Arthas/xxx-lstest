@@ -1434,6 +1434,8 @@ static uint64_t read_at(Ctx *c, uint64_t id, int64_t off, uint64_t buf, uint64_t
     const int away = hos_vcore_away();
     AcquireSRWLockShared(&file_call_lock);
     Handle *fh = get_handle(c, id);
+    const int archive_trace = fs_trace() && fh && strstr(fh->path, "bf3") &&
+                              (strstr(fh->path, ".ard") || strstr(fh->path, ".arh"));
     static int64_t delay_ns = -1, delay_after_ns;   /* HOS_FS_DELAY_MS=<ms>[,<after s>] (experiment): slower reads */
     if (delay_ns < 0) {
         const char *e = getenv("HOS_FS_DELAY_MS");
@@ -1469,6 +1471,13 @@ static uint64_t read_at(Ctx *c, uint64_t id, int64_t off, uint64_t buf, uint64_t
         done += got;
     }
     if (fh->save) ReleaseSRWLockShared(&save_lock);
+    if (archive_trace) {
+        static volatile LONG archive_reads;
+        const LONG n = InterlockedIncrement(&archive_reads);
+        if (n <= 512)
+            hos_log("fs: archive read #%ld %s at %lld requested %llu got %llu", (long)n, fh->path, (long long)off,
+                    (unsigned long long)size, (unsigned long long)done);
+    }
     HOS_WRITTEN(GP(buf), (size_t)done);   /* (into guest memory: the GPU may read it) */
     {   /* HOS_FS_WATCH=<lo hex>:<hi hex> (debugging): reads into that guest range, with the file */
         static int on = -1;

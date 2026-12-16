@@ -14,6 +14,7 @@
 #include <vector>
 #include "common/common_types.h"
 #include "shader_recompiler/frontend/ampere/program_address_map.h"
+#include "shader_recompiler/frontend/ampere/geometry_exit.h"
 #ifndef LONGSHOT_ENV_H   // (env_on: the switches' one rule)
 #include "longshot_env.h"
 #endif
@@ -139,11 +140,12 @@ struct LoweredProgram {
 // Maxwell frontend. These are new instructions, not reinterpretations of the
 // native bytes. Scheduling/control words are added by the environment adapter.
 inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 high_uniforms,
-                                         const std::array<bool, 256>& avoid = {}, bool survey = false) {
+                                         const std::array<bool, 256>& avoid = {}, bool survey = false,
+                                         bool geometry_stage = false) {
     LoweredProgram result;
     // UR28 and up (when used) live just below R216: UR28 at R(216 - high_uniforms).
     const u32 high_uniform_base = 216 - high_uniforms;
-    struct Relocation { u32 output_index; s64 target; };
+    struct Relocation { u32 output_index; s64 target; bool call = false; };
     std::vector<Relocation> relocations;
     std::vector<u32> barrier_tokens;
     std::vector<u32> call_targets;
@@ -187,18 +189,31 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
         return result;
     };
     if (code.empty() || code.size() > MaximumNativeInstructions) return fail(0, "invalid native program size");
+    std::optional<GeometryExitEnvelope> geometry_exit;
+    if (code.front().Bits(0, 12) == 0x34e) {
+        if (!geometry_stage) return fail(0, "native program counter load outside geometry stage");
+        geometry_exit = AnalyzeGeometryExit(code);
+        if (!*geometry_exit)
+            return fail(geometry_exit->error_offset / sizeof(Instruction), geometry_exit->error);
+    }
     // (longshot) A shared memory store (STS) not yet followed by a barrier: an LDS after it may read what another lane of the
     // warp stored (see LDS below)
     bool shared_store_pending = false;
     for (u32 index = 0; index < code.size(); ++index) {
         auto insn = code[index];
-        result.source_instruction_offsets.push_back(static_cast<u32>(result.instructions.size()));
+        const bool stripped_geometry_address = geometry_exit &&
+            (index < GeometryExitSetupInstructions || index * sizeof(Instruction) > geometry_exit->handler);
+        result.source_instruction_offsets.push_back(stripped_geometry_address
+            ? UnmappedNativeInstruction : static_cast<u32>(result.instructions.size()));
+        if (geometry_exit && (index < GeometryExitSetupInstructions ||
+                              index * sizeof(Instruction) == geometry_exit->handler + sizeof(Instruction)))
+            continue;
         u32 opcode = insn.Bits(0, 12);
         if (insn.Bits(12, 4) == 15) continue; // @!PT: never executes (compiler padding)
         u32 f16_dest = 255, f16_second = 255, f16_components = 0;
         std::optional<u32> active_link;
         u32 active_entry = 0;
-        if (main_exited) {
+        if (main_exited && (!geometry_exit || index * sizeof(Instruction) < geometry_exit->handler)) {
             for (size_t call = 0; call < call_targets.size(); ++call) {
                 if (call_targets[call] <= index && call_targets[call] >= active_entry) {
                     active_entry = call_targets[call];
@@ -1601,12 +1616,24 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             emit(base(0x5c08000000000000ULL) | (u64{source} << 20) | (u64{insn.Bits(63, 1)} << 40));
             break;
         }
-        case 0x324: { // OUT (Geometry Shader emit vertex / end primitive)
-            // Ampere: Ra at bits 24-31, bit 78 = cut/end primitive (bit 77 = emit; default emit=1).
-            const bool cut = insn.Bits(78, 1) != 0;
-            const bool emit_vtx = !insn.Bits(77, 1);
-            emit(0xf6e00000000000ffULL | predicate | (u64{insn.Bits(24, 8)} << 8) |
-                 (u64{emit_vtx} << 39) | (u64{cut} << 40));
+        case 0x324: case 0x924: {
+            if (!geometry_stage) return fail(index, "native geometry output outside geometry stage");
+            const u32 type = insn.Bits(78, 2);
+            if (insn.words[2] & ~0xc000U)
+                return fail(index, "native geometry output mode");
+            if (type == 0 && (opcode != 0x324 || dest != 255 || insn.words[1] != 255))
+                return fail(index, "native geometry finalization mode");
+            const u64 handle = u64{insn.Bits(24, 8)} << 8;
+            const u64 flags = u64{type} << 39;
+            if (opcode == 0x324) {
+                if (insn.words[1] & ~0xffU)
+                    return fail(index, "native geometry output stream");
+                emit(base(0xfbe0000000000000ULL) | handle | (u64{insn.words[1]} << 20) | flags);
+            } else {
+                if (insn.words[1] > 0x7ffff)
+                    return fail(index, "native geometry output stream");
+                emit(base(0xf6e0000000000000ULL) | handle | (u64{insn.words[1]} << 20) | flags);
+            }
             break;
         }
         case 0x34e:
@@ -2425,7 +2452,8 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             // General form: gather the native operand list (array index first, coordinates,
             // then LOD/bias and the depth reference) into Maxwell TEX's coordinate and meta
             // registers, sample into scratch and copy the packed components out. Native packs
-            // up to four values as halves of Ra and Rb (1+1, 2+1, 2+2), five or more as 4+n.
+            // up to four values as halves of Ra and Rb (1+1, 2+1, 2+2); five or more keep the
+            // coordinates in Ra and put LOD/bias, offsets and the depth reference in Rb.
             const auto general_tex = [&]() -> bool {
                 constexpr std::array<u32, 8> coordinate_count{1, 2, 3, 3, 2, 3, 0, 4};
                 constexpr std::array<u32, 8> maxwell_type{0, 2, 4, 6, 1, 3, 0, 7};
@@ -2446,7 +2474,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                                   (depth_compare ? 1 : 0);
                 // Unpacked 0x361 (bit 60 clear): Ra holds the coordinates, Rb the handle and the rest.
                 const u32 in_a = opcode == 0x361 && !insn.Bits(60, 1) ? coordinates
-                               : count <= 4 ? (count + 1) / 2 : opcode == 0x361 ? coordinates : 4;
+                               : count <= 4 ? (count + 1) / 2 : coordinates;
                 const auto value = [&](u32 i) -> u32 {
                     if (i < in_a) return source_a == 255 ? 255U : source_a + i;
                     return source_b == 255 ? 255U : source_b + (i - in_a);
@@ -3429,7 +3457,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             }
             call_targets.push_back(static_cast<u32>(target / 16));
             call_links.push_back(link);
-            relocations.push_back({static_cast<u32>(result.instructions.size()), target / 16});
+            relocations.push_back({static_cast<u32>(result.instructions.size()), target / 16, true});
             emit(0xe26000000007000fULL);
             break;
         }
@@ -3465,7 +3493,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             if (s64{index} * 16 + 16 + relative != 0)
                 return fail(index, "native return relative base");
             emit(0xe32000000007000fULL);
-            bool complete = !computed_branch;
+            bool complete = !computed_branch && !geometry_exit;
             for (u32 target : call_targets) complete &= target <= index;
             if (complete) return finish(index);
             break;
@@ -3500,11 +3528,19 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                 return before.Bits(12, 4) == 7 && ((op == 0x947 && before.Bits(87, 4) == 7) || op == 0x94d);
             };
             const bool after_jump = index > 0 && call_targets.empty() && unconditional_jump(code[index - 1]);
-            if ((computed_branch || after_jump) && target == s64{index} * 16 && branch_predicate == (u64{7} << 16))
+            if ((computed_branch || after_jump) && !geometry_exit && target == s64{index} * 16 &&
+                branch_predicate == (u64{7} << 16))
                 return finish(index); // the closing self-branch
             break;
         }
         case 0x923: case 0x927: { // ISBERD / ISBEWR: task and mesh programs' stage buffer.
+            if (geometry_stage) {
+                if (opcode != 0x923 || insn.words[1] || insn.words[2] || insn.Bits(24, 8) == 255)
+                    return fail(index, "native geometry stage buffer read mode");
+                emit(base(0x5c98000000000000ULL) | (u64{15} << 39) |
+                     (u64{insn.Bits(24, 8)} << 20));
+                break;
+            }
             // Ampere: Ra 24-31, offset 40-63, ISBERD dest 16-23, ISBEWR data 32-39; 75 = .32 (else
             // U8), 76-77 = 3 .ATTR (0 the map region), 78 = .SKEW, 79 = .O (the output buffer).
             // Kept as an nx2 pseudo instruction (Maxwell 0xefc0, free there) that the frontend
@@ -3513,10 +3549,9 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             const bool write = opcode == 0x927;
             const u32 region = insn.Bits(76, 2);
             const bool output = insn.Bits(79, 1) != 0;
-            // (longshot) a read may be of the output region (.O): the program reading back what it wrote (one of the game's
-            // task programs reads its payload so); a write is always to it
-            if ((insn.words[2] & ~0xf800U) != 0 || (region != 0 && region != 3) || (write && !output) ||
-                (!write && dest == 255))
+            const bool output_read = !write && output && insn.Bits(75, 1) && !insn.Bits(78, 1);
+            if ((insn.words[2] & ~0xf800U) != 0 || (region != 0 && region != 3) ||
+                (write != output && !output_read) || (!write && region != 3) || (!write && dest == 255))
                 return fail(index, "native stage buffer access mode");
             emit(0xefc0000000000000ULL | predicate | (write ? u64{insn.Bits(32, 8)} : dest) |
                  (u64{insn.Bits(24, 8)} << 8) | (u64{insn.Bits(40, 24)} << 20) |
@@ -3525,6 +3560,24 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             break;
         }
         case 0x94d: { // EXIT
+            if (geometry_exit && index * sizeof(Instruction) < geometry_exit->handler) {
+                relocations.push_back({static_cast<u32>(result.instructions.size()),
+                                       static_cast<s64>(geometry_exit->handler / sizeof(Instruction))});
+                emit(0xe24000000000000fULL | predicate);
+                const bool pending_main_branch = std::any_of(
+                    relocations.begin(), relocations.end(), [&](const Relocation& relocation) {
+                        return !relocation.call && relocation.target > index &&
+                               relocation.target != static_cast<s64>(geometry_exit->handler / sizeof(Instruction));
+                    });
+                if (geometry_exit->has_returns && native_predicate == 7 && !main_exited && !pending_main_branch &&
+                    !call_targets.empty()) {
+                    for (u32 target : call_targets) {
+                        if (target <= index) return fail(index, "native call target overlaps main program");
+                    }
+                    main_exited = true;
+                }
+                break;
+            }
             if (insn.Bits(84, 2)) {
                 return fail(index, "native conditional/special EXIT");
             }
@@ -3540,6 +3593,9 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             result.instructions.push_back(0xe30000000000000fULL | predicate);
             if (insn.Bits(12, 4) != 7) break;
             if (!barrier_tokens.empty()) return fail(index, "native unclosed reconvergence scope");
+            if (geometry_exit && index * sizeof(Instruction) ==
+                                     geometry_exit->handler + 2 * sizeof(Instruction))
+                return finish(index);
             if (call_targets.empty()) {
                 const bool pending_branch = std::any_of(relocations.begin(), relocations.end(),
                     [&](const Relocation& relocation) { return relocation.target > index; });
@@ -3623,25 +3679,25 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
     return fail(static_cast<u32>(code.size()), main_exited ? "native program lacks captured library return" : "native program has no unconditional EXIT");
 }
 
-inline LoweredProgram LowerToMaxwellRules(std::span<const Instruction> code);
+inline LoweredProgram LowerToMaxwellRules(std::span<const Instruction> code, bool geometry_stage = false);
 // (longshot) as before; a program that fails is tried again with the extended renaming (extended_renaming above)
-inline LoweredProgram LowerToMaxwell(std::span<const Instruction> code) {
+inline LoweredProgram LowerToMaxwell(std::span<const Instruction> code, bool geometry_stage = false) {
     extended_renaming = false;
-    LoweredProgram lowered = LowerToMaxwellRules(code);
+    LoweredProgram lowered = LowerToMaxwellRules(code, geometry_stage);
     if (lowered) return lowered;
     extended_renaming = true;
-    LoweredProgram again = LowerToMaxwellRules(code);
+    LoweredProgram again = LowerToMaxwellRules(code, geometry_stage);
     extended_renaming = false;
     return again ? again : lowered;
 }
 
-inline LoweredProgram LowerToMaxwellRules(std::span<const Instruction> code) {
+inline LoweredProgram LowerToMaxwellRules(std::span<const Instruction> code, bool geometry_stage) {
     // Programs using uniform registers above UR27 are lowered again with mirrors for them.
     u32 high_uniforms = 0;
     std::array<bool, 256> avoid{};
     bool surveyed = false;
     for (;;) {
-        LoweredProgram lowered = LowerToMaxwellWith(code, high_uniforms, avoid);
+        LoweredProgram lowered = LowerToMaxwellWith(code, high_uniforms, avoid, false, geometry_stage);
         if (!lowered && lowered.high_uniform_registers > high_uniforms) {
             high_uniforms = lowered.high_uniform_registers;
             continue;
@@ -3650,7 +3706,7 @@ inline LoweredProgram LowerToMaxwellRules(std::span<const Instruction> code) {
         // the whole program uses first (a pass that goes on past those conflicts), then again
         if (!lowered && !surveyed && lowered.error == std::string_view{"native program uses lowering scratch registers"}) {
             surveyed = true;
-            avoid = LowerToMaxwellWith(code, high_uniforms, {}, true).used_reserved;
+            avoid = LowerToMaxwellWith(code, high_uniforms, {}, true, geometry_stage).used_reserved;
             continue;
         }
         return lowered;

@@ -1,5 +1,6 @@
-"""Compare the CPU texture upload path to the reference deswizzle (texdecode's: gpu/vk/texdecode, itself checked against offsets
-worked out by hand in tests/test_texdecode_swizzle.py), and its refusal to a zeroed level. Run with --cxx clang++ or g++."""
+"""Compare the current legacy-GOB CPU upload path to texdecode's explicit Switch 1 order (gpu/vk/texdecode, itself
+checked against hand-worked offsets in tests/test_texdecode_swizzle.py), including fallback and refusal to a zeroed level.
+This does not validate which order a guest allocation should use. Run with --cxx clang++ or g++."""
 import argparse
 from pathlib import Path
 import subprocess
@@ -27,9 +28,9 @@ namespace texdecode = mkwvk::texdecode;
 namespace mkwvk::texdecode {
 unsigned fallback_calls;
 bool counted_deswizzle(std::span<uint8_t> linear, std::span<const uint8_t> swizzled, uint32_t bpb, uint32_t width, uint32_t height,
-                       uint32_t depth, uint32_t tile_h, uint32_t tile_d) {
+                       uint32_t depth, uint32_t tile_h, uint32_t tile_d, bool gob_switch1) {
     ++fallback_calls;
-    return deswizzle(linear, swizzled, bpb, width, height, depth, tile_h, tile_d);
+    return deswizzle(linear, swizzled, bpb, width, height, depth, tile_h, tile_d, gob_switch1);
 }
 }
 unsigned refusals;
@@ -57,7 +58,7 @@ int main() {
                         std::vector<uint8_t> result(pitch*height*depth+32, 0x7f), ref=result;
                         auto output = std::span(result).subspan(7, pitch*height*depth);
                         assert(texdecode::deswizzle(std::span(ref).subspan(7,output.size()), src,
-                                                    bpb,width,height,depth,tile,tile_d));
+                                                    bpb,width,height,depth,tile,tile_d,true));
                         const unsigned before = texdecode::fallback_calls;
                         unswizzle_upload(output,src,bpb,width,height,depth,tile,tile_d);
                         assert(ref == result);
