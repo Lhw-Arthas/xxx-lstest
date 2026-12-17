@@ -125,7 +125,8 @@ static int replay_stream(const std::string& stream) {
     struct { bool render_enabled = true, raster_discard = false; } s;
     const bool early = early_on;
     for (char c : stream) {
-        struct { uint32_t op; } h = {c == 'd' ? (uint32_t)NOP_DRAW : c == 'm' ? (uint32_t)NOP_DRAW_MESH : (uint32_t)NOP_DISPATCH};
+        s.raster_discard = c == 'r';   // (a draw still runs its vertex stage under rasterizer discard)
+        struct { uint32_t op; } h = {c == 'd' || c == 'r' ? (uint32_t)NOP_DRAW : c == 'm' ? (uint32_t)NOP_DRAW_MESH : (uint32_t)NOP_DISPATCH};
         bool split_after = false;
         /* REPLAY_BEFORE */
         parts[cmd].push_back(h.op);   // (the op, recorded in the part being recorded)
@@ -155,6 +156,9 @@ int main(int argc, char** argv) {
         replay_stream(gap + "W" + "cccmm");
         check(parts.size() == 1, "no plain draw after the writer: no part ends, the submission's end comes first");
         check(st_early_splits == 0, "and nothing is counted");
+        replay_stream(gap + "W" + "r" + "ddd");
+        check(parts.size() == 2 && parts[0].size() == 21 && begins_plain(1),
+              "a rasterizer-discard draw still begins the part after the readback writer");
         replay_stream(std::string(kEvery + 10, 'd') + "mmccd");
         check(parts.size() == 2 && parts[0].size() == kEvery,"maybe_split's end by its count, before a plain draw, is as before");
         check(st_early_splits == 0, "and is not counted as an early end");
@@ -226,7 +230,7 @@ def main():
             r = subprocess.run([str(exe), mode], capture_output=True, text=True, timeout=60, env=env)
             print(r.stdout, end="")
             if r.returncode:
-                raise SystemExit("FAIL: %s, vendor %s\n%s" % (mode, env["VENDOR"], r.stderr))
+                raise SystemExit("FAIL: %s, vendor %s\n%s%s" % (mode, env["VENDOR"], r.stdout, r.stderr))
     print("PASS: a writer's part ends at the next plain draw where parts end only there (RX_VK_SPLIT_BEFORE_DRAW), at once elsewhere")
 
 

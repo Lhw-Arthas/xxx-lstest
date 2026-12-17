@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # (kNotesFormat -> the fingerprint of the layouts it was raised for)
 RECORDED = {
     1: "1fa8151376aa98bd",
+    2: "dd21de20ffc3e9a4",
 }
 
 # (the typedef'd NVN structs a note holds, in NvnState and in the structs it holds)

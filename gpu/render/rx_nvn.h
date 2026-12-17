@@ -145,7 +145,7 @@ typedef struct { uint32_t blend_en : 8, logic_op : 4, alpha_func : 4; } nvn_colo
 typedef struct { uint32_t mask; } nvn_chmask_st;   /* 4 bits a target: r 1 g 2 b 4 a 8 (set: written) */
 typedef struct { uint64_t target : 3, src_rgb : 7, dst_rgb : 7, src_a : 7, dst_a : 7, eq_rgb : 3, eq_a : 3; } nvn_blend_st;
 typedef struct { uint8_t enable, samples, a2c, a2c_dither, raster_samples, cov_mod, cov2color_en, cov2color_out, sl_en, sl_grid; } nvn_ms_st;
-typedef struct { uint32_t cull : 2, front : 1, mode : 2, offset_en : 3; } nvn_poly_st;
+typedef struct { uint8_t cull, front, mode, offset_en; } nvn_poly_st;
 typedef struct {
     uint64_t dt : 1, dw : 1, df : 4, st : 1, sf_f : 4, sf_b : 4,
              fail_f : 4, zfail_f : 4, zpass_f : 4, fail_b : 4, zfail_b : 4, zpass_b : 4;

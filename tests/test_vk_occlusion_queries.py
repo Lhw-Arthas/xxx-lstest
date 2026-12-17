@@ -804,8 +804,10 @@ def check_wiring(replay, draw):
     for case in ("case NOP_DRAW: {", "case NOP_DRAW_IDX: {", "case NOP_DRAW_INDIRECT: {", "case NOP_DRAW_MESH: {"):
         body = block(replay, case)
         take = body.index("occ_take(s, da);")
-        assert take < body.index("if (s.render_enabled && !s.raster_discard) {"), case
+        assert take < body.index("if (s.render_enabled) {"), case
         assert "DrawArgs da;" not in body[take:], "%s: a second DrawArgs after the query was taken" % case
+    # discarded rasterization still invokes shader stages, but does not allocate an occlusion query
+    assert "if (!s.occ_on || !s.render_enabled || s.raster_discard) return;" in block(replay, "void occ_take(NvnState& s, DrawArgs& da) {")
     # a report closes its run; the reset and report pass the submission
     # being recorded, not the last begin_recording's value
     report = block(replay, "case NOP_REPORT_COUNTER: {")

@@ -2663,7 +2663,7 @@ bool note_sane(PipeNote& n) {
 /// after an update then knew nothing of what play had drawn. Stamped now by how a note is laid out: kNotesFormat, raised with any
 /// change to PipeNote, NvnState or the NVN structs NvnState holds (tests/test_notes_format.py holds their fingerprint and fails
 /// until it is). A file of this translator stamped as before (pipelines_stamp_ok) is read too, and stamped anew when read
-constexpr uint32_t kNotesFormat = 1;
+constexpr uint32_t kNotesFormat = 2;
 uint64_t notes_stamp() {
     static const uint64_t stamp = [] {
         uint64_t h = 0xCBF29CE484222325ull;
@@ -7885,9 +7885,9 @@ void dynamic_state(VkCommandBuffer cmd, const NvnState& s, const Targets& at, Vk
     }
     if (dump_on()) {   // (RX_VK_DUMP: the state a program draws with, once per change)
         char line[400];
-        int k = snprintf(line, sizeof line, "prog %016llx n%d depth %s dt%u dw%u dop%d st%u cull%u front%u vp %.0f,%.0f %.0fx%.0f z %.2f-%.2f sc %d,%d %ux%u:",
+        int k = snprintf(line, sizeof line, "prog %016llx n%d depth %s dt%u dw%u dop%d st%u cull%u front%u poly%d vp %.0f,%.0f %.0fx%.0f z %.2f-%.2f sc %d,%d %ux%u:",
                          (unsigned long long)p.key, at.n,
-                         at.depth ? (depth ? "yes" : "stencil") : "no", d.dt, d.dw, (int)d.dop, d.st, d.cull, d.front,
+                         at.depth ? (depth ? "yes" : "stencil") : "no", d.dt, d.dw, (int)d.dop, d.st, d.cull, d.front, (int)d.poly,
                          d.vp.x, d.vp.y, d.vp.width, d.vp.height, d.vp.minDepth, d.vp.maxDepth, d.sc.offset.x, d.sc.offset.y,
                          d.sc.extent.width, d.sc.extent.height);
         for (int i = 0; i < at.n && k < (int)sizeof line - 40; i++)
@@ -12736,7 +12736,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         dynamic_state(cmd, s, at, topo, d.mesh && !p.fallback, p);
     }
     if (p.key == 0xc2af664cf280cafaull && !env_on_or("LONGSHOT_XC3_C2AF_DEPTH_TEST", 0)) { vkCmdSetDepthTestEnable(cmd, VK_FALSE); cb.dyn_valid = false; }
-    if (p.key == 0x8e6e104c927ecaefull || p.key == 0x4ea878a90ad2a5bbull || p.key == 0xa6c216547fd47aadull || p.key == 0x589577b2d7c36e95ull || p.key == 0x2768006207cf4b37ull) { vkCmdSetDepthBiasEnable(cmd, VK_TRUE); vkCmdSetDepthBias(cmd, 8.0f, 0.0f, 4.0f); cb.dyn_valid = false; }
+    if (p.key == 0x8e6e104c927ecaefull || p.key == 0x4ea878a90ad2a5bbull || p.key == 0xa6c216547fd47aadull || p.key == 0x589577b2d7c36e95ull || p.key == 0x2768006207cf4b37ull) { vkCmdSetDepthBiasEnable(cmd, VK_TRUE); vkCmdSetDepthBias(cmd, 16.0f, 0.0f, 8.0f); cb.dyn_valid = false; }
     if (trace_tex_hit && texture_frame_no() % 30 == 0) {
         static std::atomic<int> told{0};
         if (told++ < 600) {

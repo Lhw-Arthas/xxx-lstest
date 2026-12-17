@@ -2090,7 +2090,7 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
         // (the part's end maybe_split asked for: here, right before a draw with a vertex stage that will be recorded, so that
         // the next part begins with it and not with a mesh draw or a dispatch)
         if (part_end_wanted && (h.op == NOP_DRAW || h.op == NOP_DRAW_IDX || h.op == NOP_DRAW_INDIRECT) &&
-            s.render_enabled && !s.raster_discard)
+            s.render_enabled)
             split_part(cmd);
         switch (h.op) {
         case NOP_END: return;
@@ -2600,7 +2600,7 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
             const auto d = payload<nvn_p_draw>(a, avail);
             DrawArgs da;
             occ_take(s, da);   // (longshot: RX_VK_OCC_QUERIES)
-            if (s.render_enabled && !s.raster_discard) {
+            if (s.render_enabled) {
                 da.prim = d.prim, da.first = d.first, da.count = d.count;
                 da.base_instance = d.base_instance, da.instances = d.instances;
                 draw(cmd, s, da);
@@ -2612,7 +2612,7 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
             const auto d = payload<nvn_p_draw_idx>(a, avail);
             DrawArgs da;
             occ_take(s, da);   // (longshot: RX_VK_OCC_QUERIES)
-            if (s.render_enabled && !s.raster_discard) {
+            if (s.render_enabled) {
                 da.prim = d.prim, da.indexed = true, da.itype = d.itype, da.count = d.count;
                 da.base_vertex = d.base_vertex, da.base_instance = d.base_instance, da.instances = d.instances;
                 da.ibuf = d.ibuf;
@@ -2625,7 +2625,7 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
             const auto d = payload<nvn_p_draw_indirect>(a, avail);
             DrawArgs da;
             occ_take(s, da);   // (longshot: RX_VK_OCC_QUERIES)
-            if (s.render_enabled && !s.raster_discard) {
+            if (s.render_enabled) {
                 da.prim = d.prim, da.indexed = d.indexed != 0, da.itype = d.itype;
                 da.indirect = d.indirect, da.count_addr = d.count_addr, da.max = d.max, da.stride = d.stride;
                 da.ibuf = d.ibuf;
@@ -2642,7 +2642,7 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
                      d.z, (unsigned long long)d.indirect, (unsigned long long)d.count_addr, d.max, d.stride);
             DrawArgs da;
             occ_take(s, da);   // (longshot: RX_VK_OCC_QUERIES)
-            if (s.render_enabled && !s.raster_discard) {
+            if (s.render_enabled) {
                 da.mesh = true;
                 // (DrawMeshTasks(first, count): the count of task workgroups, as Eden draws NVN2's mesh draws; a
                 // first task other than 0 has no Vulkan counterpart)
