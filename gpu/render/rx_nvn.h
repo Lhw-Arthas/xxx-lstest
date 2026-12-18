@@ -173,6 +173,7 @@ enum {
     NOP_BIND_XFB,
     NOP_BEGIN_XFB,
     NOP_END_XFB,
+    NOP_EVAL_DLSS,
     NOP_COUNT_
 };
 typedef struct { int32_t n; const nvn_tex *color[8]; nvn_view cview[8]; uint8_t has_cview[8]; const nvn_tex *depth; nvn_view dview; uint8_t has_dview; } nvn_p_set_rt;
@@ -224,8 +225,18 @@ typedef struct { uint64_t addr; } nvn_p_dispatch_indirect;   /* three 32-bit gro
    MultiDrawMeshTasksIndirectCount (indirect, count_addr, max, stride) */
 typedef struct { int32_t x, y, z, max, stride, kind; uint64_t indirect, count_addr; } nvn_p_draw_mesh;
 
-typedef struct { uint32_t index, pad; uint64_t addr, size; } nvn_p_bind_xfb; 
+typedef struct { uint32_t index, pad; uint64_t addr, size; } nvn_p_bind_xfb;
 typedef struct { int32_t mode, pad; uint64_t counter_addr; } nvn_p_xfb;
+/* (longshot) one NVN2 DLSS evaluation: the game's tone-mapped colour, motion vectors, depth and optional bias mask at
+   the render size, upscaled temporally into the output texture (vk_draw.cpp eval_dlss). The textures are pinned copies. */
+typedef struct {
+    const nvn_tex *color, *output, *motion, *depth, *mask;
+    nvn_view cv, ov, mv, dv, kv;
+    uint8_t has_cv, has_ov, has_mv, has_dv, has_kv;
+    int32_t flags, reset, eval_index, net_id, out_w, out_h;
+    float jitter[2], mv_scale[2], pre_exposure;
+    int32_t in_size[2], color_base[2], depth_base[2], mv_base[2], mask_base[2], out_base[2];
+} nvn_p_eval_dlss;
 
 /* ---- the API layer's services the replay uses (hos/nvn_native.c) ---- */
 /* host pointer of a GPU address (virtual pools resolved through their page table); null when not mapped */

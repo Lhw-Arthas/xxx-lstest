@@ -2066,7 +2066,7 @@ bool fallback_batch_goes_on(uint32_t op, const uint8_t* a, uint32_t avail) {
 /// A draw or a dispatch: what a part is a count of (maybe_split)
 bool op_is_work(uint32_t op) {
     return op == NOP_DRAW || op == NOP_DRAW_IDX || op == NOP_DRAW_INDIRECT || op == NOP_DRAW_MESH || op == NOP_DISPATCH ||
-           op == NOP_DISPATCH_INDIRECT;
+           op == NOP_DISPATCH_INDIRECT || op == NOP_EVAL_DLSS;
 }
 
 void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActorSnapshot& turf_actor,
@@ -2268,6 +2268,7 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
         case NOP_COPY_B2T: copy_b2t(cmd, s, payload<nvn_p_copy_bt>(a, avail), true); break;
         case NOP_COPY_T2B: copy_b2t(cmd, s, payload<nvn_p_copy_bt>(a, avail), false); break;
         case NOP_COPY_T2T: copy_t2t(cmd, s, payload<nvn_p_copy_tt>(a, avail)); break;
+        case NOP_EVAL_DLSS: eval_dlss(cmd, s, payload<nvn_p_eval_dlss>(a, avail)); break;
         case NOP_CLEAR_TEX: clear_tex(cmd, s, payload<nvn_p_clear_tex>(a, avail)); break;
         case NOP_UPDATE_UB: {
             const auto u = payload<nvn_p_update_ub>(a, avail);
@@ -4204,6 +4205,7 @@ const char* rb_what_name(uint32_t what) {
     case NOP_COPY_T2B: return "texture->buffer";
     case NOP_DRAW: case NOP_DRAW_IDX: case NOP_DRAW_INDIRECT: case NOP_DRAW_MESH: return "draw";
     case NOP_DISPATCH: case NOP_DISPATCH_INDIRECT: return "dispatch";
+    case NOP_EVAL_DLSS: return "dlss";
     default: return "other";
     }
 }

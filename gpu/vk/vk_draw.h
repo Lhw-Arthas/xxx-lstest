@@ -98,6 +98,8 @@ struct TurfActorSnapshot {
 /// indirect: the workgroup counts' GPU address (x, y, z unused)
 void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t z, uint64_t indirect,
               const TurfActorSnapshot& turf_actor);
+/// (longshot) one NVN2 DLSS evaluation: temporal upscale of the game's colour into its output texture (vk_draw.cpp)
+void eval_dlss(VkCommandBuffer cmd, NvnState& s, const nvn_p_eval_dlss& p);
 void draw_stats(int64_t* draws, int64_t* skipped, int64_t* dispatches, int64_t* pipelines);
 int turf_stats(MkwVkTurfStats* out);
 void draw_stats2(int64_t* passes, int64_t* mesh, double* pipeline_ms);

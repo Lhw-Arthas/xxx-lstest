@@ -4106,7 +4106,7 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
                             std::vector<uint8_t> ref(block_bytes);
                             const bool same =
                                 texdecode::deswizzle(std::span<uint8_t>(ref.data(), block_bytes), std::span<const uint8_t>(src, need),
-                                                     (uint32_t)src_bpb, g.tw, th, g.td, g.tile_h, g.tile_d) &&
+                                                     (uint32_t)src_bpb, g.tw, th, g.td, g.tile_h, g.tile_d, true) &&
                                 !std::memcmp(ref.data(), blocks, block_bytes);
                             logf("vk: unswizzle check %#llx level %u rows %u+%u: %s", (unsigned long long)tex.gpu,
                                  level, row0, nrow, same ? "same" : "DIFFERENT");
@@ -6490,7 +6490,7 @@ bool flush_finish(Flush& f, bool gpu_ok) {
             // guest's bytes)
             if (!texdecode::swizzle(std::span<uint8_t>(sw.data(), sw.size()),
                                     std::span<const uint8_t>((const uint8_t*)map + p.at, p.n), (uint32_t)t.bpb, p.g.tw, p.g.th,
-                                    p.g.td, p.g.tile_h, p.g.tile_d)) {
+                                    p.g.td, p.g.tile_h, p.g.tile_d, true)) {
                 texdecode_refused("swizzle", "this part is not written back");
                 ok = false;
                 continue;

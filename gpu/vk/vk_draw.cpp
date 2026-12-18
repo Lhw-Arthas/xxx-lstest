@@ -112,6 +112,7 @@
 #include "shaders/fixed_share_upscale_comp_spv.h"
 #include "shaders/movie_upscale_comp_spv.h"
 #include "shaders/xc3_sdr_composite_comp_spv.h"
+#include "shaders/xc3_dlss_upscale_comp_spv.h"
 #include "xc3_sdr_tonemap.h"
 #include "shader_recompiler/backend/spirv/mma_layout.h"
 namespace Shader::Optimization {   // (collect_shader_info_pass.cpp: RX_VK_GP_TABLE=2's programs left unchecked)
@@ -139,6 +140,8 @@ extern std::atomic<uint32_t> g_table_check_unchecked;
 namespace mkwvk {
 static bool route_scene_format(VkFormat f);   // (the FPS counter footer's, below upscale_stub)
 static bool xc3_sdr_composite(VkCommandBuffer cmd, Texture* src, Texture* dst);
+static bool g_xc3_dlss_ever = false;   // (the game has evaluated its NVN2 DLSS: its own pipeline now draws the scene)
+static uint64_t g_xc3_dlss_frame = 0;  // (the frame of the last evaluation: the blit returns if they stop)
 // (EvilOOT, RX_VK_DRAW_STATS: the pointer table's regions, vk_bank.cpp)
 struct PointerEntry { uint64_t addr, size; };
 const PointerEntry* pointer_table(const NvnState& s, int stage);
@@ -12636,7 +12639,8 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     if (p.key == 0x17e6ee638a343aa9ull && at.n > 0 && at.color[0]) {
         g_xc3_scene_tex = at.color[0];
     }
-    if (p.key == 0xf1c6d3670584432aull && g_xc3_scene_tex && at.n > 0 && at.color[0] && g_xc3_scene_tex != at.color[0] && g_xc3_blit_frame != texture_frame_no()) {
+    const bool xc3_dlss_recent = g_xc3_dlss_ever && texture_frame_no() <= g_xc3_dlss_frame + 2;
+    if (p.key == 0xf1c6d3670584432aull && (!xc3_dlss_recent || env_on("LONGSHOT_XC3_UPSCALE_BLIT")) && g_xc3_scene_tex && at.n > 0 && at.color[0] && g_xc3_scene_tex != at.color[0] && g_xc3_blit_frame != texture_frame_no()) {
         g_xc3_blit_frame = texture_frame_no();
         Texture* src = g_xc3_scene_tex;
         Texture* dst = at.color[0];
@@ -13152,6 +13156,373 @@ static bool xc3_sdr_composite(VkCommandBuffer cmd, Texture* src, Texture* dst) {
     vkCmdDispatch(cmd, (size[0] + 7) / 8, (size[1] + 7) / 8, 1);
     descriptors_disturbed();
     return true;
+}
+
+// (longshot) NVN2 DLSS host upscaler: temporal upscale of the game's colour into its output texture, from the game's
+// motion vectors, depth, jitter and bias mask (host/nvn_native.c's DLSS API; shaders/xc3_dlss_upscale.comp). The
+// shader follows fefw-recomp's taau.cpp: the 9-tap input, Catmull-Rom reprojected history clipped to a YCoCg box,
+// blended by accumulated weight; the history is RGBA16F (rgb the colour, a its weight).
+struct Xc3DlssPush {
+    float in_size[2], in_base[2], out_size[2], jitter[2], mv_scale[2], mv_offset[2];
+    float depth_base[2], depth_ratio[2], mv_base[2], mv_ratio[2], mask_base[2], mask_ratio[2];
+    float out_base[2];
+    uint32_t flags;
+    float max_weight;
+};
+static_assert(sizeof(Xc3DlssPush) == 112, "push block of xc3_dlss_upscale.comp");
+constexpr uint32_t kXc3DlssFlagReset = 1, kXc3DlssFlagDepthInverted = 2, kXc3DlssFlagMotionOut = 4, kXc3DlssFlagMask = 8;
+constexpr int32_t kXc3DlssFlagMvLowRes = 0x2, kXc3DlssFlagMvJittered = 0x4, kXc3DlssFlagDepthInv = 0x8;
+
+struct Xc3DlssHistory {
+    VkImage image[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VmaAllocation alloc[2] = {nullptr, nullptr};
+    VkImageView view[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    int32_t net_id = 0;
+    uint32_t w = 0, h = 0;
+    int cur = 0;
+    bool valid = false;
+    bool inited[2] = {false, false};
+    float prev_jitter[2] = {0.0f, 0.0f};
+    uint64_t last_frame = 0;
+};
+struct Xc3DlssOldHistory {
+    VkImage image[2];
+    VmaAllocation alloc[2];
+    VkImageView view[2];
+    uint64_t frame;
+};
+static std::vector<Xc3DlssHistory> g_xc3_dlss_histories;
+static std::vector<Xc3DlssOldHistory> g_xc3_dlss_old_histories;
+static VkPipeline xc3_dlss_pipe = VK_NULL_HANDLE;
+static VkPipelineLayout xc3_dlss_layout = VK_NULL_HANDLE;
+static VkDescriptorSetLayout xc3_dlss_set = VK_NULL_HANDLE;
+static VkSampler xc3_dlss_nearest = VK_NULL_HANDLE;
+static VkSampler xc3_dlss_linear = VK_NULL_HANDLE;
+static bool xc3_dlss_tried = false, xc3_dlss_made = false;
+
+static bool xc3_dlss_init() {
+    if (xc3_dlss_tried) return xc3_dlss_made;
+    xc3_dlss_tried = true;
+    VkDescriptorSetLayoutBinding bind[7]{};
+    for (uint32_t i = 0; i < 7; i++) {
+        bind[i].binding = i;
+        bind[i].descriptorType = i < 5 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        bind[i].descriptorCount = 1;
+        bind[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+    li.bindingCount = 7, li.pBindings = bind;
+    if (vkCreateDescriptorSetLayout(dev.device, &li, nullptr, &xc3_dlss_set) != VK_SUCCESS) return false;
+    const VkPushConstantRange pr{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Xc3DlssPush)};
+    VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pi.setLayoutCount = 1, pi.pSetLayouts = &xc3_dlss_set, pi.pushConstantRangeCount = 1, pi.pPushConstantRanges = &pr;
+    if (vkCreatePipelineLayout(dev.device, &pi, nullptr, &xc3_dlss_layout) != VK_SUCCESS) return false;
+    VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    const auto spv = BUILTIN_SPV(XC3_DLSS_UPSCALE_COMP_SPV);
+    mi.codeSize = spv.size, mi.pCode = spv.code;
+    VkShaderModule m{};
+    {
+        IntelDriverGate gate;
+        if (extern_guarded_shader_module(&mi, &m) != VK_SUCCESS) m = VK_NULL_HANDLE;
+    }
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, "main", nullptr};
+    ci.layout = xc3_dlss_layout;
+    if (!m || texture_compute_pipeline(ci, xc3_dlss_pipe) != VK_SUCCESS) xc3_dlss_pipe = VK_NULL_HANDLE;
+    if (m) vkDestroyShaderModule(dev.device, m, nullptr);
+    VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+    si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    si.maxLod = 0.0f;
+    const bool nearest_ok = vkCreateSampler(dev.device, &si, nullptr, &xc3_dlss_nearest) == VK_SUCCESS;
+    si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+    const bool linear_ok = vkCreateSampler(dev.device, &si, nullptr, &xc3_dlss_linear) == VK_SUCCESS;
+    if (!xc3_dlss_pipe || !nearest_ok || !linear_ok) {
+        logf("vk: XC3 DLSS upscaler: pipeline or samplers could not be made (pipeline %s, nearest %s, linear %s)",
+             xc3_dlss_pipe ? "yes" : "no", nearest_ok ? "yes" : "no", linear_ok ? "yes" : "no");
+        return false;
+    }
+    xc3_dlss_made = true;
+    return true;
+}
+
+static void xc3_dlss_hist_retire(const Xc3DlssHistory& h) {
+    if (h.image[0] || h.image[1])
+        g_xc3_dlss_old_histories.push_back(
+            {{h.image[0], h.image[1]}, {h.alloc[0], h.alloc[1]}, {h.view[0], h.view[1]}, texture_frame_no()});
+}
+static void xc3_dlss_hist_reap() {
+    const uint64_t now = texture_frame_no();
+    for (size_t i = 0; i < g_xc3_dlss_old_histories.size();) {
+        if (now - g_xc3_dlss_old_histories[i].frame < 120) { i++; continue; }
+        const Xc3DlssOldHistory& o = g_xc3_dlss_old_histories[i];
+        for (int k = 0; k < 2; k++) {
+            if (o.view[k]) vkDestroyImageView(dev.device, o.view[k], nullptr);
+            if (o.image[k]) destroy_image(o.image[k], o.alloc[k]);
+        }
+        g_xc3_dlss_old_histories.erase(g_xc3_dlss_old_histories.begin() + (ptrdiff_t)i);
+    }
+}
+static Xc3DlssHistory* xc3_dlss_hist_for(int32_t net_id, uint32_t w, uint32_t h) {
+    xc3_dlss_hist_reap();
+    for (auto& x : g_xc3_dlss_histories)
+        if (x.net_id == net_id && x.w == w && x.h == h && x.image[0] && x.image[1]) {
+            x.last_frame = texture_frame_no();
+            return &x;
+        }
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
+    ci.extent = {w, h, 1};
+    ci.mipLevels = 1, ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage imgs[2]{};
+    VmaAllocation allocs[2]{};
+    VkImageView views[2]{};
+    for (int i = 0; i < 2; i++) {
+        if (!create_image(ci, imgs[i], allocs[i], false, false, false)) {
+            for (int k = 0; k < i; k++) vkDestroyImageView(dev.device, views[k], nullptr);
+            for (int k = 0; k < i; k++) destroy_image(imgs[k], allocs[k]);
+            return nullptr;
+        }
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = imgs[i], vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = ci.format;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(dev.device, &vi, nullptr, &views[i]) != VK_SUCCESS) {
+            for (int k = 0; k < i; k++) vkDestroyImageView(dev.device, views[k], nullptr);
+            for (int k = 0; k <= i; k++) destroy_image(imgs[k], allocs[k]);
+            return nullptr;
+        }
+    }
+    if (g_xc3_dlss_histories.size() >= 4) {
+        size_t oldest = 0;
+        for (size_t i = 1; i < g_xc3_dlss_histories.size(); i++)
+            if (g_xc3_dlss_histories[i].last_frame < g_xc3_dlss_histories[oldest].last_frame) oldest = i;
+        xc3_dlss_hist_retire(g_xc3_dlss_histories[oldest]);
+        g_xc3_dlss_histories.erase(g_xc3_dlss_histories.begin() + (ptrdiff_t)oldest);
+    }
+    Xc3DlssHistory nh;
+    nh.image[0] = imgs[0], nh.image[1] = imgs[1];
+    nh.alloc[0] = allocs[0], nh.alloc[1] = allocs[1];
+    nh.view[0] = views[0], nh.view[1] = views[1];
+    nh.net_id = net_id;
+    nh.w = w, nh.h = h;
+    nh.cur = 0;
+    nh.valid = false;
+    nh.inited[0] = nh.inited[1] = false;
+    nh.prev_jitter[0] = nh.prev_jitter[1] = 0.0f;
+    nh.last_frame = texture_frame_no();
+    g_xc3_dlss_histories.push_back(nh);
+    return &g_xc3_dlss_histories.back();
+}
+
+static void xc3_dlss_aux(int tw, int th, int bx, int by, int per_w, int per_h, float base[2], float ratio[2]) {
+    const int x = std::clamp(bx, 0, tw), y = std::clamp(by, 0, th);
+    const int rw = std::min(per_w, tw - x), rh = std::min(per_h, th - y);
+    base[0] = (float)x, base[1] = (float)y;
+    ratio[0] = (float)std::max(0, rw) / (float)std::max(per_w, 1);
+    ratio[1] = (float)std::max(0, rh) / (float)std::max(per_h, 1);
+}
+
+static void xc3_dlss_hist_general(VkCommandBuffer cmd, const Xc3DlssHistory& h, int i) {
+    VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    b.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+    b.srcAccessMask = 0;
+    b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    b.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = h.image[i];
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    d.imageMemoryBarrierCount = 1, d.pImageMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cmd, &d);
+}
+
+// (a depth view of a texture for sampling; cached by image, made when texture_view did not give one)
+static VkImageView xc3_dlss_depth_view(Texture* t) {
+    static std::unordered_map<VkImage, VkImageView> cache;
+    if (auto it = cache.find(t->image); it != cache.end()) return it->second;
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = t->image, vi.viewType = VK_IMAGE_VIEW_TYPE_2D, vi.format = t->format;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    VkImageView v = VK_NULL_HANDLE;
+    if (vkCreateImageView(dev.device, &vi, nullptr, &v) != VK_SUCCESS) v = VK_NULL_HANDLE;
+    cache[t->image] = v;
+    return v;
+}
+
+void eval_dlss(VkCommandBuffer cmd, NvnState& s, const nvn_p_eval_dlss& p) {
+    (void)s;
+    Texture* color = p.color ? texture_get(p.color, true) : nullptr;
+    Texture* out = p.output ? texture_get(p.output, true) : nullptr;
+    static int told;
+    if (!color || !out || color == out || color->image == out->image) {
+        if (told++ < 3) logf("vk: XC3 DLSS: input/output texture unavailable (colour %p, output %p): evaluation left out", (void*)color, (void*)out);
+        return;
+    }
+    if (out->format != VK_FORMAT_R8G8B8A8_UNORM) {
+        if (told++ < 3) logf("vk: XC3 DLSS: output #%u format %d is not RGBA8_UNORM: evaluation left out", out->id, (int)out->format);
+        return;
+    }
+    const int cw = (int)color->width, ch = (int)color->height;
+    const int cbx = std::clamp((int)p.color_base[0], 0, cw), cby = std::clamp((int)p.color_base[1], 0, ch);
+    const int in_w = std::min(p.in_size[0] > 0 ? (int)p.in_size[0] : cw - cbx, cw - cbx);
+    const int in_h = std::min(p.in_size[1] > 0 ? (int)p.in_size[1] : ch - cby, ch - cby);
+    const int otw = (int)out->width, oth = (int)out->height;
+    const int obx = std::clamp((int)p.out_base[0], 0, otw), oby = std::clamp((int)p.out_base[1], 0, oth);
+    const int out_w = std::min(p.out_w > 0 ? (int)p.out_w : otw - obx, otw - obx);
+    const int out_h = std::min(p.out_h > 0 ? (int)p.out_h : oth - oby, oth - oby);
+    if (in_w <= 0 || in_h <= 0 || out_w <= 0 || out_h <= 0) {
+        if (told++ < 3) logf("vk: XC3 DLSS: empty region (input %dx%d, output %dx%d): evaluation left out", in_w, in_h, out_w, out_h);
+        return;
+    }
+    if (!dev.push_descriptor || !vkCmdPushDescriptorSetKHR || !xc3_dlss_init()) {
+        if (told++ < 3) logf("vk: XC3 DLSS: upscaler not available: evaluation left out");
+        return;
+    }
+    Xc3DlssHistory* hist = xc3_dlss_hist_for(p.net_id, (uint32_t)out_w, (uint32_t)out_h);
+    if (!hist) {
+        if (told++ < 3) logf("vk: XC3 DLSS: history images %ux%u could not be made: evaluation left out", out_w, out_h);
+        return;
+    }
+    Xc3DlssHistory& h = *hist;
+    const bool reset = p.reset != 0 || !h.valid;
+    Xc3DlssPush pc{};
+    pc.in_size[0] = (float)in_w, pc.in_size[1] = (float)in_h;
+    pc.in_base[0] = (float)cbx, pc.in_base[1] = (float)cby;
+    pc.out_size[0] = (float)out_w, pc.out_size[1] = (float)out_h;
+    pc.out_base[0] = (float)obx, pc.out_base[1] = (float)oby;
+    pc.jitter[0] = p.jitter[0], pc.jitter[1] = p.jitter[1];
+    uint32_t sflags = 0;
+
+    VkFormat cfmt = VK_FORMAT_UNDEFINED;
+    VkImageView color_v = texture_view(color, p.color, p.has_cv ? &p.cv : nullptr, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, &cfmt);
+    if (!color_v) color_v = texture_level0_view(color, color->format, VK_IMAGE_USAGE_SAMPLED_BIT);
+    if (!color_v) { if (told++ < 3) logf("vk: XC3 DLSS: colour view unavailable (#%u fmt %d)", color->id, (int)color->format); return; }
+
+    Texture* dtex = p.depth ? texture_get(p.depth, true) : nullptr;
+    VkImageView depth_v = nullptr;
+    bool has_depth = false;
+    if (dtex) {
+        VkFormat dfmt = VK_FORMAT_UNDEFINED;
+        depth_v = texture_view(dtex, p.depth, p.has_dv ? &p.dv : nullptr, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, &dfmt);
+        if (!depth_v) depth_v = xc3_dlss_depth_view(dtex);
+        has_depth = depth_v != VK_NULL_HANDLE;
+    }
+    if (has_depth) {
+        xc3_dlss_aux((int)dtex->width, (int)dtex->height, p.depth_base[0], p.depth_base[1], in_w, in_h, pc.depth_base, pc.depth_ratio);
+    } else {
+        depth_v = color_v;
+        pc.depth_base[0] = (float)cbx, pc.depth_base[1] = (float)cby;
+        pc.depth_ratio[0] = 1.0f, pc.depth_ratio[1] = 1.0f;
+    }
+
+    Texture* mtex = p.motion ? texture_get(p.motion, true) : nullptr;
+    VkImageView motion_v = nullptr;
+    bool has_motion = false;
+    if (mtex) {
+        VkFormat mfmt = VK_FORMAT_UNDEFINED;
+        motion_v = texture_view(mtex, p.motion, p.has_mv ? &p.mv : nullptr, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, &mfmt);
+        if (!motion_v) motion_v = texture_level0_view(mtex, mtex->format, VK_IMAGE_USAGE_SAMPLED_BIT);
+        has_motion = motion_v != VK_NULL_HANDLE;
+    }
+    if (has_motion) {
+        const bool mv_low = (p.flags & kXc3DlssFlagMvLowRes) != 0;
+        const int per_w = mv_low ? in_w : out_w, per_h = mv_low ? in_h : out_h;
+        xc3_dlss_aux((int)mtex->width, (int)mtex->height, p.mv_base[0], p.mv_base[1], per_w, per_h, pc.mv_base, pc.mv_ratio);
+        pc.mv_scale[0] = p.mv_scale[0] / (float)std::max(per_w, 1);
+        pc.mv_scale[1] = p.mv_scale[1] / (float)std::max(per_h, 1);
+        if (!mv_low) sflags |= kXc3DlssFlagMotionOut;
+        if ((p.flags & kXc3DlssFlagMvJittered) && h.valid)
+            pc.mv_offset[0] = (p.jitter[0] - h.prev_jitter[0]) / (float)std::max(in_w, 1),
+            pc.mv_offset[1] = (p.jitter[1] - h.prev_jitter[1]) / (float)std::max(in_h, 1);
+    } else {
+        motion_v = color_v;
+        pc.mv_base[0] = (float)cbx, pc.mv_base[1] = (float)cby;
+        pc.mv_ratio[0] = pc.mv_ratio[1] = 1.0f;
+        pc.mv_scale[0] = pc.mv_scale[1] = 0.0f;
+    }
+
+    Texture* ktex = p.mask ? texture_get(p.mask, true) : nullptr;
+    VkImageView mask_v = nullptr;
+    bool has_mask = false;
+    if (ktex) {
+        VkFormat kfmt = VK_FORMAT_UNDEFINED;
+        mask_v = texture_view(ktex, p.mask, p.has_kv ? &p.kv : nullptr, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample, &kfmt);
+        if (!mask_v) mask_v = texture_level0_view(ktex, ktex->format, VK_IMAGE_USAGE_SAMPLED_BIT);
+        has_mask = mask_v != VK_NULL_HANDLE;
+    }
+    if (has_mask) {
+        xc3_dlss_aux((int)ktex->width, (int)ktex->height, p.mask_base[0], p.mask_base[1], in_w, in_h, pc.mask_base, pc.mask_ratio);
+        sflags |= kXc3DlssFlagMask;
+    } else {
+        mask_v = color_v;
+        pc.mask_base[0] = (float)cbx, pc.mask_base[1] = (float)cby;
+        pc.mask_ratio[0] = pc.mask_ratio[1] = 1.0f;
+    }
+
+    const VkImageView out_v = texture_level0_view(out, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT);
+    if (!out_v) { if (told++ < 3) logf("vk: XC3 DLSS: output view unavailable (#%u)", out->id); return; }
+    if (p.flags & kXc3DlssFlagDepthInv) sflags |= kXc3DlssFlagDepthInverted;
+    if (reset) sflags |= kXc3DlssFlagReset;
+    pc.flags = sflags;
+    pc.max_weight = 12.0f;
+
+    const int rd = h.cur ^ 1, wr = h.cur;
+    end_pass(cmd);
+    full_barrier(cmd, "xc3 dlss pre");
+    if (has_depth) texture_transition_layout(cmd, dtex, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    if (!h.inited[0]) xc3_dlss_hist_general(cmd, h, 0), h.inited[0] = true;
+    if (!h.inited[1]) xc3_dlss_hist_general(cmd, h, 1), h.inited[1] = true;
+    full_barrier(cmd, "xc3 dlss pre2");
+
+    const VkDescriptorImageInfo infos[7] = {
+        {xc3_dlss_nearest, color_v, VK_IMAGE_LAYOUT_GENERAL},
+        {xc3_dlss_nearest, depth_v, has_depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL},
+        {xc3_dlss_nearest, motion_v, VK_IMAGE_LAYOUT_GENERAL},
+        {xc3_dlss_nearest, mask_v, VK_IMAGE_LAYOUT_GENERAL},
+        {xc3_dlss_linear, h.view[rd], VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, h.view[wr], VK_IMAGE_LAYOUT_GENERAL},
+        {VK_NULL_HANDLE, out_v, VK_IMAGE_LAYOUT_GENERAL}};
+    VkWriteDescriptorSet writes[7];
+    for (uint32_t i = 0; i < 7; i++) {
+        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = i < 5 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[i].pImageInfo = &infos[i];
+    }
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, xc3_dlss_pipe);
+    vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, xc3_dlss_layout, 0, 7, writes);
+    vkCmdPushConstants(cmd, xc3_dlss_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    vkCmdDispatch(cmd, (uint32_t)(out_w + 7) / 8, (uint32_t)(out_h + 7) / 8, 1);
+    full_barrier(cmd, "xc3 dlss post");
+    texture_written(out, "XC3 DLSS temporal upscale");
+    h.cur ^= 1;
+    h.valid = true;
+    h.prev_jitter[0] = p.jitter[0], h.prev_jitter[1] = p.jitter[1];
+    g_xc3_dlss_ever = true;
+    g_xc3_dlss_frame = texture_frame_no();
+    draw_state_disturbed();
+    static int logged;
+    if (logged++ < 3)
+        logf("vk: XC3 DLSS upscale: net #%d colour #%u %ux%u f%d region %d,%d %dx%d -> output #%u %ux%u f%d region %d,%d %dx%d; "
+             "motion #%u %ux%u f%d depth #%u %ux%u f%d mask #%u %ux%u f%d; flags %#x jitter %.3f %.3f mv_scale %.3f %.3f reset %d (valid depth %d motion %d mask %d)",
+             p.net_id, color->id, color->width, color->height, (int)color->format, cbx, cby, in_w, in_h, out->id, out->width, out->height,
+             (int)out->format, obx, oby, out_w, out_h, mtex ? mtex->id : 0u, mtex ? mtex->width : 0u, mtex ? mtex->height : 0u,
+             mtex ? (int)mtex->format : 0, dtex ? dtex->id : 0u, dtex ? dtex->width : 0u, dtex ? dtex->height : 0u,
+             dtex ? (int)dtex->format : 0, ktex ? ktex->id : 0u, ktex ? ktex->width : 0u, ktex ? ktex->height : 0u,
+             ktex ? (int)ktex->format : 0, (unsigned)p.flags, (double)p.jitter[0], (double)p.jitter[1],
+             (double)p.mv_scale[0], (double)p.mv_scale[1], p.reset, has_depth ? 1 : 0, has_motion ? 1 : 0, has_mask ? 1 : 0);
 }
 
 // (longshot) The movie upscaler's networks can cost 83-93 ms a frame on some cards and drivers (12 ms on others): the intro
