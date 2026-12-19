@@ -207,6 +207,15 @@ VkFormat view_format_of(VkFormat image, bool astc_decoded, bool bc, int view_nvn
     if (use == ViewUse::Attachment && (is_astc(f) || is_bc(f))) return VK_FORMAT_UNDEFINED;
     return f;
 }
+/// (longshot) The view format for a sampled stencil plane of a combined depth-stencil image in NVN STENCIL mode.
+/// The view keeps the image's own combined format and selects VK_IMAGE_ASPECT_STENCIL_BIT: NVIDIA's driver does not sample
+/// a VK_FORMAT_S8_UINT view of a D32S8 image correctly (it read the depth word's bytes as an 8-bit surface, giving the
+/// one-column-in-eight depth-test stripes, and lost the device on a compute fetch), while an integer sampler fetching the
+/// stencil aspect of the combined-format view returns the stencil byte (the reference renderer's tex_sampled_view does the
+/// same on NVIDIA). UNDEFINED for an image that has no combined depth-stencil format.
+VkFormat stencil_plane_view_format(VkFormat image) {
+    return (image == VK_FORMAT_D32_SFLOAT_S8_UINT || image == VK_FORMAT_D24_UNORM_S8_UINT) ? image : VK_FORMAT_UNDEFINED;
+}
 /// (longshot) The format a draw renders in, on this device, into a texture of NVN format tex_nvn through a view of NVN format view_nvn
 /// (a depth target: its own). What texture_get and texture_view make of them, without the texture: the pipeline state list's
 /// targets are the game's NVN formats, and each GPU builds the pipelines its draws will ask for (vk_draw.cpp state_targets)
@@ -948,7 +957,10 @@ VkImageView make_view(Texture* tex, VkImageViewType type, VkFormat f, VkImageAsp
     VkImageViewUsageCreateInfo uci{VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO};
     uci.usage = usage & tex->usage;
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    vi.pNext = &uci;
+    // (longshot) depth/stencil aspect views inherit the image's usages rather than restricting them with
+    // VkImageViewUsageCreateInfo, as the reference renderer's view_for does; colour views restrict theirs when their
+    // format cannot use every image usage (e.g. an sRGB view of a linear image).
+    if (!(aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))) vi.pNext = &uci;
     vi.image = tex->image;
     vi.viewType = type;
     vi.format = f;
@@ -4666,6 +4678,11 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
     VkImageCreateFlags flags = 0;
     if (depth) {
         x.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        // (longshot) the stencil plane of a combined depth-stencil image is sampled through a STENCIL VkImageView
+        // with format VK_FORMAT_S8_UINT, which is not the image's own format. Vulkan requires MUTABLE_FORMAT
+        // for that view (VUID-VkImageViewCreateInfo-image-12397 / -01761); without it the stencil view is invalid
+        // and sampling returned tiled garbage that drew vertical stripes over every surface.
+        if (has_stencil(x.format)) flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     } else if (!is_bc(x.format) && !is_astc(x.format)) {
         // (any format of the class may be a view: attachments and storage where one of them can)
         flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
@@ -5895,9 +5912,22 @@ VkImageView texture_view(Texture* tex, const nvn_tex* t, const nvn_view* v, VkIm
                          VkFormat* format_out, VkFormat force_format) {
     if (!tex) return VK_NULL_HANDLE;
     const int nf = view_nvn_format(t, v);
-    const VkFormat f = view_format_of(tex->format, tex->astc, tex->bc, nf, use, force_format);
+    // (longshot) a depth-stencil image sampled in STENCIL mode reads its stencil plane: a view of the image's combined
+    // format with aspect STENCIL (the shader side asks handle_is_integer for the same mode and is translated as an
+    // integer sampler, whose fetch of this view returns the stencil byte)
+    const bool stencil_plane =
+        use == ViewUse::Sample && t && nvn_depth_stencil_mode(t, v) == NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL &&
+        (tex->format == VK_FORMAT_D32_SFLOAT_S8_UINT || tex->format == VK_FORMAT_D24_UNORM_S8_UINT);
+    const VkFormat f = stencil_plane ? stencil_plane_view_format(tex->format)
+                                     : view_format_of(tex->format, tex->astc, tex->bc, nf, use, force_format);
     if (f == VK_FORMAT_UNDEFINED) return VK_NULL_HANDLE;
     const bool depth = is_depth_format(tex->format);
+    if (stencil_plane) {
+        static std::atomic<int> told{0};
+        if (told.fetch_add(1) < 8)
+            logf("vk: texture #%u %ux%u sampled as stencil plane (view format %d, aspect STENCIL): depth-stencil mode STENCIL",
+                 tex->id, tex->width, tex->height, (int)f);
+    }
 
     const uint32_t vl = view_level(v);
     uint32_t level0 = image_level(tex, vl);
@@ -5909,7 +5939,8 @@ VkImageView texture_view(Texture* tex, const nvn_tex* t, const nvn_view* v, VkIm
     uint32_t nlayers = v && v->set_layers && v->nlayers ? v->nlayers : total_layers - layer0;
     nlayers = std::clamp<uint32_t>(nlayers, 1, total_layers - layer0);
     VkImageAspectFlags aspect = tex->aspect;
-    if (use != ViewUse::Attachment && aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
+    if (stencil_plane) aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
+    else if (use != ViewUse::Attachment && aspect == (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
         aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
     if (use == ViewUse::Attachment) {
         nlevels = 1, nlayers = 1;

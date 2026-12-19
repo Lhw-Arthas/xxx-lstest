@@ -497,6 +497,14 @@ bool handle_is_integer(const nvn_pool_trace& pool, uint32_t handle) {
     bool has_view = false;
     if (!handle || !texture_of(pool, (int)(handle & 0xFFFFF), &t, &v, &has_view)) return false;
     const VkFormat f = vk_format(has_view && v.set_format ? v.format : t.d.format).format;
+    // (longshot) XC3's deferred-lighting class mask samples a depth-stencil target's stencil plane as raw bits:
+    // floatBitsToInt(x) & 24. The plane is read through a STENCIL-aspect view, so the translated image is an integer
+    // sampler (Eden's is_integer); reading it through the depth plane gave the depth float's low bits, which drew
+    // periodic hatch on every surface.
+    const VkFormat tf = vk_format(t.d.format).format;
+    if (nvn_depth_stencil_mode(&t, has_view ? &v : nullptr) == NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL &&
+        (tf == VK_FORMAT_D32_SFLOAT_S8_UINT || tf == VK_FORMAT_D24_UNORM_S8_UINT))
+        return true;
     switch (f) {
     case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
     case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R8G8B8A8_SINT: case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT:

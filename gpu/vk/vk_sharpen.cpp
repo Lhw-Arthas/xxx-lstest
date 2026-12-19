@@ -22,6 +22,7 @@
 #include "vk_builtin_spv.h"
 #include "shaders/sharpen_comp_spv.h"
 #include "shaders/sharpen_rgba_comp_spv.h"
+#include "shaders/sharpen_rgba8_comp_spv.h"
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
 
 namespace mkwvk {
@@ -46,11 +47,11 @@ struct Dead {
 
 struct State {
     std::mutex mu;
-    bool tried = false, made = false;   // (what both formats' shaders share)
-    bool pipe_tried[2]{};
+    bool tried = false, made = false;   // (what all formats' shaders share)
+    bool pipe_tried[3]{};
     VkDescriptorSetLayout set = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
-    VkPipeline pipe[2]{};   // [RGBA16F]
+    VkPipeline pipe[3]{};   // [B10G11R11, RGBA16F, RGBA8]
     VkSampler point = VK_NULL_HANDLE;
     VkImage image = VK_NULL_HANDLE;   // (the picture as the upscaler wrote it)
     VmaAllocation memory = nullptr;
@@ -139,15 +140,20 @@ bool packed_stores() {
     return ok;
 }
 
-/// The pipeline of one format, made when a picture first comes in it: a device without one keeps the other
-bool make_format(State& s, bool rgba) {
+int picture_kind(VkFormat format) {
+    return format == VK_FORMAT_R16G16B16A16_SFLOAT ? 1 : format == VK_FORMAT_R8G8B8A8_UNORM ? 2 : 0;
+}
+
+/// The pipeline of one format, made when a picture first comes in it: a device without one keeps the others
+bool make_format(State& s, int kind) {
     if (!make(s)) return false;
-    if (!s.pipe_tried[rgba]) {
-        s.pipe_tried[rgba] = true;
-        if (rgba) make_pipe(s, BUILTIN_SPV(SHARPEN_RGBA_COMP_SPV), s.pipe[1]);
+    if (!s.pipe_tried[kind]) {
+        s.pipe_tried[kind] = true;
+        if (kind == 2) make_pipe(s, BUILTIN_SPV(SHARPEN_RGBA8_COMP_SPV), s.pipe[2]);
+        else if (kind == 1) make_pipe(s, BUILTIN_SPV(SHARPEN_RGBA_COMP_SPV), s.pipe[1]);
         else if (packed_stores()) make_pipe(s, BUILTIN_SPV(SHARPEN_COMP_SPV), s.pipe[0]);
     }
-    return s.pipe[rgba] != VK_NULL_HANDLE;
+    return s.pipe[kind] != VK_NULL_HANDLE;
 }
 
 /// The copy of a w x h picture in `format`, made in cmd when it is not that
@@ -194,7 +200,8 @@ const char* not_sharpened(const Texture* t) {
     if (!t || !t->image) return "no picture";
     if (t->type != VK_IMAGE_TYPE_2D || t->levels != 1 || t->layers != 1 || t->samples != VK_SAMPLE_COUNT_1_BIT)
         return "the picture is not one plain 2D image";
-    if (t->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32 && t->format != VK_FORMAT_R16G16B16A16_SFLOAT)
+    if (t->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32 && t->format != VK_FORMAT_R16G16B16A16_SFLOAT &&
+        t->format != VK_FORMAT_R8G8B8A8_UNORM)
         return "the picture is in a format it does not write";
     if (!(t->usage & VK_IMAGE_USAGE_STORAGE_BIT) || !(t->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
         return "the picture cannot be copied and stored into on this path";
@@ -243,9 +250,10 @@ bool sharpen_run(VkCommandBuffer cmd, Texture* picture, const Texture* in) {
     State& s = st();
     std::lock_guard lk(s.mu);
     const char* why = not_sharpened(picture);
-    const bool rgba = picture && picture->format == VK_FORMAT_R16G16B16A16_SFLOAT;
-    if (!why && !rgba && !packed_stores()) why = "the device does not store into B10G11R11";
-    if (!why && !make_format(s, rgba)) why = "its shader was not made";
+    const int kind = picture ? picture_kind(picture->format) : 0;
+    const bool rgba = kind == 1;
+    if (!why && kind == 0 && !packed_stores()) why = "the device does not store into B10G11R11";
+    if (!why && !make_format(s, kind)) why = "its shader was not made";
     const VkImageView view = why ? VK_NULL_HANDLE : picture_view(s, picture);
     if (!why && !view) why = "no view of the picture";
     if (!why) end_pass(cmd);
@@ -279,19 +287,20 @@ bool sharpen_run(VkCommandBuffer cmd, Texture* picture, const Texture* in) {
         wr[i].dstBinding = i, wr[i].descriptorCount = 1, wr[i].pImageInfo = &info[i];
         wr[i].descriptorType = i == 1 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     }
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipe[rgba]);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.pipe[kind]);
     vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.layout, 0, 3, wr);
     vkCmdPushConstants(cmd, s.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
     vkCmdDispatch(cmd, (w + 7) / 8, (h + 7) / 8, 1);
     full_barrier(cmd, "sharpness: the picture sharpened");
     texture_written(picture);
     s.ran = texture_frame_no();
-    const int how = row * 4 + (depth ? 2 : 0) + (rgba ? 1 : 0);
+    const int how = row * 8 + (depth ? 4 : 0) + kind;
     if (s.told_how != how) {
         s.told_how = how;
         char by[64] = "no scene depth";
         if (depth) snprintf(by, sizeof by, "by the scene's depth (sky at %.0f m)", pc.sky);
-        logf("vk: sharpness: %d%% on the 3D scene before the HUD, %ux%u, %s, %s", row, w, h, rgba ? "RGBA16F" : "B10G11R11", by);
+        logf("vk: sharpness: %d%% on the 3D scene before the HUD, %ux%u, %s, %s", row, w, h,
+             kind == 2 ? "RGBA8" : rgba ? "RGBA16F" : "B10G11R11", by);
     }
     return true;
 }

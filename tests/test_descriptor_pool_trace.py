@@ -170,7 +170,7 @@ int main() {
     equivalent.swz[0]=(uint8_t)tex.d.swizzle_r; equivalent.swz[1]=(uint8_t)tex.d.swizzle_g;
     equivalent.swz[2]=(uint8_t)tex.d.swizzle_b; equivalent.swz[3]=(uint8_t)tex.d.swizzle_a;
     CHECK(pool_trace::texture(&a,tex,&equivalent).fingerprint==implicit_view);
-    auto padding=view; padding.pad1[0]=123; padding.pad1[1]=45;
+    auto padding=view; padding.pad1=123;
     CHECK(pool_trace::texture(&a,tex,&padding).fingerprint==pool_trace::texture(&a,tex,&view).fingerprint);
     padding.set_levels=1; padding.base_level=1; padding.nlevels=1;
     CHECK(pool_trace::texture(&a,tex,&padding).fingerprint!=pool_trace::texture(&a,tex,&view).fingerprint);

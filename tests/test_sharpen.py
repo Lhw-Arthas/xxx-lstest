@@ -112,7 +112,7 @@ int main() {
 '''
 
 
-# make_format over stand-ins: which of the two pipelines a device gets, for (the feature, the format, its shader made)
+# make_format over stand-ins: which of the three pipelines a device gets, for (the feature, stores, packed, rgba16f, rgba8 builds)
 DEVICES = r'''
 #include <cstdint>
 #include <cstdio>
@@ -124,13 +124,13 @@ using VkPipeline = int*;
 #define VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT 2u
 #define VK_FORMAT_B10G11R11_UFLOAT_PACK32 122
 #define BUILTIN_SPV(x) x
-enum { SHARPEN_COMP_SPV, SHARPEN_RGBA_COMP_SPV };
+enum { SHARPEN_COMP_SPV, SHARPEN_RGBA_COMP_SPV, SHARPEN_RGBA8_COMP_SPV };
 struct VkFormatProperties { VkFormatFeatureFlags optimalTilingFeatures; };
 static struct { struct { bool shaderStorageImageExtendedFormats; } features; void* physical; } dev;
-static bool stores, builds[2];
-static int tries[2], pipe_made;
+static bool stores, builds[3];
+static int tries[3], pipe_made;
 static void vkGetPhysicalDeviceFormatProperties(void*, int, VkFormatProperties* p) { p->optimalTilingFeatures = stores ? 2u : 1u; }
-struct State { bool pipe_tried[2]{}; VkPipeline pipe[2]{}; };
+struct State { bool pipe_tried[3]{}; VkPipeline pipe[3]{}; };
 static bool make(State&) { return true; }
 static bool make_pipe(State&, int which, VkPipeline& pipe) {
     tries[which]++;
@@ -138,15 +138,16 @@ static bool make_pipe(State&, int which, VkPipeline& pipe) {
     return pipe != nullptr;
 }
 @FUNCTIONS@
-int main(int, char** v) {   // feature, format, packed builds, rgba builds -> packed sharpened, rgba sharpened
+int main(int, char** v) {   // feature, stores, format builds (packed, rgba16f, rgba8) -> sharpened
     dev.features.shaderStorageImageExtendedFormats = v[1][0] == '1', stores = v[1][1] == '1';
-    builds[0] = v[1][2] == '1', builds[1] = v[1][3] == '1';
+    builds[0] = v[1][2] == '1', builds[1] = v[1][3] == '1', builds[2] = v[1][4] == '1';
     State s;
     for (int again = 0; again < 2; again++) {
-        CHECK(make_format(s, false) == (v[2][0] == '1'));
-        CHECK(make_format(s, true) == (v[2][1] == '1'));
+        CHECK(make_format(s, 0) == (v[2][0] == '1'));
+        CHECK(make_format(s, 1) == (v[2][1] == '1'));
+        CHECK(make_format(s, 2) == (v[2][2] == '1'));
     }
-    CHECK(tries[0] == (v[1][0] == '1' && v[1][1] == '1') && tries[1] == 1);   // (never on a device that lacks it, and once)
+    CHECK(tries[0] == (v[1][0] == '1' && v[1][1] == '1') && tries[1] == 1 && tries[2] == 1);
 }
 '''
 
@@ -172,10 +173,11 @@ def main():
         cpp, exe = Path(tmp) / "devices.cpp", Path(tmp) / "devices"
         cpp.write_text(DEVICES.replace("@FUNCTIONS@", cut), encoding="utf-8")
         subprocess.run([a.cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", str(cpp), "-o", str(exe)], check=True)
-        for device, sharpened in (("1111", "11"), ("0111", "01"), ("1011", "01"), ("1101", "01"), ("1110", "10")):
+        for device, sharpened in (("11111", "111"), ("01111", "011"), ("10111", "011"), ("11011", "011"),
+                                  ("11101", "101"), ("11110", "110"), ("11100", "100")):
             subprocess.run([str(exe), device, sharpened], check=True)
         glslang = shutil.which(a.glslang)
-        for d in ([], ["-DSHARPEN_RGBA16F"]) if glslang else ():
+        for d in ([], ["-DSHARPEN_RGBA16F"], ["-DSHARPEN_RGBA8"]) if glslang else ():
             r = subprocess.run([glslang, "-V", "--target-env", "vulkan1.2", *d, "-o", str(Path(tmp) / "s.spv"), str(comp)],
                                capture_output=True, text=True)
             if r.returncode:
@@ -201,6 +203,11 @@ def main():
         raise SystemExit("a scene only the Sharpness row takes gives its camera to an upscaler, an effect or ReShade")
     if "in->width != sc.width || in->height != sc.height" not in (VK / "vk_sharpen.cpp").read_text(encoding="utf-8"):
         raise SystemExit("the scene's depth is used for a picture upscaled from another")
+    temporal = (VK / "vk_temporal.cpp").read_text(encoding="utf-8")
+    if "VK_FORMAT_R8G8B8A8_UNORM && output == VK_FORMAT_R8G8B8A8_UNORM" not in block(temporal, "bool temporal_sharpen_pair("):
+        raise SystemExit("the game's RGBA8 upscale output is not accepted by the Sharpness row")
+    if "t->format != VK_FORMAT_R8G8B8A8_UNORM" not in block((VK / "vk_sharpen.cpp").read_text(encoding="utf-8"), "const char* not_sharpened("):
+        raise SystemExit("the sharpener does not take an RGBA8 picture")
     print("PASS: the 3D scene is sharpened before the HUD, and only there")
 
 

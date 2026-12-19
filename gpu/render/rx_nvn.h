@@ -80,22 +80,31 @@ typedef struct {
        answered with is what the texture is made in, though the tone mapper changes between (nvn_native.c made_desc) */
     uint32_t scene_key;                   /* the description's hash it was answered for */
     uint8_t scene_set, scene_on;          /* answered; RGBX16F */
+    uint8_t depth_stencil_mode;           /* NVNtextureDepthStencilMode: which plane a sample reads (0 DEPTH, 1 STENCIL) */
 } nvn_tex_builder;
 NVN_FITS(nvn_tex_builder, NVNtextureBuilder);
 typedef struct {
     uint32_t magic; nvn_texdesc d; uint8_t has_layout, layout[8];
     uint8_t output_preview;               /* 1–3 for preview slots, 0 for regular textures */
+    uint8_t depth_stencil_mode;           /* the builder's NVNtextureDepthStencilMode, carried to the replay */
     nvn_texlayout L;
     uint64_t gpu;                         /* GPU address of the storage (pool gpu + offset) */
     const nvn_pool *pool; int64_t off;
     uint64_t serial;                      /* one per initialization: the game copies texture objects by value */
 } nvn_tex;
+NVN_FITS(nvn_tex, NVNtexture);
 /* TOTK reserves 16 bytes for a view on its stack (main+0x823398): packed */
 typedef struct {
-    uint8_t set_levels : 1, set_layers : 1, set_format : 1, set_target : 1, set_swizzle : 1, pad0 : 3;
-    uint8_t base_level, nlevels, target; uint16_t min_layer, nlayers; uint16_t format; uint8_t swz[4]; uint8_t pad1[2];
+    uint8_t set_levels : 1, set_layers : 1, set_format : 1, set_target : 1, set_swizzle : 1, set_depth_stencil : 1, pad0 : 2;
+    uint8_t base_level, nlevels, target; uint16_t min_layer, nlayers; uint16_t format; uint8_t swz[4];
+    uint8_t ds_mode, pad1;
 } nvn_view;
 NVN_STATIC_ASSERT(sizeof(nvn_view) == 16, "NVNtextureView is 16 bytes in TOTK's NVN");
+/* the plane a depth-stencil texture is sampled through: the view's mode when it set one, else the texture's builder mode */
+static inline int nvn_depth_stencil_mode(const nvn_tex *t, const nvn_view *v) {
+    if (v && v->set_depth_stencil) return (int)v->ds_mode;
+    return t ? (int)t->depth_stencil_mode : (int)NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH;
+}
 
 typedef struct {
     uint8_t minf, magf, ws, wt, wr, cmp_mode, cmp_func, reduction;

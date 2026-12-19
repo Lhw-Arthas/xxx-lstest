@@ -1042,7 +1042,8 @@ bool temporal_colour_pair(VkFormat input, VkFormat output) {
 
 bool temporal_sharpen_pair(VkFormat input, VkFormat output) {
     return temporal_colour_pair(input, output) ||
-           (input == VK_FORMAT_R16G16B16A16_SFLOAT && output == VK_FORMAT_R16G16B16A16_SFLOAT && scene_rgba16f());
+           (input == VK_FORMAT_R16G16B16A16_SFLOAT && output == VK_FORMAT_R16G16B16A16_SFLOAT && scene_rgba16f()) ||
+           (input == VK_FORMAT_R8G8B8A8_UNORM && output == VK_FORMAT_R8G8B8A8_UNORM);
 }
 
 void temporal_note_scene_draw(const Texture* color0, uint32_t width, uint32_t height, Texture* depth, uint64_t camera,

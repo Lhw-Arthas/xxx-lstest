@@ -740,9 +740,12 @@ NV(nvnTextureBuilderSetSize3D) { nvn_tex_builder *b = TB(P(0)); b->d.width = U32
 NV(nvnTextureBuilderSetLevels) { TB(P(0))->d.levels = U32(1); }
 NV(nvnTextureBuilderSetFormat) { TB(P(0))->d.format = I(1); }
 NV(nvnTextureBuilderSetDepthStencilMode) {
-    if (I(1) != NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH) {
+    nvn_tex_builder *b = TB(P(0));
+    const int mode = I(1) == NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL ? 1 : 0;
+    b->depth_stencil_mode = (uint8_t)mode;
+    if (mode != NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH) {
         static int once;
-        if (!once++) hos_log("nvn: stencil-plane texture sampling requested (mode %d, lr %#llx): allowed", I(1), (unsigned long long)c->x[30]);
+        if (!once++) hos_log("nvn: stencil-plane texture sampling requested (mode %d, lr %#llx): recorded", mode, (unsigned long long)c->x[30]);
     }
 }
 NV(nvnTextureBuilderSetSwizzle) {
@@ -916,6 +919,7 @@ NV(nvnTextureInitialize) {
     memset(o, 0, sizeof *o);
     o->magic = NVN_MAGIC('T', 'E', 'X', 0);
     o->d = made_desc(b);
+    o->depth_stencil_mode = b->depth_stencil_mode;
     b->scene_set = 0;   /* (this texture made: the next one built from it is answered again) */
     o->pool = b->pool;
     o->off = b->off;
@@ -996,9 +1000,12 @@ NV(nvnTextureViewSetSwizzle) {
     for (int i = 0; i < 4; i++) v->swz[i] = (uint8_t)U32(i + 1);
 }
 NV(nvnTextureViewSetDepthStencilMode) {
-    if (I(1) != NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH) {
+    nvn_view *v = VW(P(0));
+    v->set_depth_stencil = 1;
+    v->ds_mode = (uint8_t)(I(1) == NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL ? 1 : 0);
+    if (v->ds_mode != NVN_TEXTURE_DEPTH_STENCIL_MODE_DEPTH) {
         static int once;
-        if (!once++) hos_log("nvn: stencil-plane texture view sampling requested (mode %d, lr %#llx): allowed", I(1), (unsigned long long)c->x[30]);
+        if (!once++) hos_log("nvn: stencil-plane texture view sampling requested (mode %d, lr %#llx): recorded", v->ds_mode, (unsigned long long)c->x[30]);
     }
 }
 NV(nvnTextureViewGetLevels) { const nvn_view *v = CVW(P(0)); *(int *)P(1) = v->base_level; *(int *)P(2) = v->nlevels; RET(v->set_levels); }

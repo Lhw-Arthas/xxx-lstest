@@ -36,8 +36,14 @@ using u32 = uint32_t;
 using VkFormat = int;
 struct nvn_pool_trace { uint64_t cookie = 0; };
 struct nvn_tex_desc { int target = 0, format = 999; };
-struct nvn_tex { nvn_tex_desc d; };
-struct nvn_view { bool set_target = false, set_format = false; int target = 0, format = 0; };
+struct nvn_tex { nvn_tex_desc d; uint8_t depth_stencil_mode = 0; };
+struct nvn_view { bool set_target = false, set_format = false; int target = 0, format = 0;
+    bool set_depth_stencil = false; uint8_t ds_mode = 0; };
+static inline int nvn_depth_stencil_mode(const nvn_tex* t, const nvn_view* v) {
+    if (v && v->set_depth_stencil) return (int)v->ds_mode;
+    return t ? (int)t->depth_stencil_mode : 0;
+}
+enum { NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL = 1 };
 namespace Shader {
 enum class TextureType : uint8_t { Color2D=0, Color1D=1, Color3D=2, ColorArray1D=3,
     ColorArray2D=4, Color2DRect=5, ColorCube=6, ColorArrayCube=7, Buffer=8 };
@@ -169,6 +175,19 @@ int main(int argc,char** argv) {
         CHECK(eb.ReadTextureType(handle)==Shader::TextureType::ColorArray2D);
         CHECK(!ea.IsTexturePixelFormatInteger(handle) && eb.IsTexturePixelFormatInteger(handle));
         CHECK(ea.texture_questions==2 && eb.texture_questions==2);
+        // A depth-stencil target read through its stencil plane is an integer sampler; the depth plane is not.
+        nvn_tex ds{}; ds.d.format=VK_FORMAT_D32_SFLOAT_S8_UINT;
+        const int did=928; put(a,did,ds); versions[did]=1;
+        CHECK(!ea.IsTexturePixelFormatInteger(0x101003a0));
+        nvn_view dv{}; dv.set_format=true; dv.format=VK_FORMAT_D32_SFLOAT_S8_UINT;
+        dv.set_depth_stencil=true; dv.ds_mode=NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL;
+        put(a,did,ds,&dv); ++versions[did];
+        CHECK(ea.IsTexturePixelFormatInteger(0x101003a0));
+        dv.set_depth_stencil=false; put(a,did,ds,&dv); ++versions[did];
+        CHECK(!ea.IsTexturePixelFormatInteger(0x101003a0));
+        nvn_tex ds2{}; ds2.d.format=VK_FORMAT_D24_UNORM_S8_UINT; ds2.depth_stencil_mode=NVN_TEXTURE_DEPTH_STENCIL_MODE_STENCIL;
+        put(a,did,ds2); ++versions[did];
+        CHECK(ea.IsTexturePixelFormatInteger(0x101003a0));
     } else {
         pa.answers.push_back({}); pb.answers.push_back({});
         Stage st; st.info.texture_descriptors.push_back({}); pa.stages.push_back(st); pb.stages.push_back(st);
@@ -212,7 +231,8 @@ def build_fixture(source):
         pieces["HANDLE_TYPE"] += "\nShader::TextureType handle_texture_type(const nvn_pool_trace&, uint32_t h) { return handle_texture_type(h); }"
         pieces["INTEGER"] += "\nbool handle_is_integer(const nvn_pool_trace&, uint32_t h) { return handle_is_integer(h); }"
         pieces["ANSWER"] += "\nuint8_t texture_answer(const nvn_pool_trace&, uint32_t h) { return texture_answer(h); }"
-    format_names = sorted(set(re.findall(r"case (VK_FORMAT_[A-Z0-9_]+)", pieces["INTEGER"])))
+    format_names = sorted(set(re.findall(r"case (VK_FORMAT_[A-Z0-9_]+)", pieces["INTEGER"])) |
+                          {"VK_FORMAT_D32_SFLOAT_S8_UINT", "VK_FORMAT_D24_UNORM_S8_UINT"})
     pieces["FORMATS"] = "enum { " + ", ".join(f"{name}={100+i}" for i,name in enumerate(format_names)) + " };"
     fixture = FIXTURE
     for key, piece in pieces.items():

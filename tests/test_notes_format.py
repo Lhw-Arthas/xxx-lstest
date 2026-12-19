@@ -32,6 +32,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RECORDED = {
     1: "1fa8151376aa98bd",
     2: "dd21de20ffc3e9a4",
+    3: "605cf4e12ba8e539",
 }
 
 # (the typedef'd NVN structs a note holds, in NvnState and in the structs it holds)
