@@ -19,6 +19,10 @@ void dump_present(int64_t presents);
 void dump_request(int64_t present, int count = 1);
 /// Records the copy of a level and layer of tex (outside a pass; barriers before and after)
 void dump_image(VkCommandBuffer cmd, Texture* tex, uint32_t level, uint32_t layer, const char* what);
+/// (diagnostics) Writes the guest memory of a small texture (at most 2 MB of storage) into the dump folder as raw
+/// bytes, <seq>_guest_<what>_<gpu>.bin, and logs its level offsets, non-zero byte count and hash: to compare what the
+/// game's memory holds now with the image the renderer uploaded from it
+void dump_guest_raw(const Texture* tex, const char* what);
 /// Records the copy of [off, off + n) of a buffer (at most 64 KB; outside a pass): logged with the dump, its non-zero
 /// 32-bit words counted and the first ones listed (RX_VK_DUMP_SSBO=<prog>,...: the storage buffers of those programs'
 /// dispatches, as the GPU has them before the dispatch and after it)

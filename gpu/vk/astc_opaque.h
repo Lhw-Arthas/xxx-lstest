@@ -6,9 +6,9 @@
 //
 // A block counts as opaque only when every texel's alpha decodes to 255 whatever its weights: an LDR void extent of alpha 255,
 // or every partition's two endpoint alphas at 255; as gray when every texel's red, green and blue are one, whatever its weights.
-// An error block and an HDR mode count as neither. An all-zero block is an error block too, but also what a storage's layout
-// pads with, and is skipped: where one is a texel block, its transparent black stays so (BC1's punch-through code,
-// bc3_encode.glsl; BC5's red and alpha both zero).
+// An error block and an HDR mode count as neither. An all-zero block is an error block too, which decodes to transparent black
+// (alpha 0): it clears opaque (alpha 0 is not 255), and leaves gray alone (red, green and blue are one value: zero). Where such a
+// block is a texel block, BC1's punch-through code and BC5's red and alpha both zero keep its transparent black (bc3_encode.glsl)
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -34,14 +34,20 @@ inline bool block_zero(const uint8_t* b) {
 /// (vk_texture.cpp reads a large one on several threads)
 inline uint32_t blocks_kinds(const uint8_t* p, size_t bytes, uint32_t bw, uint32_t bh, uint32_t want, bool& any) {
     for (size_t at = 0; at + 16 <= bytes && want; at += 16) {
-        if (block_zero(p + at)) continue;
+        if (block_zero(p + at)) {
+            // 全零块解码为透明黑 (0,0,0,0)：Alpha=0，不满足任何要求 Alpha=255 的位。
+            // 仅保留与其几何性质无关的灰度位；保守起见清除 opaque。
+            want &= ~kAstcOpaque;
+            any = true;
+            continue;
+        }
         want = mkwvk::texdecode::astc_block_kind(p + at, bw, bh, want);
         any = true;
     }
     return want;
 }
 
-/// No block that is not opaque (`any` set where an opaque one was seen)
+/// No block that is not opaque (`any` set where a block was seen)
 inline bool blocks_scan(const uint8_t* p, size_t bytes, uint32_t bw, uint32_t bh, bool& any) {
     return blocks_kinds(p, bytes, bw, bh, kAstcOpaque, any) != 0;
 }

@@ -70,6 +70,23 @@ inline VkBlendOp blend_op(uint32_t e) {
     default: return VK_BLEND_OP_ADD;
     }
 }
+/// Whether a draw's NVN color logic op is applied instead of blending (0 is the state's unset CLEAR, as in the game's state)
+inline bool logic_op_active(uint32_t op) {
+    return op != 0 && op != NVN_LOGIC_OP_COPY;
+}
+/// Whether the device and state apply it: blending is then off on every target, as Vulkan has no blend with a logic op
+inline bool logic_op_enabled(uint32_t op, bool supported) {
+    return supported && logic_op_active(op);
+}
+/// Finishes a graphics pipeline's colour blend state: the logic op (same 0..15 as Vulkan) and no blending on any target
+inline void configure_logic_op(uint32_t op, bool supported, int n, VkPipelineColorBlendAttachmentState* attachments,
+                               VkPipelineColorBlendStateCreateInfo& bs) {
+    const bool on = logic_op_enabled(op, supported);
+    if (on)
+        for (int i = 0; i < n; i++) attachments[i].blendEnable = VK_FALSE;
+    bs.logicOpEnable = on ? VK_TRUE : VK_FALSE;
+    bs.logicOp = on ? (VkLogicOp)op : VK_LOGIC_OP_COPY;
+}
 /// Vulkan topology (false: one Vulkan has none of: quads, quad strips, polygons, line loops)
 inline bool topology(int prim, VkPrimitiveTopology& t) {
     switch (prim) {
@@ -157,6 +174,7 @@ struct KeyInputs {
     uint64_t blend_en = 0;                   // (bit i: target i blends)
     uint64_t write_masks = 0;                // (4 bits a target: target_write_mask)
     uint64_t poly_mode = 0, depth_clamp = 0, a2c = 0;
+    uint64_t logic_op = NVN_LOGIC_OP_COPY;   // (nvn_color_st::logic_op; only an active one changes the key)
     // (what the device sets as dynamic state is not in the key)
     bool eds3_blend = false, eds3_polygon = false, eds3_clamp = false, eds3_a2c = false;
 };
@@ -178,18 +196,21 @@ inline uint64_t pipeline_key(const KeyInputs& k) {
     if (!k.eds3_polygon) key = mix(key, k.poly_mode);
     if (!k.eds3_clamp) key = mix(key, k.depth_clamp);
     if (!k.eds3_a2c) key = mix(key, k.a2c);
+    // (only when active: the keys of every other draw keep the value they had on disk)
+    if (logic_op_active((uint32_t)k.logic_op)) key = mix(key, k.logic_op);
     return key;
 }
 
 /// What a graphics pipeline was built from, so the next draw of the same material does not hash it again
 inline bool pipe_same(uint64_t prog, uint64_t variant, int topo, uint32_t samples, int n, uint32_t depth, const uint32_t* formats,
                       int nvattr, const uint32_t* vattr, const uint32_t* div, uint32_t blend_en, const uint64_t* blend,
-                      uint32_t chmask, uint32_t poly, uint32_t clamp, uint32_t a2c, uint64_t cprog, uint64_t cvariant, int ctopo,
-                      uint32_t csamples, int cn, uint32_t cdepth, const uint32_t* cformats, int cnvattr, const uint32_t* cvattr,
-                      const uint32_t* cdiv, uint32_t cblend_en, const uint64_t* cblend, uint32_t cchmask, uint32_t cpoly,
-                      uint32_t cclamp, uint32_t ca2c) {
+                      uint32_t chmask, uint32_t poly, uint32_t clamp, uint32_t a2c, uint32_t logic_op, uint64_t cprog,
+                      uint64_t cvariant, int ctopo, uint32_t csamples, int cn, uint32_t cdepth, const uint32_t* cformats,
+                      int cnvattr, const uint32_t* cvattr, const uint32_t* cdiv, uint32_t cblend_en, const uint64_t* cblend,
+                      uint32_t cchmask, uint32_t cpoly, uint32_t cclamp, uint32_t ca2c, uint32_t clogic_op) {
     if (prog != cprog || variant != cvariant || topo != ctopo || samples != csamples || n != cn || depth != cdepth ||
-        nvattr != cnvattr || blend_en != cblend_en || chmask != cchmask || poly != cpoly || clamp != cclamp || a2c != ca2c)
+        nvattr != cnvattr || blend_en != cblend_en || chmask != cchmask || poly != cpoly || clamp != cclamp || a2c != ca2c ||
+        (logic_op_active(logic_op) ? logic_op : 0u) != (logic_op_active(clogic_op) ? clogic_op : 0u))
         return false;
     for (int i = 0; i < 8; i++)
         if (formats[i] != cformats[i] || blend[i] != cblend[i]) return false;

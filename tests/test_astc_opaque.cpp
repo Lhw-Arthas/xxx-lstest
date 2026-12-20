@@ -106,13 +106,13 @@ int main() {
     auto add = [&](const hand::Block& b) { img.insert(img.end(), b.b, b.b + 16); };
     expect(!blocks_opaque(img.data(), img.size(), 6, 6), "no block");
     add(rgb), add(rgb);
-    img.resize(img.size() + 48);   // (zero padding between levels)
+    img.resize(img.size() + 48);   // (zero blocks: transparent black, so not opaque)
     add(rgb);
-    expect(blocks_opaque(img.data(), img.size(), 6, 6), "opaque blocks and zero padding");
+    expect(!blocks_opaque(img.data(), img.size(), 6, 6), "opaque blocks and zero blocks: not all opaque");
     add(rgba);
     expect(!blocks_opaque(img.data(), img.size(), 6, 6), "one block with alpha among them");
     std::vector<uint8_t> zeros(64);
-    expect(!blocks_opaque(zeros.data(), zeros.size(), 6, 6), "only padding");
+    expect(!blocks_opaque(zeros.data(), zeros.size(), 6, 6), "only zero blocks");
     std::vector<uint8_t> part(img.begin(), img.begin() + 40);   // (a part block at the end: not read)
     expect(blocks_opaque(part.data(), part.size(), 6, 6), "two whole blocks and a part one");
 
@@ -125,11 +125,13 @@ int main() {
     };
     std::vector<uint8_t> opaque(img.begin(), img.end() - 16);   // (the blocks and padding before the one with alpha)
     for (size_t cut = 0; cut <= opaque.size(); cut += 16)
-        expect(in_parts(opaque, cut) == blocks_opaque(opaque.data(), opaque.size(), 6, 6), "parts of an opaque storage");
+        expect(in_parts(opaque, cut) == blocks_opaque(opaque.data(), opaque.size(), 6, 6), "parts of a storage with zero blocks");
     for (size_t cut = 0; cut <= img.size(); cut += 16)
         expect(in_parts(img, cut) == blocks_opaque(img.data(), img.size(), 6, 6), "parts of a storage with alpha");
     bool any = false;
-    expect(blocks_scan(zeros.data(), zeros.size(), 6, 6, any) && !any, "padding alone: nothing against, nothing seen");
+    expect(!blocks_scan(zeros.data(), zeros.size(), 6, 6, any) && any, "zero blocks: not opaque, and seen");
+    any = false;   // (a zero block clears opaque and leaves gray: its red, green and blue are one value)
+    expect(astc_opaque::blocks_kinds(zeros.data(), zeros.size(), 6, 6, 3, any) == 2 && any, "zero blocks: gray, not opaque");
 
     if (failures) return 1;
     std::printf("astc_opaque: ok\n");

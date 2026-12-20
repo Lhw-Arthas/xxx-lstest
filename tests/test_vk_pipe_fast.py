@@ -239,6 +239,7 @@ static void check_key_equivalence() {
                     s.vstream[i].divisor = (uint32_t)(xorshift64(rng) % 5);
                 }
                 s.color.blend_en = (uint32_t)(xorshift64(rng) & 0xFFu);
+                s.color.logic_op = (uint32_t)(xorshift64(rng) % 16u);
                 s.chmask.mask = (uint32_t)xorshift64(rng);
                 s.poly.mode = (uint32_t)(xorshift64(rng) & 3u);
                 s.depth_clamp = (xorshift64(rng) & 1u) != 0;
@@ -280,6 +281,7 @@ static void check_eds3_and_masks() {
     s.vstream[0].divisor = 1;
     s.vstream[14].divisor = 2;
     s.color.blend_en = 0x82u; // target 1 enabled, target 0 disabled, bit 7 set (> n)
+    s.color.logic_op = 3u;     // NVN_LOGIC_OP_COPY: inactive, in the key like unset 0
     s.chmask.mask = 0x0000FF77u;
     s.poly.mode = 1;
     s.depth_clamp = false;
@@ -331,6 +333,18 @@ static void check_eds3_and_masks() {
         NvnState s4 = s;
         s4.nvattr = 2;
         CHECK(pipe_fast::lookup(st, gfx, s4, at, 2, eds) == nullptr);
+
+        // An active logic op changes the key and MUST miss L1; COPY (3) and unset 0 are the same state.
+        NvnState s_logic = s;
+        s_logic.color.logic_op = 7u; // NVN_LOGIC_OP_OR
+        CHECK(pipe_fast::compute_pipeline_key(st, gfx, s_logic, at, 2, eds) != k0);
+        CHECK(pipe_fast::compute_pipeline_key(st, gfx, s_logic, at, 2, eds) ==
+              pipeline_key(gfx, s_logic, at, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST));
+        CHECK(pipe_fast::lookup(st, gfx, s_logic, at, 2, eds) == nullptr);
+        NvnState s_unset = s;
+        s_unset.color.logic_op = 0u;
+        CHECK(pipe_fast::compute_pipeline_key(st, gfx, s_unset, at, 2, eds) == k0);
+        CHECK(pipe_fast::lookup(st, gfx, s_unset, at, 2, eds) == &pe);
 
         // Any divisor[0..15] change MUST miss L1 for graphics
         NvnState s5 = s;

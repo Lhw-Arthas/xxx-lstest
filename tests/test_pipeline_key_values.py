@@ -89,6 +89,8 @@ def pipeline_key(c):
         key = mix(key, c["depth_clamp"])
     if not c["eds3_a2c"]:
         key = mix(key, c["a2c"])
+    if c["logic_op"] not in (0, 3):   # (NVN_LOGIC_OP_CLEAR is the state's unset 0, COPY is 3)
+        key = mix(key, c["logic_op"])
     return key
 
 
@@ -97,7 +99,7 @@ def case(**over):
     c = dict(key=0x0123456789ABCDEF, variant=0xFEDCBA9876543210, mesh=False, fallback=False, fragment=True, loads=0x0007,
              stores=[True] + [False] * 7, comps=[0xF] + [0] * 7, vattr=[0x00000125, 0x00018225, 0x0802001D] + [0] * 13, nvattr=3,
              divisor=[0] * 16, blend=[0x0000000C0CC89A08] + [0] * 7, blend_en=1, chmask=0xFFFFFFFF, poly_mode=2,
-             depth_clamp=0, a2c=0, n=1, formats=[37] + [0] * 7, depth=129, samples=1, topo=TRIANGLE_LIST,
+             depth_clamp=0, a2c=0, logic_op=3, n=1, formats=[37] + [0] * 7, depth=129, samples=1, topo=TRIANGLE_LIST,
              eds3_blend=True, eds3_polygon=True, eds3_clamp=True, eds3_a2c=True)
     c.update(over)
     return c
@@ -111,6 +113,8 @@ PINNED = [
     (case(mesh=True, n=3, formats=[97, 37, 122] + [0] * 5, stores=[True, True, True] + [False] * 5, comps=[0xF, 0x7, 0] + [0] * 5,
           depth=126, samples=4, eds3_blend=False, blend_en=5, blend=[0x11, 0x22, 0x33] + [0] * 5), 0xDF1809A5234809DC),
     (case(n=0, formats=[0] * 8, depth=130, topo=LINE_STRIP, divisor=[0, 1] + [0] * 14), 0x86829E887C91ADE7),
+    # (an active logic op, the light-list mask OR: mixed in only when active, after every other term)
+    (case(logic_op=7), 0x840FFF552D225335),
 ]
 MIX_PINNED = [((0, 0), 0x2E72B4654E79D8D1), ((1, 2), 0x02305A38913298DE), ((0x0123456789ABCDEF, 0xFEDCBA9876543210), 0x1DD0346BF10E3683)]
 
@@ -128,7 +132,8 @@ def made_up_cases():
                  vattr=[r.getrandbits(32) for _ in range(16)], nvattr=r.randrange(0, 17),
                  divisor=[r.choice((0, 0, 1, 2, 0xFFFFFFFF)) for _ in range(16)], blend=[r.getrandbits(37) for _ in range(8)],
                  blend_en=r.getrandbits(8), chmask=r.getrandbits(32), poly_mode=r.randrange(0, 4), depth_clamp=r.randrange(0, 2),
-                 a2c=r.choice((0, 1, 1, 0xFF)), n=n, formats=[r.choice(FORMATS) if k < n else 0 for k in range(8)],
+                 a2c=r.choice((0, 1, 1, 0xFF)), logic_op=r.choice((0, 3, 3, 1, 6, 7, 15)), n=n,
+                 formats=[r.choice(FORMATS) if k < n else 0 for k in range(8)],
                  depth=r.choice(DEPTHS), samples=r.choice((1, 1, 4, 8)), topo=r.randrange(0, 11),
                  eds3_blend=r.random() > 0.5, eds3_polygon=r.random() > 0.5, eds3_clamp=r.random() > 0.5,
                  eds3_a2c=r.random() > 0.5)
@@ -166,7 +171,8 @@ def inputs_code(c, want):
              "        for (int i = 0; i < 8; i++) k.color_format[i] = formats[i], k.blend[i] = blend[i];",
              "        k.nvattr = %d, k.n = %d, k.depth_format = %d, k.blend_en = %d, k.write_masks = %s;"
              % (c["nvattr"], c["n"], c["depth"], c["blend_en"], hx(wm)),
-             "        k.poly_mode = %d, k.depth_clamp = %d, k.a2c = %d;" % (c["poly_mode"], c["depth_clamp"], c["a2c"]),
+             "        k.poly_mode = %d, k.depth_clamp = %d, k.a2c = %d, k.logic_op = %d;"
+             % (c["poly_mode"], c["depth_clamp"], c["a2c"], c["logic_op"]),
              "        k.eds3_blend = %d, k.eds3_polygon = %d, k.eds3_clamp = %d, k.eds3_a2c = %d;"
              % (c["eds3_blend"], c["eds3_polygon"], c["eds3_clamp"], c["eds3_a2c"]),
              "        CHECK_KEY(pipeline_key(k), %s);" % hx(want), "    }"]
@@ -192,8 +198,8 @@ def draw_code(c, want):
              "        const uint64_t blend[8] = %s;" % array(c["blend"]),
              "        for (int i = 0; i < 16; i++) s.vattr[i] = vattr[i], s.vstream[i].divisor = divisor[i], s.vstream[i].stride = 16;",
              "        std::memcpy(s.blend, blend, sizeof blend);",
-             "        s.nvattr = %d, s.color.blend_en = %d, s.chmask.mask = %s, s.poly.mode = %d;"
-             % (c["nvattr"], c["blend_en"], "0x%Xu" % c["chmask"], c["poly_mode"]),
+             "        s.nvattr = %d, s.color.blend_en = %d, s.color.logic_op = %d, s.chmask.mask = %s, s.poly.mode = %d;"
+             % (c["nvattr"], c["blend_en"], c["logic_op"], "0x%Xu" % c["chmask"], c["poly_mode"]),
              "        s.depth_clamp = %s, s.ms.a2c = %d;" % ("true" if c["depth_clamp"] else "false", c["a2c"]),
              "        Targets at;",
              "        const int formats[8] = %s;" % array(c["formats"]),

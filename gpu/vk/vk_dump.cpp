@@ -414,6 +414,38 @@ void dump_image(VkCommandBuffer cmd, Texture* tex, uint32_t level, uint32_t laye
     items.push_back(std::move(it));
 }
 
+void dump_guest_raw(const Texture* tex, const char* what) {
+    if (!dump_armed || !tex || !tex->guest_size || tex->guest_size > (2u << 20) || !host || !host->gpu_read) return;
+    const uint64_t n = tex->guest_size;
+    std::vector<uint8_t> b((size_t)n, 0);
+    uint64_t got = 0, nz = 0;
+    for (uint64_t off = 0; off < n;) {
+        const uint64_t chunk = std::min<uint64_t>(65536, n - off);
+        if (host->gpu_read(tex->gpu + off, b.data() + off, chunk)) got += chunk;
+        off += chunk;
+    }
+    for (uint64_t i = 0; i < n; i++) nz += b[(size_t)i] != 0;
+    uint64_t hash = 1469598103934665603ull;
+    for (uint64_t i = 0; i < n; i++) hash = (hash ^ b[(size_t)i]) * 1099511628211ull;
+    const int myseq = seq++;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%03d_guest_%s_%llx.bin", dir.c_str(), myseq, what, (unsigned long long)tex->gpu);
+    for (char* c = path + dir.size() + 1; *c; c++)
+        if (*c == ' ' || *c == ':' || *c == '/' || *c == '\\') *c = '_';
+    bool wrote = false;
+    if (FILE* f = fopen(path, "wb")) {
+        wrote = fwrite(b.data(), 1, (size_t)n, f) == (size_t)n;
+        fclose(f);
+    }
+    char lv[360] = "";
+    int k = 0;
+    for (uint32_t l = 0; l < std::min<uint32_t>(tex->levels, 12) && k < (int)sizeof lv - 32; l++)
+        k += snprintf(lv + k, sizeof lv - k, " L%u@%llu", l, (unsigned long long)host->tex_level_offset(&tex->d, l));
+    logf("vk: dump %03d guest #%u %#llx %ux%u NVN %#x %llu bytes: %llu readable, %llu not zero, fnv %016llx, %s%s;%s", myseq,
+         tex->id, (unsigned long long)tex->gpu, tex->width, tex->height, tex->nvn_format, (unsigned long long)n,
+         (unsigned long long)got, (unsigned long long)nz, (unsigned long long)hash, wrote ? "written " : "not written ", what, lv);
+}
+
 namespace {
 struct BufItem {
     VkBuffer buffer = VK_NULL_HANDLE;

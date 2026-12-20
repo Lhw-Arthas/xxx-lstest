@@ -8911,6 +8911,24 @@ void texture_log_guest(const Texture* t) {
          (unsigned long long)(all_unmapped >> 10), lv);
 }
 
+void texture_log_state(const Texture* t) {
+    if (!t) return;
+    Ranges d;
+    const bool dirty = t->uploaded && texture_dirty(*const_cast<Texture*>(t), t->upload_gen, d);
+    uint64_t bytes = 0;
+    for (const auto& r : d) bytes += r.second - r.first;
+    char rng[80] = "";
+    if (!d.empty())
+        snprintf(rng, sizeof rng, " %#llx..%#llx", (unsigned long long)d.front().first, (unsigned long long)d.back().second);
+    logf("vk: texstate #%u %#llx %ux%u x%u levels %u NVN %#x: uploaded %d upload_gen %llu now %llu gpu_written %d released %d "
+         "only_cleared %d image_empty %d epoch %u checked %u first_seen %llu last_frame %llu; dirty since upload %d: %zu ranges, "
+         "%llu bytes%s",
+         t->id, (unsigned long long)t->gpu, t->width, t->height, t->layers, t->levels, t->nvn_format, (int)t->uploaded,
+         (unsigned long long)t->upload_gen, (unsigned long long)memory_generation(), (int)t->gpu_written, (int)t->released,
+         (int)t->only_cleared, (int)t->image_empty, (unsigned)epoch, (unsigned)t->checked_epoch,
+         (unsigned long long)t->first_seen, (unsigned long long)t->last_frame, (int)dirty, d.size(), (unsigned long long)bytes, rng);
+}
+
 void texture_released(const nvn_tex* t) {
     if (!t) return;
     if (t->output_preview) {

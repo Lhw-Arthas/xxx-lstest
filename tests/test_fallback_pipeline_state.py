@@ -75,7 +75,7 @@ struct NvnState {
     bool depth_clamp = false;
     struct { uint32_t mode = 2; } poly;
     struct { bool a2c = false; } ms;
-    struct { uint32_t blend_en = 0; } color;
+    struct { uint32_t blend_en = 0, logic_op = 3; } color;
     nvn_blend_st blend[8]{};
 };
 struct Texture;
@@ -84,6 +84,7 @@ struct {
     bool vertex_divisor = false, eds3_clamp = false, eds3_polygon = false;
     bool provoking_vertex = false, eds3_a2c = false, eds3_blend = false;
     bool task_mesh_fallback = false;
+    VkPhysicalDeviceFeatures features{};
     uint32_t max_vertex_divisor = 0;
     VkPhysicalDeviceProperties props{};
     VkDriverId driver_id = VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA;
@@ -96,6 +97,14 @@ VkFormat vertex_format(int fmt) { return fmt == 1 ? VK_FORMAT_R32_SFLOAT : VK_FO
 VkFormat supported_vertex_format(VkFormat fmt) { return fmt; }
 VkBlendFactor blend_factor(int) { return VK_BLEND_FACTOR_ONE; }
 VkBlendOp blend_op(int) { return VK_BLEND_OP_ADD; }
+void configure_logic_op(uint32_t op, bool supported, int n, VkPipelineColorBlendAttachmentState* cb,
+                        VkPipelineColorBlendStateCreateInfo& bs) {
+    const bool on = supported && op != 0 && op != 3;
+    if (on)
+        for (int i = 0; i < n; i++) cb[i].blendEnable = VK_FALSE;
+    bs.logicOpEnable = on ? VK_TRUE : VK_FALSE;
+    bs.logicOp = on ? (VkLogicOp)op : VK_LOGIC_OP_COPY;
+}
 uint32_t target_write_mask(const Program&, const NvnState&, int) { return 15; }
 bool depth_aspect(VkFormat) { return false; }
 bool has_stencil(VkFormat) { return false; }

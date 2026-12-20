@@ -25,7 +25,7 @@ namespace mkwvk::astc_kinds_file {
 
 /// The file's head. The version goes up when what a block is found to be changes (astc_opaque.h), so a file of the old
 /// rule is read as no file
-constexpr uint32_t kMagic = 0x534b4e4b, kVersion = 1;
+constexpr uint32_t kMagic = 0x534b4e4b, kVersion = 2;
 /// The most entries kept, as the memo in memory (vk_texture.cpp): ~3 MB of file
 constexpr size_t kMax = 200000;
 

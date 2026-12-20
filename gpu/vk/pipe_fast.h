@@ -53,7 +53,7 @@ enum : uint8_t {
 [[gnu::always_inline]] inline uint32_t l1_set_index(
     uint64_t prog_ptr, uint64_t prog_key, uint64_t prog_variant, uint8_t topo_c, uint32_t samples, uint8_t n,
     uint32_t depth_format, uint8_t eds_mask, uint8_t vertex_input, uint32_t color0, uint32_t blend_en,
-    uint32_t poly_mode, uint8_t depth_clamp, uint8_t a2c) {
+    uint32_t poly_mode, uint8_t depth_clamp, uint8_t a2c, uint32_t logic_op = 0) {
     uint64_t h = (prog_ptr >> 4) ^ prog_key ^ (prog_variant * 0x9E3779B97F4A7C15ull);
     h ^= (((uint64_t)topo_c << 56) | ((uint64_t)n << 48) | ((uint64_t)eds_mask << 40) |
           ((uint64_t)vertex_input << 39) | ((uint64_t)samples << 16)) ^ (uint64_t)depth_format;
@@ -62,6 +62,7 @@ enum : uint8_t {
     if (!(eds_mask & kEdsPolygon)) h ^= (uint64_t)poly_mode << 12;
     if (!(eds_mask & kEdsClamp)) h ^= (uint64_t)depth_clamp << 19;
     if (!(eds_mask & kEdsA2c)) h ^= (uint64_t)a2c << 24;
+    h ^= (uint64_t)logic_op * 0xd6e8feb86659fd93ull;
     h ^= h >> 30;
     h *= 0xbf58476d1ce4e5b9ull;
     return (uint32_t)((h >> 32) & (kPipeSets - 1));
@@ -101,7 +102,7 @@ struct PipeL1EntryT {
     uint32_t blend_en = 0;
     uint32_t write_masks = 0;
     uint32_t fs_write_mask = 0;
-    uint32_t pad1 = 0;
+    uint32_t logic_op = 0;
     uint64_t blend[8]{};
     uint32_t vattr[16]{};
     uint32_t divisor[16]{};
@@ -203,10 +204,10 @@ template <class PipeEntryT, class NvnStateT, class TargetsT>
 [[gnu::always_inline]] inline bool matches(
     const PipeL1EntryT<PipeEntryT>& e, uint64_t prog_ptr, uint64_t prog_key, uint64_t prog_variant, uint8_t topo_c,
     uint32_t samples, uint8_t n, uint32_t depth_format, uint8_t eds_mask, uint8_t vi, const NvnStateT& s,
-    const TargetsT& at, uint32_t blend_en, uint32_t poly_mode, uint8_t depth_clamp, uint8_t a2c) {
+    const TargetsT& at, uint32_t blend_en, uint32_t poly_mode, uint8_t depth_clamp, uint8_t a2c, uint32_t logic_op) {
     if (!e.valid || !e.pe || e.prog_ptr != prog_ptr || e.prog_key != prog_key || e.prog_variant != prog_variant ||
         e.topo_c != topo_c || e.samples != samples || e.n != n || e.depth_format != depth_format ||
-        e.eds_mask != eds_mask || e.vertex_input != vi) {
+        e.eds_mask != eds_mask || e.vertex_input != vi || e.logic_op != logic_op) {
         return false;
     }
     for (int i = 0; i < (int)n; i++) {
@@ -259,18 +260,19 @@ template <class PipeEntryT, class ProgramT, class NvnStateT, class TargetsT>
     const uint32_t poly_mode = !(eds_mask & kEdsPolygon) ? (uint32_t)s.poly.mode : 0u;
     const uint8_t depth_clamp = !(eds_mask & kEdsClamp) ? (s.depth_clamp ? 1u : 0u) : 0u;
     const uint8_t a2c = !(eds_mask & kEdsA2c) ? (uint8_t)s.ms.a2c : 0u;
+    const uint32_t logic_op = (s.color.logic_op != 0 && s.color.logic_op != 3) ? (uint32_t)s.color.logic_op : 0u;
 
     const uint32_t set = l1_set_index(
         prog_ptr, prog_key, prog_variant, (uint8_t)topo_c, samples, n, depth_format,
-        eds_mask, vi, color0, blend_en, poly_mode, depth_clamp, a2c);
+        eds_mask, vi, color0, blend_en, poly_mode, depth_clamp, a2c, logic_op);
     const uint8_t w0 = st.l1_mru[set] & 1u;
     if (matches(st.l1[set][w0], prog_ptr, prog_key, prog_variant, (uint8_t)topo_c, samples, n,
-                depth_format, eds_mask, vi, s, at, blend_en, poly_mode, depth_clamp, a2c)) {
+                depth_format, eds_mask, vi, s, at, blend_en, poly_mode, depth_clamp, a2c, logic_op)) {
         return st.l1[set][w0].pe;
     }
     const uint8_t w1 = w0 ^ 1u;
     if (matches(st.l1[set][w1], prog_ptr, prog_key, prog_variant, (uint8_t)topo_c, samples, n,
-                depth_format, eds_mask, vi, s, at, blend_en, poly_mode, depth_clamp, a2c)) {
+                depth_format, eds_mask, vi, s, at, blend_en, poly_mode, depth_clamp, a2c, logic_op)) {
         st.l1_mru[set] = w1;
         return st.l1[set][w1].pe;
     }
@@ -294,20 +296,21 @@ template <class PipeEntryT, class ProgramT, class NvnStateT, class TargetsT>
     const uint32_t poly_mode = !(eds_mask & kEdsPolygon) ? (uint32_t)s.poly.mode : 0u;
     const uint8_t depth_clamp = !(eds_mask & kEdsClamp) ? (s.depth_clamp ? 1u : 0u) : 0u;
     const uint8_t a2c = !(eds_mask & kEdsA2c) ? (uint8_t)s.ms.a2c : 0u;
+    const uint32_t logic_op = (s.color.logic_op != 0 && s.color.logic_op != 3) ? (uint32_t)s.color.logic_op : 0u;
 
     const uint32_t set = l1_set_index(
         prog_ptr, prog_key, prog_variant, (uint8_t)topo_c, samples, n, depth_format,
-        eds_mask, vi, color0, blend_en, poly_mode, depth_clamp, a2c);
+        eds_mask, vi, color0, blend_en, poly_mode, depth_clamp, a2c, logic_op);
     const uint8_t w0 = st.l1_mru[set] & 1u;
     const uint8_t w1 = w0 ^ 1u;
     uint8_t dst_w = w1;
     if (matches(st.l1[set][w0], prog_ptr, prog_key, prog_variant, (uint8_t)topo_c, samples, n,
-                depth_format, eds_mask, vi, s, at, blend_en, poly_mode, depth_clamp, a2c)) {
+                depth_format, eds_mask, vi, s, at, blend_en, poly_mode, depth_clamp, a2c, logic_op)) {
         st.l1[set][w0].pe = pe;
         return pe;
     }
     if (matches(st.l1[set][w1], prog_ptr, prog_key, prog_variant, (uint8_t)topo_c, samples, n,
-                depth_format, eds_mask, vi, s, at, blend_en, poly_mode, depth_clamp, a2c)) {
+                depth_format, eds_mask, vi, s, at, blend_en, poly_mode, depth_clamp, a2c, logic_op)) {
         st.l1[set][w1].pe = pe;
         st.l1_mru[set] = w1;
         return pe;
@@ -353,6 +356,7 @@ template <class PipeEntryT, class ProgramT, class NvnStateT, class TargetsT>
     if (!(eds_mask & kEdsPolygon)) e.poly_mode = poly_mode;
     if (!(eds_mask & kEdsClamp)) e.depth_clamp = depth_clamp;
     if (!(eds_mask & kEdsA2c)) e.a2c = a2c;
+    e.logic_op = logic_op;
     st.l1_mru[set] = dst_w;
     return pe;
 }
@@ -401,6 +405,8 @@ template <class PipeEntryT, class ProgramT, class NvnStateT, class TargetsT>
     if (!(eds_mask & kEdsPolygon)) key = key_mix(key, (uint64_t)s.poly.mode);
     if (!(eds_mask & kEdsClamp)) key = key_mix(key, (uint64_t)s.depth_clamp);
     if (!(eds_mask & kEdsA2c)) key = key_mix(key, (uint64_t)s.ms.a2c);
+    const uint32_t logic_op = (s.color.logic_op != 0 && s.color.logic_op != 3) ? (uint32_t)s.color.logic_op : 0u;
+    if (logic_op) key = key_mix(key, (uint64_t)logic_op);
     return key;
 }
 

@@ -3582,7 +3582,7 @@ struct PipeFast {
     PipeEntry* pe = nullptr;
     uint64_t prog = 0, variant = 0;
     int topo = 0, n = 0, nvattr = 0;
-    uint32_t samples = 0, depth = 0, blend_en = 0, chmask = 0, poly = 0, clamp = 0, a2c = 0;
+    uint32_t samples = 0, depth = 0, blend_en = 0, chmask = 0, poly = 0, clamp = 0, a2c = 0, logic_op = 0;
     uint32_t formats[8]{}, vattr[16]{}, div[16]{};
     uint64_t blend[8]{};
 };
@@ -3722,6 +3722,7 @@ KeyInputs key_inputs(const Program& p, const NvnState& s, const Targets& at, VkP
     if (!k.eds3_blend)
         for (int i = 0; i < at.n; i++) k.write_masks |= (uint64_t)target_write_mask(p, s, i) << (4 * i);
     k.poly_mode = (uint64_t)s.poly.mode, k.depth_clamp = (uint64_t)s.depth_clamp, k.a2c = (uint64_t)s.ms.a2c;
+    k.logic_op = logic_op_active(s.color.logic_op) ? (uint64_t)s.color.logic_op : (uint64_t)NVN_LOGIC_OP_COPY;
     return k;
 }
 /// A graphics pipeline's key: what is baked into it (the rest is dynamic state). The arithmetic is draw_key.h's
@@ -3744,13 +3745,14 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
     uint64_t key = 0;
     mkwvk::pipe_fast::StateT<PipeEntry>* pf_st_ptr = nullptr;
     auto remember_base = [&](PipeEntry* e, const uint32_t formats[8], const uint32_t vattr[16], const uint32_t divs[16],
-                             uint32_t blend_en, const uint64_t blend[8], uint32_t chmask, uint32_t poly, uint32_t clamp, uint32_t a2c) {
+                             uint32_t blend_en, const uint64_t blend[8], uint32_t chmask, uint32_t poly, uint32_t clamp, uint32_t a2c,
+                             uint32_t logic_op) {
         if (!e) return;
         if (!(pipe_fast[0].on && pipe_fast[0].pe == e)) pipe_fast[1] = pipe_fast[0];
         PipeFast& f = pipe_fast[0];
         f.on = true, f.pe = e, f.prog = (uint64_t)(uintptr_t)&p, f.variant = p.variant, f.topo = topo_c;
         f.samples = (uint32_t)at.samples, f.n = at.n, f.depth = (uint32_t)at.depth_format, f.nvattr = s.nvattr;
-        f.blend_en = blend_en, f.chmask = chmask, f.poly = poly, f.clamp = clamp, f.a2c = a2c;
+        f.blend_en = blend_en, f.chmask = chmask, f.poly = poly, f.clamp = clamp, f.a2c = a2c, f.logic_op = logic_op;
         std::memcpy(f.formats, formats, sizeof f.formats);
         std::memcpy(f.vattr, vattr, sizeof f.vattr);
         std::memcpy(f.div, divs, sizeof f.div);
@@ -3765,12 +3767,13 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
         for (int i = 0; i < 8; i++) std::memcpy(&blend[i], &s.blend[i], 8);
         const uint32_t blend_en = (uint32_t)s.color.blend_en, chmask = s.chmask.mask, poly = (uint32_t)s.poly.mode;
         const uint32_t clamp = s.depth_clamp ? 1u : 0u, a2c = s.ms.a2c ? 1u : 0u;
+        const uint32_t logic_op = logic_op_active(s.color.logic_op) ? (uint32_t)s.color.logic_op : 0u;
         for (const PipeFast& f : pipe_fast)
             if (f.on && f.pe &&
                 pipe_same((uint64_t)(uintptr_t)&p, p.variant, topo_c, (uint32_t)at.samples, at.n, (uint32_t)at.depth_format,
-                          formats, s.nvattr, vattr, divs, blend_en, blend, chmask, poly, clamp, a2c, f.prog, f.variant, f.topo,
-                          f.samples, f.n, f.depth, f.formats, f.nvattr, f.vattr, f.div, f.blend_en, f.blend, f.chmask, f.poly,
-                          f.clamp, f.a2c)) {
+                          formats, s.nvattr, vattr, divs, blend_en, blend, chmask, poly, clamp, a2c, logic_op, f.prog, f.variant,
+                          f.topo, f.samples, f.n, f.depth, f.formats, f.nvattr, f.vattr, f.div, f.blend_en, f.blend, f.chmask,
+                          f.poly, f.clamp, f.a2c, f.logic_op)) {
                 FINE_N(FC_PIPE_FAST, 1);
                 return f.pe;
             }
@@ -3802,13 +3805,14 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
             for (int i = 0; i < 8; i++) std::memcpy(&blend[i], &s.blend[i], 8);
             const uint32_t blend_en = (uint32_t)s.color.blend_en, chmask = s.chmask.mask, poly = (uint32_t)s.poly.mode;
             const uint32_t clamp = s.depth_clamp ? 1u : 0u, a2c = s.ms.a2c ? 1u : 0u;
+            const uint32_t logic_op = logic_op_active(s.color.logic_op) ? (uint32_t)s.color.logic_op : 0u;
             PipeEntry* base_l1_pe = nullptr;
             for (const PipeFast& f : pipe_fast)
                 if (f.on && f.pe &&
                     pipe_same((uint64_t)(uintptr_t)&p, p.variant, topo_c, (uint32_t)at.samples, at.n, (uint32_t)at.depth_format,
-                              formats, s.nvattr, vattr, divs, blend_en, blend, chmask, poly, clamp, a2c, f.prog, f.variant, f.topo,
-                              f.samples, f.n, f.depth, f.formats, f.nvattr, f.vattr, f.div, f.blend_en, f.blend, f.chmask, f.poly,
-                              f.clamp, f.a2c)) {
+                              formats, s.nvattr, vattr, divs, blend_en, blend, chmask, poly, clamp, a2c, logic_op, f.prog, f.variant,
+                              f.topo, f.samples, f.n, f.depth, f.formats, f.nvattr, f.vattr, f.div, f.blend_en, f.blend, f.chmask,
+                              f.poly, f.clamp, f.a2c, f.logic_op)) {
                     base_l1_pe = f.pe;
                     break;
                 }
@@ -3827,7 +3831,7 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
             key = base_key;
             if (base_pe) {
                 if (!fast_l1_pe) mkwvk::pipe_fast::store(pf_st, base_pe, p, s, at, topo_c, eds_mask, vloads_mask, fs_write_mask);
-                if (!base_l1_pe) remember_base(base_pe, formats, vattr, divs, blend_en, blend, chmask, poly, clamp, a2c);
+                if (!base_l1_pe) remember_base(base_pe, formats, vattr, divs, blend_en, blend, chmask, poly, clamp, a2c, logic_op);
                 if (fast_l1_pe) FINE_N(FC_PIPE_FAST, 1);
                 else FINE_X(FC_PIPE_MAP, 1);
                 return base_pe;
@@ -3847,7 +3851,8 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
             for (int i = 0; i < 16; i++) vattr[i] = s.vattr[i], divs[i] = s.vstream[i].divisor;
             for (int i = 0; i < 8; i++) std::memcpy(&blend[i], &s.blend[i], 8);
             remember_base(e, formats, vattr, divs, (uint32_t)s.color.blend_en, blend, s.chmask.mask,
-                          (uint32_t)s.poly.mode, s.depth_clamp ? 1u : 0u, s.ms.a2c ? 1u : 0u);
+                          (uint32_t)s.poly.mode, s.depth_clamp ? 1u : 0u, s.ms.a2c ? 1u : 0u,
+                          logic_op_active(s.color.logic_op) ? (uint32_t)s.color.logic_op : 0u);
         }
         return e;
     };
@@ -4069,6 +4074,8 @@ VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at
     ms.rasterizationSamples = at.samples;
     ms.alphaToCoverageEnable = s.ms.a2c && !dev.eds3_a2c;
     VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    // (NVN's logic op is Vulkan's, same 0..15; with one active blending is off for every target: Vulkan has no blend with a
+    // logic op, and the light-list shaders OR their per-light bits into it)
     VkPipelineColorBlendAttachmentState cb[8]{};
     for (int i = 0; i < at.n; i++) {
         const nvn_blend_st& b = s.blend[i];
@@ -4082,6 +4089,7 @@ VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at
         cb[i].colorWriteMask = target_write_mask(p, s, i);
     }
     VkPipelineColorBlendStateCreateInfo bs{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    configure_logic_op(s.color.logic_op, dev.features.logicOp, at.n, cb, bs);
     bs.attachmentCount = (uint32_t)at.n;
     bs.pAttachments = cb;
     std::vector<VkDynamicState> dyn = {
@@ -5420,7 +5428,8 @@ TLS_OBJECT(gfx_depth_sampled, std::vector<Texture*>)    // (the last graphics dr
 struct DumpWritten { Texture* tex; uint32_t level; };
 TLS_OBJECT(dump_written, std::vector<DumpWritten>)
 // (RX_VK_DUMP_SAMPLED=prog[,prog...]: in a dump, the textures those programs sample too, each once, 96 at most)
-TLS_OBJECT(dump_sampled, std::vector<Texture*>)
+struct DumpSampledTex { Texture* tex; uint64_t prog; };
+TLS_OBJECT(dump_sampled, std::vector<DumpSampledTex>)
 bool dump_sampled_wanted(uint64_t key) {
     static const std::vector<uint64_t> want = [] {
         std::vector<uint64_t> v;
@@ -6377,20 +6386,42 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 if (view && tex && trace_tex_wanted(tex)) trace_tex_hit = tex;
                 if (log_img_wanted(p.key)) {
                     static std::atomic<int> told{0};
-                    if (told++ < 40)
+                    if (told.fetch_add(1) < 40 || dump_on()) {
+                        nvn_tex it{};
+                        nvn_view iv{};
+                        bool ihv = false;
+                        const bool iok = texture_of(s.trace_tex_pool, (int)(handle & 0xFFFFF), &it, &iv, &ihv);
+                        nvn_samp_par sp{};
+                        const bool sok = sampler_of(s.trace_samp_pool, (int)(handle >> 20), &sp);
                         logf("vk: img prog %016llx texture %u: handle %#x, shader integer %d type %d depth %d, view format "
-                             "%d, texture #%d format %d %ux%ux%u x%u levels %u sparse %d view %p", (unsigned long long)p.key, k,
-                             handle, (int)d.is_integer, (int)d.type, (int)d.is_depth, (int)last_view_format,
-                             tex ? (int)tex->id : -1, tex ? (int)tex->format : -1, tex ? tex->width : 0, tex ? tex->height : 0,
-                             tex ? tex->depth : 0, tex ? tex->layers : 0, tex ? tex->levels : 0, tex ? (int)tex->sparse : 0,
-                             (void*)view);
+                             "%d, texture #%d format %d %ux%ux%u x%u levels %u sparse %d view %p; nvn %#x levels %u %ux%ux%u "
+                             "target %d flags %#x pkg %d has_layout %d layout %02x%02x%02x%02x%02x%02x%02x%02x L tileH %u tileD %u "
+                             "size %llu guest_size %llu serial %llu; view set_lv %d base %u n %u set_swz %d swz %u%u%u%u; "
+                             "sampler ok %d minf %u magf %u ws %u wt %u wr %u lod %.4g..%.4g bias %.4g aniso %.4g",
+                             (unsigned long long)p.key, k, handle, (int)d.is_integer, (int)d.type, (int)d.is_depth,
+                             (int)last_view_format, tex ? (int)tex->id : -1, tex ? (int)tex->format : -1,
+                             tex ? tex->width : 0, tex ? tex->height : 0, tex ? tex->depth : 0, tex ? tex->layers : 0,
+                             tex ? tex->levels : 0, tex ? (int)tex->sparse : 0, (void*)view, iok ? it.d.format : -1,
+                             iok ? it.d.levels : 0, iok ? it.d.width : 0, iok ? it.d.height : 0, iok ? it.d.depth : 0,
+                             iok ? it.d.target : -1, iok ? it.d.flags : 0, iok ? (int)it.d.pkg_block_h : -1,
+                             iok ? (int)it.has_layout : -1, iok ? (unsigned)it.layout[0] : 0u, iok ? (unsigned)it.layout[1] : 0u,
+                             iok ? (unsigned)it.layout[2] : 0u, iok ? (unsigned)it.layout[3] : 0u, iok ? (unsigned)it.layout[4] : 0u,
+                             iok ? (unsigned)it.layout[5] : 0u, iok ? (unsigned)it.layout[6] : 0u, iok ? (unsigned)it.layout[7] : 0u,
+                             iok ? it.L.tileH : 0u, iok ? it.L.tileD : 0u, (unsigned long long)(iok ? it.L.size : 0),
+                             (unsigned long long)(tex ? tex->guest_size : 0), (unsigned long long)(iok ? it.serial : 0),
+                             ihv ? (int)iv.set_levels : -1, (unsigned)iv.base_level, (unsigned)iv.nlevels,
+                             ihv ? (int)iv.set_swizzle : -1, (unsigned)iv.swz[0], (unsigned)iv.swz[1], (unsigned)iv.swz[2],
+                             (unsigned)iv.swz[3], (int)sok, (unsigned)sp.minf, (unsigned)sp.magf, (unsigned)sp.ws,
+                             (unsigned)sp.wt, (unsigned)sp.wr, (double)sp.lod_min, (double)sp.lod_max, (double)sp.lod_bias,
+                             (double)sp.aniso);
+                    }
                 }
                 if (dump_on() && view && tex && dump_sampled_wanted(p.key)) {
                     static std::unordered_set<uint32_t> done;
                     static int last_seq = 0;
                     if (dump_seq() < last_seq) done.clear();
                     last_seq = dump_seq();
-                    if (done.size() < 96 && done.insert(tex->id).second) dump_sampled().push_back(tex);
+                    if (done.size() < 96 && done.insert(tex->id).second) dump_sampled().push_back({tex, p.key});
                 }
                 if (watch_prog() && p.key == watch_prog())
                     watch_note("vk: watch %016llx: texture %u handle %#x -> #%u %#llx %ux%ux%u image %p view %p%s",
@@ -7858,10 +7889,11 @@ void dynamic_state(VkCommandBuffer cmd, const NvnState& s, const Targets& at, Vk
         // a flat khaki veil on Intel (Arc 155H). The prepass's colour passes the margin was made for do not blend: some have blending
         // on with ONE, ZERO (the same as off), and those keep the margin (without it, Death Mountain Trail's ground had holes).
         static const float eq_bias = dev.policy.equal_depth_bias;   // (device_policy.h: 64 on Intel's Windows driver but on Battlemage and Lunar Lake, then the switch)
+        const bool logic_op = logic_op_enabled(s.color.logic_op, dev.features.logicOp);
         bool blends = false;
         for (int i = 0; i < at.n && !blends; i++) {
             const nvn_blend_st& b = s.blend[i];
-            blends = (s.color.blend_en >> i & 1) && at.color_format[i] && target_write_mask(p, s, i) &&
+            blends = !logic_op && (s.color.blend_en >> i & 1) && at.color_format[i] && target_write_mask(p, s, i) &&
                      (blend_factor(b.src_rgb) != VK_BLEND_FACTOR_ONE || blend_factor(b.dst_rgb) != VK_BLEND_FACTOR_ZERO);
         }
         if (eq_bias > 0 && d.dt && !d.dw && d.dop == VK_COMPARE_OP_EQUAL && !blends) {
@@ -7880,18 +7912,20 @@ void dynamic_state(VkCommandBuffer cmd, const NvnState& s, const Targets& at, Vk
     if (fp && fp_lines) d.poly = VK_POLYGON_MODE_LINE;
     d.clamp = s.depth_clamp, d.a2c = s.ms.a2c != 0;
     d.n = dev.eds3_blend ? at.n : 0;
+    const bool dyn_logic_op = logic_op_enabled(s.color.logic_op, dev.features.logicOp);
     for (int i = 0; i < d.n; i++) {
         const nvn_blend_st& b = s.blend[i];
-        d.en[i] = (s.color.blend_en >> i & 1) && at.color_format[i] ? VK_TRUE : VK_FALSE;
+        d.en[i] = !dyn_logic_op && (s.color.blend_en >> i & 1) && at.color_format[i] ? VK_TRUE : VK_FALSE;
         d.eq[i] = {blend_factor(b.src_rgb), blend_factor(b.dst_rgb), blend_op(b.eq_rgb), blend_factor(b.src_a),
                    blend_factor(b.dst_a), blend_op(b.eq_a)};
         d.wm[i] = target_write_mask(p, s, i);
     }
     if (dump_on()) {   // (RX_VK_DUMP: the state a program draws with, once per change)
         char line[400];
-        int k = snprintf(line, sizeof line, "prog %016llx n%d depth %s dt%u dw%u dop%d st%u cull%u front%u poly%d vp %.0f,%.0f %.0fx%.0f z %.2f-%.2f sc %d,%d %ux%u:",
+        int k = snprintf(line, sizeof line, "prog %016llx n%d depth %s dt%u dw%u dop%d st%u logic%u cull%u front%u poly%d vp %.0f,%.0f %.0fx%.0f z %.2f-%.2f sc %d,%d %ux%u:",
                          (unsigned long long)p.key, at.n,
-                         at.depth ? (depth ? "yes" : "stencil") : "no", d.dt, d.dw, (int)d.dop, d.st, d.cull, d.front, (int)d.poly,
+                         at.depth ? (depth ? "yes" : "stencil") : "no", d.dt, d.dw, (int)d.dop, d.st,
+                         (unsigned)s.color.logic_op, d.cull, d.front, (int)d.poly,
                          d.vp.x, d.vp.y, d.vp.width, d.vp.height, d.vp.minDepth, d.vp.maxDepth, d.sc.offset.x, d.sc.offset.y,
                          d.sc.extent.width, d.sc.extent.height);
         for (int i = 0; i < at.n && k < (int)sizeof line - 40; i++)
@@ -8913,13 +8947,16 @@ void end_pass(VkCommandBuffer cmd) {
         dump_image(cmd, ps.depth_tex, ps.depth_level, ps.depth_layer, what);
     }
     if (dump_on())
-        for (Texture* t : dump_sampled()) {
-            char what[64];
-            snprintf(what, sizeof what, "sampled by %016llx", (unsigned long long)ps.prog);
+        for (const DumpSampledTex& ds : dump_sampled()) {
+            Texture* t = ds.tex;
+            char what[80];
+            snprintf(what, sizeof what, "sampled by %016llx", (unsigned long long)ds.prog);
             for (uint32_t l = 0; l < std::min<uint32_t>(t->layers, 2); l++) dump_image(cmd, t, 0, l, what);
-            if (t->guest_size >= (8u << 20)) texture_log_guest(t);   // (and what the game's memory holds of it)
+            texture_log_guest(t);   // (and what the game's memory holds of it now)
+            dump_guest_raw(t, what);
+            texture_log_state(t);
             for (uint32_t lv = 1; t->layers == 1 && lv < std::min<uint32_t>(t->levels, 8); lv++) {   // (every level)
-                snprintf(what, sizeof what, "sampled by %016llx level %u", (unsigned long long)ps.prog, lv);
+                snprintf(what, sizeof what, "sampled by %016llx level %u", (unsigned long long)ds.prog, lv);
                 dump_image(cmd, t, lv, 0, what);
             }
         }

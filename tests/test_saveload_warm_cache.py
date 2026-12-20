@@ -103,7 +103,7 @@ struct NvnState {
     struct { uint32_t divisor = 0; } vstream[16]{};
     uint64_t blend[8]{};
     int nvattr = 0;
-    struct { uint32_t blend_en = 0; } color{};
+    struct { uint32_t blend_en = 0, logic_op = 3; } color{};
     struct { uint32_t mask = 0; } chmask{};
     struct { uint32_t mode = 0; } poly{};
     bool depth_clamp = false;
@@ -123,7 +123,7 @@ struct PipeFast {
     uint64_t prog = 0, variant = 0;
     int topo = 0;
     uint32_t samples = 0, n = 0, depth = 0, nvattr = 0;
-    uint32_t blend_en = 0, chmask = 0, poly = 0, clamp = 0, a2c = 0;
+    uint32_t blend_en = 0, chmask = 0, poly = 0, clamp = 0, a2c = 0, logic_op = 0;
     uint32_t formats[8]{}, vattr[16]{}, div[16]{};
     uint64_t blend[8]{};
 };
@@ -270,11 +270,12 @@ inline size_t program_cache_drop_modules() { return 0; }
 #endif
 
 inline int topology_class(VkPrimitiveTopology t) { return t; }
+inline bool logic_op_active(uint32_t op) { return op != 0 && op != 3; }
 inline bool pipe_same(uint64_t, uint64_t, int, uint32_t, int, uint32_t, const uint32_t[8], int, const uint32_t[16],
-                      const uint32_t[16], uint32_t, const uint64_t[8], uint32_t, uint32_t, uint32_t, uint32_t,
+                      const uint32_t[16], uint32_t, const uint64_t[8], uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                       uint64_t, uint64_t, int, uint32_t, uint32_t, uint32_t, const uint32_t[8], uint32_t,
                       const uint32_t[16], const uint32_t[16], uint32_t, const uint64_t[8], uint32_t, uint32_t,
-                      uint32_t, uint32_t) {
+                      uint32_t, uint32_t, uint32_t) {
     return false;
 }
 inline uint64_t pipeline_key(const Program& p, const NvnState&, const Targets&, VkPrimitiveTopology topo) {
