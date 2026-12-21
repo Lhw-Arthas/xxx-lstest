@@ -110,7 +110,9 @@ impl<'a> Finish<'a> {
         }
         match &seed_path {
             Some(path) => self.cache.key_maybe_file(&mut key, "xc3_program_seed", path)?,
-            None => key.text("xc3_program_seed", "(none)"),
+            None => {
+                key.text("xc3_program_seed", "(none)");
+            }
         }
         let out = self.game.join(census::FILE);
         if self.cache.fresh("census", &key) {
