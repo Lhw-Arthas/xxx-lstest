@@ -68,6 +68,8 @@
 #include "reshade/fx_runtime.h"
 #include "vk_sharpen.h"    // (longshot: the Sharpness row over the upscaled scene, sharpen_run)
 #include "vk_effects.h"    // (longshot: script mods' screen effects at the gameplay upscale, fx_run)
+#include "spirv_switch_fix.h"   // (longshot: Maxwell switch fall-through fix for particle simulator VSes)
+#include "spirv_init_outputs.h" // (longshot: console output defaults for vertex/geometry stream-out)
 #include "vk_world_layer.h"   // (longshot: script mods' world layer on the gameplay upscale's picture, world_layer_run)
 #include "vk_fsr3fi.h"     // (frames_wanted)
 #include "vk_fsr3.h"          // (AMD FSR 3.1 in the gameplay upscale's place)
@@ -2057,10 +2059,40 @@ bool gpl_libs_cached() {
 // (longshot) vkCreateShaderModule has no guard of its own. Translation workers call it, and on Windows their stack into
 // igvk64 is short: an access violation there is not the pipeline guards' "driver faulted compiling" line, and it ends
 // the process. The same answer as those guards: that program is left out.
+static VkResult create_shader_module_fixing_switch(const VkShaderModuleCreateInfo* ci, VkShaderModule* m) {
+    if (ci && ci->pCode && ci->codeSize >= 5 * 4 && ci->codeSize % 4 == 0) {
+        const size_t words = ci->codeSize / 4;
+        std::vector<uint32_t> work(words), tmp;
+        std::memcpy(work.data(), ci->pCode, ci->codeSize);
+        bool changed = false;
+        if (spirv_init_outputs::fix(work, tmp)) {
+            work.swap(tmp);
+            changed = true;
+            static std::atomic<int> logged_init{0};
+            if (logged_init.fetch_add(1) < 8)
+                logf("vk: init_outputs: patched shader module (%zu -> %zu words)", words, work.size());
+        }
+        tmp.clear();
+        if (spirv_switch_fix::fix(work, tmp)) {
+            work.swap(tmp);
+            changed = true;
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1) < 8)
+                logf("vk: switch_fallthrough: patched shader module (%zu -> %zu words)", words, work.size());
+        }
+        if (changed) {
+            VkShaderModuleCreateInfo patched = *ci;
+            patched.codeSize = work.size() * 4;
+            patched.pCode = work.data();
+            return vkCreateShaderModule(dev.device, &patched, nullptr, m);
+        }
+    }
+    return vkCreateShaderModule(dev.device, ci, nullptr, m);
+}
 #ifdef _WIN32
 __declspec(noinline) VkResult guarded_shader_module(const VkShaderModuleCreateInfo* ci, VkShaderModule* m) {
     __try {
-        return vkCreateShaderModule(dev.device, ci, nullptr, m);
+        return create_shader_module_fixing_switch(ci, m);
     } __except (1) {
         *m = VK_NULL_HANDLE;   // (whatever the driver wrote before it faulted is not a module)
         note_driver_fault();
@@ -2079,7 +2111,7 @@ VkResult guarded_shader_module(const VkShaderModuleCreateInfo* ci, VkShaderModul
         return (VkResult)-77;
     }
     fault_armed = 1;
-    const VkResult r = vkCreateShaderModule(dev.device, ci, nullptr, m);
+    const VkResult r = create_shader_module_fixing_switch(ci, m);
     fault_armed = 0;
     return r;
 }

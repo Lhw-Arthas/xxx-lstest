@@ -3339,9 +3339,175 @@ void nvn_output_preview_poll(Ctx *c) {
     }
 }
 
+/* ---- XC3 render resolution / dynamic resolution ----------------------------
+   XC3 3.0.0's own 3D resolution is picked by sub_80FECAA0/sub_80FEC8A0 (the dynamic-resolution controller and its
+   scale table), and sub_810992B0 applies the resulting scale to the view's render targets.  Longshot's Graphics rows
+   are read from the settings snapshot (game_settings) and applied to the live XC3 controller at the present boundary:
+     - Render resolution Auto (resolution == 0): the game's own dynamic-resolution controller runs as shipped.
+     - A fixed percentage (1..9): the controller is frozen at level 0 and the scale source it reads is set to the
+       chosen share of the base 3D size (the ladder table / object maximum / mode-3 table).
+   The original values are saved once and put back when Auto is selected again. Only build d93b70bc (XC3 3.0.0) and a
+   validated object/table layout are touched. */
+#define XC3_BUILD_PREFIX "d93b70bc"
+#define XC3_RES_GLOBAL_PTR 0x81B608C0ULL  /* qword pointer to XC3's global graphics/render manager (qword_81B608C0) */
+#define XC3_RES_DYN_OFF 2896u             /* G->+2896: the dynamic-resolution object (sub_80FECAA0's a1) */
+#define XC3_RES_LADDER1_VA 0x8150D08CULL  /* mode 1/2 ladder: 1.3333, 1.2667, 1.1667, 1.0667, 1.0, 1.0 */
+#define XC3_RES_LADDER2_VA 0x8150D0A4ULL  /* other-mode ladder: 0.6667, 0.6333, 0.5833, 0.5333, 0.5, 0.5 */
+#define XC3_RES_MODE3_VA 0x814FAB40ULL    /* mode 3 heights: 900, 864, 786, 720, 648, 630, 590, 540 */
+
+typedef struct {
+    int saved;
+    int applied;          /* 0 none/auto, else the applied percent */
+    uint64_t d;           /* the dynamic-resolution object the originals came from */
+    float orig_max;       /* D+0x28 */
+    float orig_l1;        /* ladder1[0] */
+    float orig_l2;        /* ladder2[0] */
+    int orig_freeze;      /* byte D+0x50 */
+    int orig_level, orig_hold; /* D+0x40, D+0x44 */
+    int mode3_saved;
+    uint64_t mode3_va;
+    float orig_mode3;
+} xc3_res_patch;
+static xc3_res_patch xc3_res;
+
+static int xc3_rd(uint64_t va, void *out, size_t n) {
+    const void *p = hos_guest_range(va, n);
+    if (!p) return 0;
+    memcpy(out, p, n);
+    return 1;
+}
+static int xc3_wr(uint64_t va, const void *in, size_t n) {
+    void *p = hos_guest_range(va, n);
+    if (!p) return 0;
+    memcpy(p, in, n);
+    HOS_WRITTEN(p, n);
+    return 1;
+}
+static int xc3_rd_u8(uint64_t va, uint8_t *v) { return xc3_rd(va, v, 1); }
+static int xc3_rd_i32(uint64_t va, int32_t *v) { return xc3_rd(va, v, 4); }
+static int xc3_rd_u64(uint64_t va, uint64_t *v) { return xc3_rd(va, v, 8); }
+static int xc3_rd_f32(uint64_t va, float *v) { return xc3_rd(va, v, 4); }
+static void xc3_wr_u8(uint64_t va, uint8_t v) { xc3_wr(va, &v, 1); }
+static void xc3_wr_i32(uint64_t va, int32_t v) { xc3_wr(va, &v, 4); }
+static void xc3_wr_f32(uint64_t va, float v) { xc3_wr(va, &v, 4); }
+
+static int xc3_res_percent(int row) {
+    static const int kPercent[] = {0, 100, 75, 67, 50, 58, 33, 42, 83, 92};
+    return row > 0 && row < (int)(sizeof kPercent / sizeof kPercent[0]) ? kPercent[row] : 0;
+}
+/* sub_80FEC8A0's mode 3 formula, reduced to level 0 (the frozen level) */
+static float xc3_mode3_result(float v13, int v16) {
+    float v14 = v13 * 0.5f;
+    int v15 = (int)(v13 - v13 * 0.5f);
+    int q = v15 / (v16 + 5);
+    int a = ((-q) & 3) + q;
+    return ((float)(a * 4) + 4.0f + v14) / 1080.0f;
+}
+static float xc3_mode3_solve(float want, int v16) {
+    float lo = 0.0f, hi = 4096.0f;
+    for (int i = 0; i < 40; i++) {
+        float mid = (lo + hi) * 0.5f;
+        if (xc3_mode3_result(mid, v16) < want) lo = mid; else hi = mid;
+    }
+    return (lo + hi) * 0.5f;
+}
+static void xc3_res_restore(void) {
+    if (!xc3_res.saved) return;
+    xc3_wr_f32(xc3_res.d + 0x28, xc3_res.orig_max);
+    xc3_wr_f32(XC3_RES_LADDER1_VA, xc3_res.orig_l1);
+    xc3_wr_f32(XC3_RES_LADDER2_VA, xc3_res.orig_l2);
+    xc3_wr_u8(xc3_res.d + 0x50, (uint8_t)xc3_res.orig_freeze);
+    xc3_wr_i32(xc3_res.d + 0x40, xc3_res.orig_level);
+    xc3_wr_i32(xc3_res.d + 0x44, xc3_res.orig_hold);
+    if (xc3_res.mode3_saved) xc3_wr_f32(xc3_res.mode3_va, xc3_res.orig_mode3);
+    xc3_res.saved = 0;
+    xc3_res.mode3_saved = 0;
+}
+static void xc3_render_resolution_tick(void) {
+    if (strncmp(hos_main_build_id, XC3_BUILD_PREFIX, sizeof XC3_BUILD_PREFIX - 1)) return;
+    const int row = HOS_SETTING(resolution, 0);
+    const int percent = xc3_res_percent(row);
+    if (percent == 0) {
+        if (xc3_res.applied != 0) {
+            xc3_res_restore();
+            xc3_res.applied = 0;
+            hos_log("nvn: XC3 render resolution: dynamic (game-controlled, Render resolution Auto)");
+        }
+        return;
+    }
+    uint64_t g = 0, d = 0;
+    if (!xc3_rd_u64(XC3_RES_GLOBAL_PTR, &g) || !xc3_rd_u64(g + XC3_RES_DYN_OFF, &d) || !d) return;
+    if (!hos_guest_range(d, 0x54)) return;
+    float l1 = 0, l2 = 0;
+    if (!xc3_rd_f32(XC3_RES_LADDER1_VA, &l1) || !xc3_rd_f32(XC3_RES_LADDER2_VA, &l2)) return;
+    /* only the XC3 3.0.0 tables: a foreign game at the same address is left alone */
+    if (l1 < 1.2f || l1 > 1.5f || l2 < 0.6f || l2 > 0.72f) return;
+    if (!xc3_res.saved) {
+        uint8_t freeze = 0;
+        if (!xc3_rd_f32(d + 0x28, &xc3_res.orig_max) || !xc3_rd_u8(d + 0x50, &freeze) ||
+            !xc3_rd_i32(d + 0x40, &xc3_res.orig_level) || !xc3_rd_i32(d + 0x44, &xc3_res.orig_hold)) return;
+        xc3_res.orig_l1 = l1;
+        xc3_res.orig_l2 = l2;
+        xc3_res.orig_freeze = freeze;
+        xc3_res.d = d;
+        xc3_res.saved = 1;
+    }
+    const float want = (float)percent / 100.0f;
+    /* which scale source sub_80FEC8A0 uses depends on XC3's quality mode; patch all three sources used by its
+       branches so no mode keeps the old fixed size. */
+    xc3_wr_f32(d + 0x28, want);
+    xc3_wr_f32(XC3_RES_LADDER2_VA, want);
+    int mode = 0, v16 = 0;
+    uint64_t gfx = 0;
+    uint8_t quality = 0;
+    if (xc3_rd_u8(g + 117860, &quality) && quality == 1) {
+        if (xc3_rd_u64(g + 120, &gfx) && gfx && hos_guest_range(gfx, 6444)) {
+            xc3_rd_i32(gfx + 6412, &mode);
+            xc3_rd_i32(g + 117872, &v16);
+        }
+    }
+    float v4 = 0.5f;
+    if (quality == 1 && gfx && hos_guest_range(gfx, 6444)) {
+        float q = 0.5f;
+        if (xc3_rd_f32(gfx + 6440, &q)) v4 = q;
+    }
+    if (mode == 1 || mode == 2) {
+        float factor = v4 * 0.75f;
+        xc3_wr_f32(XC3_RES_LADDER1_VA, factor > 1e-6f ? want / factor : want);
+    } else if (mode == 3) {
+        uint64_t qobj = 0;
+        int idx = 0;
+        if (xc3_rd_u64(gfx + 6432, &qobj) && qobj && xc3_rd_i32(qobj + 32, &idx) && idx >= 0 && idx < 8) {
+            uint64_t va = XC3_RES_MODE3_VA + (uint64_t)idx * 4;
+            if (!xc3_res.mode3_saved || xc3_res.mode3_va != va) {
+                float old = 0;
+                if (xc3_res.mode3_saved) xc3_wr_f32(xc3_res.mode3_va, xc3_res.orig_mode3);
+                if (xc3_rd_f32(va, &old)) {
+                    xc3_res.mode3_va = va;
+                    xc3_res.orig_mode3 = old;
+                    xc3_res.mode3_saved = 1;
+                }
+            }
+            if (xc3_res.mode3_saved) xc3_wr_f32(va, xc3_mode3_solve(want, v16));
+        }
+    }
+    /* freeze the game's controller at ladder level 0 and keep its active bit as the game left it */
+    xc3_wr_i32(d + 0x40, 0);
+    xc3_wr_i32(d + 0x44, 0);
+    uint8_t freeze = 0;
+    if (!xc3_rd_u8(d + 0x50, &freeze)) return;
+    xc3_wr_u8(d + 0x50, (uint8_t)(freeze | 1));
+    if (xc3_res.applied != percent) {
+        xc3_res.applied = percent;
+        hos_log("nvn: XC3 render resolution: fixed %d%% (scale %.4f, mode %d, dynamic level 0)", percent,
+                (double)want, mode);
+    }
+}
+
 NV(nvnQueuePresentTexture) {
     /* (The engine's frame.limiterWait site is not present in this run's log; nvnQueuePresentTexture is an observed,
        once-per-present host entry and is the reliable fallback for driving the device check.) */
+    xc3_render_resolution_tick();
     hos_audio_device_poke(c);
     nvn_win *o = (nvn_win *)P(1);
     const int i = I(2);
