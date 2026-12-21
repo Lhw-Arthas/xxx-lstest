@@ -6,11 +6,15 @@
 //! and terrain archives, agl's networks), `Movie/` (the movie upscaler's networks) and `Effect/` (particle sets, each a
 //! BNSH inside a byml), SARCs opened and zstd unpacked on the way. A BNSH's variations are programs: which stages go
 //! together. agl's shader archives (BAHS), its networks (NDSR) and the upscaler's (NDVE) are read each in its own way
-//! (below). A stage is its control section (0xd8 bytes) and the code area it sizes, the bytes the game hands the GPU:
-//! what the back end keys it by, so the same stage in two archives is one.
+//! (below). XC3 keeps its shaders in the `xbc1` records of its `.ard` archives, embedded in HCPS/SLCT containers,
+//! Firehawk `ARC\0`/`cmp\0` blocks, contiguous control runs and NDSR opcode streams (ported from xc3-ns2-recomp's
+//! `tools/shader/cache/extract_embedded.py`, MIT): the `.ard` files are scanned for their `xbc1` streams (zlib or zstd),
+//! each inflated record's shaders read the same way, and a stage paired with the program its container puts it in. A
+//! stage is its control section (0xd8 bytes) and the code area it sizes, the bytes the game hands the GPU: what the
+//! back end keys it by, so the same stage in two archives is one.
 //!
 //! After `tools/shader_census.py` of TotK Recomp (MIT), itself after MacNativeGames' `prepare_shader_seed.py` (MIT):
-//! the BNSH layout and the walk of its variations.
+//! the BNSH layout and the walk of its variations, and for XC3 the embedded record layouts.
 //!
 //! ```text
 //! "HKSEED01", u32 programs, u32 stages; then the stages, each once:
@@ -19,21 +23,61 @@
 //! ```
 //!
 //! A file or container this cannot read is said and skipped; the programs found before it in the same file stay.
+//!
+//! XC3's archives pair the stages their containers put together, but the game also combines stages across containers.
+//! The repository's `assets/pipeline_states/xc3_program_seed.bin.xz` (converted from xc3-ns2-recomp's
+//! `config/pipeline_keys.seed`, hashes only) names the combinations its play used, by the SHA-1 of each stage's code:
+//! [`census_with_seed`] adds the ones the archives did not pair. [`XC3_PIPELINE_SEED_ENV`] optionally names another file
+//! (an `X3PROG01` or `NXPKEYS2` list) in place of it.
 
 use crate::romfs::Romfs;
-use crate::zs::{Decoder, Dictionaries};
+use crate::zs::{DICTIONARY_PACK, Decoder, Dictionaries};
 use build_core::Result;
+use flate2::read::ZlibDecoder;
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The shader list, in the game folder.
 pub const FILE: &str = "longshot_shaders.bin";
+/// The repository's XC3 program pairing seed (hashes only), from the tools' root.
+pub const XC3_PROGRAM_SEED: &str = "assets/pipeline_states/xc3_program_seed.bin.xz";
+/// The environment variable optionally naming another XC3 program pairing seed in place of [`XC3_PROGRAM_SEED`].
+pub const XC3_PIPELINE_SEED_ENV: &str = "LONGSHOT_XC3_PIPELINE_SEED";
+/// The most bytes a program pairing seed may unpack to (the repository's is ~377 KB).
+pub const XC3_SEED_MAX: usize = 32 << 20;
 /// The romfs folders the census walks.
 pub const FOLDERS: [&str; 5] = ["Shader", "Layout2Shader", "Lib", "Movie", "Effect"];
 const CONTROL_MAGIC: [u8; 4] = [0x34, 0x12, 0x76, 0x98];
+/// The id a control section carries at +4 (XC3's embedded blocks).
+const CONTROL_ID: u32 = 201;
 /// The stages a variation's program points at (a 0 offset: none), as far as the structure reaches.
 const SLOTS: [usize; 9] = [8, 16, 24, 32, 40, 48, 56, 64, 72];
+
+/// The most bytes one XC3 `xbc1` stream or `cmp\0` block may unpack to (the largest measured record is 44 MB: a false
+/// header naming more is refused, not given the memory).
+const XC3_MAX_UNPACKED: usize = 256 << 20;
+/// How many bytes of an `.ard` are read at once while it is scanned for `xbc1` streams (the next 3 overlap a magic cut
+/// at the end of a chunk).
+const XC3_CHUNK: usize = 8 << 20;
+/// An `.ard` no larger than this is read whole (a zstd-stored one is decoded once, not once per range).
+const XC3_WHOLE: u64 = 256 << 20;
+/// How deep `xbc1` streams inside an inflated `xbc1` stream are followed (one: XC3's `.wismt` and like hold one more).
+const XC3_NEST: usize = 1;
+/// The `xbc1` header: magic, kind (1 zlib, 3 zstd), unpacked bytes, stored bytes, checksum, then 0x20 bytes of name.
+const XBC1_HEADER: usize = 0x30;
+/// xc3-ns2-recomp's pipeline key list: magic, u32 record bytes after the fixed part, u32 pad, then records of
+/// three stage code hashes, a u64 sampler mask and the rest of the key.
+const XC3_KEYS_MAGIC: &[u8; 8] = b"NXPKEYS2";
+const XC3_KEYS_HEADER: usize = 16;
+const XC3_KEYS_FIXED: usize = 32;
+/// The repository's converted program pairing seed: magic, u32 count, u32 reserved, then 3 x u64 code hashes.
+const XC3_TRIPLES_MAGIC: &[u8; 8] = b"X3PROG01";
+const XC3_TRIPLES_HEADER: usize = 16;
+const XC3_TRIPLES_RECORD: usize = 24;
+/// The most programs one external pipeline key list may add (the game's seed adds ~6,400 after the archive walk).
+const XC3_SEED_PROGRAM_LIMIT: usize = 100_000;
 
 /// One stage: its kind (the control's +0x56), its control section and its code.
 type Stage = (u16, Vec<u8>, Vec<u8>);
@@ -97,18 +141,35 @@ fn slice(d: &[u8], a: usize, b: usize) -> &[u8] {
     &d[a..b.clamp(a, d.len())]
 }
 
+/// The first place `needle` is in `hay` at `from` or after.
+fn find_from(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || from.checked_add(needle.len())? > hay.len() {
+        return None;
+    }
+    let last = hay.len() - needle.len();
+    let mut at = from;
+    while at <= last {
+        match hay[at..=last].iter().position(|&b| b == needle[0]) {
+            Some(i) => {
+                let p = at + i;
+                if &hay[p..p + needle.len()] == needle {
+                    return Some(p);
+                }
+                at = p + 1;
+            }
+            None => return None,
+        }
+    }
+    None
+}
+
 /// Each place `needle` is in `hay`, not overlapping (as `re.finditer`).
 fn find_all(hay: &[u8], needle: &[u8]) -> Vec<usize> {
     let mut out = Vec::new();
     let mut at = 0;
-    while at + needle.len() <= hay.len() {
-        match hay[at..].windows(needle.len()).position(|w| w == needle) {
-            Some(i) => {
-                out.push(at + i);
-                at += i + needle.len().max(1);
-            }
-            None => break,
-        }
+    while let Some(p) = find_from(hay, needle, at) {
+        out.push(p);
+        at = p + needle.len().max(1);
     }
     out
 }
@@ -349,6 +410,567 @@ fn bnsh_all(data: &[u8], out: &mut Found) -> Got<()> {
     Ok(())
 }
 
+/// The 32-bit little-endian word at `at`, when it is in `d`.
+fn u32_of(d: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(d.get(at..at.checked_add(4)?)?.try_into().ok()?))
+}
+
+/// The 64-bit little-endian word at `at`, when it is in `d`.
+fn u64_of(d: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(d.get(at..at.checked_add(8)?)?.try_into().ok()?))
+}
+
+/// A stage's code hash as xc3-ns2-recomp's `ShaderInfo::hash` makes it: the SHA-1's first eight bytes, big-endian
+/// (its 16 hex digits read as a number).
+fn code_hash(code: &[u8]) -> u64 {
+    let mut h = sha1_smol::Sha1::new();
+    h.update(code);
+    u64::from_be_bytes(h.digest().bytes()[..8].try_into().expect("8 bytes"))
+}
+
+/// The records of a program pairing seed: the repository's `X3PROG01` (three u64 code hashes a record) or an
+/// `NXPKEYS2` pipeline key list (its first 24 bytes are the same three hashes).
+fn pipeline_seed_triples(seed: &[u8]) -> std::result::Result<Vec<[u64; 3]>, &'static str> {
+    let read = |at: usize| -> std::result::Result<[u64; 3], &'static str> {
+        Ok([
+            u64_of(seed, at).ok_or("a record cut short")?,
+            u64_of(seed, at + 8).ok_or("a record cut short")?,
+            u64_of(seed, at + 16).ok_or("a record cut short")?,
+        ])
+    };
+    if seed.len() >= XC3_TRIPLES_HEADER && seed.starts_with(XC3_TRIPLES_MAGIC) {
+        let count = u32_of(seed, 8).ok_or("no record count")? as usize;
+        if count == 0 {
+            return Err("no complete records");
+        }
+        let end = count
+            .checked_mul(XC3_TRIPLES_RECORD)
+            .and_then(|n| n.checked_add(XC3_TRIPLES_HEADER))
+            .ok_or("a record count too large")?;
+        if end > seed.len() {
+            return Err("a record cut short");
+        }
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            out.push(read(XC3_TRIPLES_HEADER + i * XC3_TRIPLES_RECORD)?);
+        }
+        return Ok(out);
+    }
+    if seed.len() < XC3_KEYS_HEADER || !seed.starts_with(XC3_KEYS_MAGIC) {
+        return Err("not an X3PROG01 or NXPKEYS2 file");
+    }
+    let size = u64::from(u32_of(seed, 8).ok_or("no record size")?);
+    if size > (1 << 20) {
+        return Err("a record size too large");
+    }
+    let record = XC3_KEYS_FIXED + size as usize;
+    let count = (seed.len() - XC3_KEYS_HEADER) / record;
+    if count == 0 {
+        return Err("no complete records");
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        out.push(read(XC3_KEYS_HEADER + i * record)?);
+    }
+    Ok(out)
+}
+
+/// The programs a pairing seed names that the archive walk did not pair: each record's vertex, fragment and geometry
+/// stage code hashes. A combination the archives paired already is left as it is; a record without a vertex stage is
+/// skipped. Each unnamed stage is absent; the named ones are expanded to every FNV stage variant with that code.
+fn add_pipeline_seed(
+    seed: &[u8],
+    out: &mut Census,
+    seen: &mut HashSet<Vec<u32>>,
+) -> std::result::Result<usize, &'static str> {
+    let records = pipeline_seed_triples(seed)?;
+    let hashes: Vec<u64> = out.stages.iter().map(|(_, _, _, code)| code_hash(code)).collect();
+    let mut by_code: HashMap<(u16, u64), Vec<u32>> = HashMap::new();
+    for (i, (_, stage, _, _)) in out.stages.iter().enumerate() {
+        let kind = stage & 7;
+        if kind <= 2 {
+            by_code.entry((kind, hashes[i])).or_default().push(i as u32);
+        }
+    }
+    // (the stage hash combos the archives paired already: a seed record for one of them adds nothing)
+    let mut paired: HashSet<[u64; 3]> = HashSet::new();
+    for programs in &out.programs {
+        let mut roles = [0u64; 3];
+        let mut ok = true;
+        for &id in programs {
+            let Some((_, stage, _, _)) = out.stages.get(id as usize) else {
+                ok = false;
+                break;
+            };
+            let kind = stage & 7;
+            if kind > 2 || roles[kind as usize] != 0 {
+                ok = false;
+                break;
+            }
+            roles[kind as usize] = hashes[id as usize];
+        }
+        if ok && roles != [0; 3] {
+            paired.insert(roles);
+        }
+    }
+    let mut triples: HashSet<[u64; 3]> = HashSet::new();
+    let mut extra: Vec<Vec<u32>> = Vec::new();
+    for h in records {
+        if !triples.insert(h) || h[0] == 0 || paired.contains(&h) {
+            continue;
+        }
+        let Some(vs) = by_code.get(&(0, h[0])) else { continue };
+        let fs_list: &[u32] = if h[1] == 0 {
+            &[]
+        } else {
+            let Some(fs) = by_code.get(&(1, h[1])) else { continue };
+            fs
+        };
+        let gs_list: &[u32] = if h[2] == 0 {
+            &[]
+        } else {
+            let Some(gs) = by_code.get(&(2, h[2])) else { continue };
+            gs
+        };
+        let nfs = fs_list.len().max(1);
+        let ngs = gs_list.len().max(1);
+        for &v in vs {
+            for fi in 0..nfs {
+                for gi in 0..ngs {
+                    let mut ids = Vec::with_capacity(3);
+                    ids.push(v);
+                    if let Some(&f) = fs_list.get(fi) {
+                        ids.push(f);
+                    }
+                    if let Some(&g) = gs_list.get(gi) {
+                        ids.push(g);
+                    }
+                    ids.sort_unstable();
+                    ids.dedup();
+                    if seen.insert(ids.clone()) {
+                        extra.push(ids);
+                        if extra.len() > XC3_SEED_PROGRAM_LIMIT {
+                            return Err("more programs than the census takes from a pipeline key list");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let added = extra.len();
+    out.programs.extend(extra);
+    Ok(added)
+}
+
+/// The stage at control `c` (its 0xd8 bytes) and code `k` (of `size` bytes, cut to the control's own size) of the
+/// container, as the seed holds it: only a control the runtime would read (`control_end` in gpu/vk/vk_shader.cpp)
+/// with all its code there.
+fn xc3_stage(data: &[u8], c: usize, k: usize, size: usize, out: &mut Found) -> Option<(u16, u32)> {
+    let control = data.get(c..c.checked_add(0xd8)?)?;
+    if control[..4] != CONTROL_MAGIC {
+        return None;
+    }
+    let len = u32_at(control, 0x38).ok()? as usize;
+    let c1o = u32_at(control, 0x40).ok()? as usize;
+    let end = u32_at(control, 0x44).ok()? as usize;
+    let st = u16_at(control, 0x56).ok()?;
+    if len == 0 || end == 0 || end > (16 << 20) || c1o > end || len > end || st > 7 || end > size {
+        return None;
+    }
+    let code = data.get(k..k.checked_add(end)?)?;
+    let id = out.stage((c, 0xd8, k, end), || (st, control.to_vec(), code.to_vec()));
+    Some((st, id))
+}
+
+/// The programs of an ordered run of stages, as xc3-ns2-recomp's `pair_programs_from_stages`: vertex + (geometry) +
+/// fragment, vertex + fragment, or fragment + vertex (a run of compute or lone stages makes none; the census makes a
+/// compute stage a program by itself).
+fn xc3_pair(items: &[(u16, u32)], out: &mut Found) {
+    let mut i = 0;
+    while i < items.len() {
+        let (st, h) = items[i];
+        if st == 0 && i + 2 < items.len() && items[i + 1].0 == 2 && items[i + 2].0 == 1 {
+            out.programs.push(vec![h, items[i + 2].1, items[i + 1].1]);
+            i += 3;
+        } else if st == 0 && i + 1 < items.len() && items[i + 1].0 == 1 {
+            out.programs.push(vec![h, items[i + 1].1]);
+            i += 2;
+        } else if st == 1 && i + 1 < items.len() && items[i + 1].0 == 0 {
+            out.programs.push(vec![items[i + 1].1, h]);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Firehawk `ARC\0` blocks (`.wipac`, `.wiefxa`): each control names its code by the sum of the two words after it,
+/// rounded up to 8 (`rel`), when that is 0xe0..=0x2000.
+fn xc3_firehawk(buf: &[u8], out: &mut Found, mut tracked: Option<&mut HashSet<usize>>) {
+    let mut items = Vec::new();
+    let mut j = 0;
+    while let Some(pos) = find_from(buf, &CONTROL_MAGIC, j) {
+        j = pos + 4;
+        if tracked.as_deref().is_some_and(|c| c.contains(&pos)) || pos.checked_add(0xe0).is_none_or(|e| e > buf.len()) {
+            continue;
+        }
+        if u32_of(buf, pos + 4) != Some(CONTROL_ID) {
+            continue;
+        }
+        let cs = u32_of(buf, pos + 0x44).unwrap_or(0) as usize;
+        let f0 = u32_of(buf, pos + 0xd8).unwrap_or(0) as usize;
+        let f1 = u32_of(buf, pos + 0xdc).unwrap_or(0) as usize;
+        let Some(rel) = f0.checked_add(f1).and_then(|v| v.checked_add(7)).map(|v| v & !7) else { continue };
+        if !(0xe0..=0x2000).contains(&rel) || cs == 0 {
+            continue;
+        }
+        let Some(kpos) = pos.checked_add(rel) else { continue };
+        if kpos.checked_add(cs).is_none_or(|e| e > buf.len()) {
+            continue;
+        }
+        if let Some((st, id)) = xc3_stage(buf, pos, kpos, cs, out) {
+            items.push((st, id));
+        }
+        if let Some(c) = tracked.as_deref_mut() {
+            c.insert(pos);
+        }
+    }
+    if !items.is_empty() {
+        xc3_pair(&items, out);
+    }
+}
+
+/// One HCPS (SPCH) container at `j`: its SLCT table gives each group's control and code sections; controls step by
+/// 0xd8, code areas by 0x100 from the end of each control's own size.
+fn xc3_hcps_at(data: &[u8], j: usize, out: &mut Found, covered: &mut HashSet<usize>) {
+    if j.checked_add(0x38).is_none_or(|e| e > data.len()) {
+        return;
+    }
+    let mut h = [0u32; 12];
+    for (k, v) in h.iter_mut().enumerate() {
+        *v = u32_of(data, j + 4 * k).unwrap_or(0);
+    }
+    let (slct_tbl, slct_cnt, slct_sec, slct_sz) = (h[2] as usize, h[3] as usize, h[6] as usize, h[7] as usize);
+    let (code_sec, code_sz, ctrl_sec, ctrl_sz) = (h[8] as usize, h[9] as usize, h[10] as usize, h[11] as usize);
+    let fits =
+        |off: usize, sz: usize| j.checked_add(off).and_then(|x| x.checked_add(sz)).is_some_and(|e| e <= data.len());
+    let table_fits = slct_cnt
+        .checked_mul(8)
+        .and_then(|n| j.checked_add(slct_tbl)?.checked_add(n))
+        .is_some_and(|e| e <= data.len());
+    if !(slct_cnt > 0
+        && slct_cnt < 100000
+        && table_fits
+        && fits(slct_sec, slct_sz)
+        && fits(ctrl_sec, ctrl_sz)
+        && fits(code_sec, code_sz)
+        && slct_sz > 0
+        && ctrl_sz > 0
+        && code_sz > 0)
+    {
+        return;
+    }
+    for i in 0..slct_cnt {
+        let Some(so) = u32_at(data, j + slct_tbl + i * 8).ok().map(|v| v as usize) else { continue };
+        let Some(sp) = j.checked_add(slct_sec).and_then(|x| x.checked_add(so)) else { continue };
+        if sp.checked_add(0x38).is_none_or(|e| e > data.len()) || !data[sp..].starts_with(b"SLCT") {
+            continue;
+        }
+        let (Some(s_ctrl_off), Some(s_ctrl_sz), Some(s_code_off), Some(s_code_sz)) = (
+            u32_of(data, sp + 0x28).map(|v| v as usize),
+            u32_of(data, sp + 0x2c).map(|v| v as usize),
+            u32_of(data, sp + 0x30).map(|v| v as usize),
+            u32_of(data, sp + 0x34).map(|v| v as usize),
+        ) else {
+            continue;
+        };
+        let (Some(mut cpos), Some(mut kpos)) = (
+            j.checked_add(ctrl_sec).and_then(|x| x.checked_add(s_ctrl_off)),
+            j.checked_add(code_sec).and_then(|x| x.checked_add(s_code_off)),
+        ) else {
+            continue;
+        };
+        let (Some(cend), Some(kend)) = (cpos.checked_add(s_ctrl_sz), kpos.checked_add(s_code_sz)) else { continue };
+        if cend > data.len() || kend > data.len() {
+            continue;
+        }
+        let mut items = Vec::new();
+        while cpos.checked_add(0xd8).is_some_and(|e| e <= cend) {
+            if data[cpos..cpos + 4] != CONTROL_MAGIC || u32_of(data, cpos + 4) != Some(CONTROL_ID) {
+                break;
+            }
+            let Some(cs) = u32_of(data, cpos + 0x44).map(|v| v as usize) else { break };
+            if cs == 0 || kpos.checked_add(cs).is_none_or(|e| e > kend) {
+                break;
+            }
+            if let Some((st, id)) = xc3_stage(data, cpos, kpos, cs, out) {
+                items.push((st, id));
+            }
+            covered.insert(cpos);
+            cpos += 0xd8;
+            match kpos.checked_add((cs + 0xff) & !0xff) {
+                Some(v) => kpos = v,
+                None => break,
+            }
+        }
+        if !items.is_empty() {
+            xc3_pair(&items, out);
+        }
+    }
+}
+
+/// The xbc1 header at the start of `buf`: kind (1 zlib or 3 zstd), unpacked bytes, stored bytes.
+fn xbc1_header(buf: &[u8]) -> Option<(u32, usize, usize)> {
+    if buf.len() < 16 || !buf.starts_with(b"xbc1") {
+        return None;
+    }
+    let kind = u32_of(buf, 4)?;
+    if kind != 1 && kind != 3 {
+        return None;
+    }
+    let unc = u32_of(buf, 8)? as usize;
+    let comp = u32_of(buf, 12)? as usize;
+    if unc == 0 || comp == 0 || unc > XC3_MAX_UNPACKED || comp > XC3_MAX_UNPACKED {
+        return None;
+    }
+    Some((kind, unc, comp))
+}
+
+/// A zlib stream unpacked, refusing one that would grow past `limit`.
+fn inflate_zlib(payload: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    ZlibDecoder::new(payload).take(limit as u64 + 1).read_to_end(&mut out).ok()?;
+    (out.len() <= limit).then_some(out)
+}
+
+/// One xbc1 payload (kind 1 zlib or 3 zstd), unpacked to exactly `unc` bytes.
+fn inflate_xbc1(payload: &[u8], kind: u32, unc: usize, decoder: &mut Decoder) -> Option<Vec<u8>> {
+    let out = match kind {
+        1 => inflate_zlib(payload, unc)?,
+        3 => decoder.decompress(payload, "an xbc1 stream").ok()?,
+        _ => return None,
+    };
+    (out.len() == unc).then_some(out)
+}
+
+/// XC3's embedded shader records in `data`: HCPS/SLCT containers, Firehawk `ARC\0` blocks and their nested `cmp\0`
+/// streams, contiguous control runs, and NDSR opcode streams.
+fn xc3_programs(data: &[u8], out: &mut Found, decoder: &mut Decoder) {
+    let mut covered: HashSet<usize> = HashSet::new();
+    // 1. HCPS (SPCH) containers.
+    let mut j = 0;
+    while let Some(pos) = find_from(data, b"HCPS", j) {
+        j = pos + 4;
+        xc3_hcps_at(data, pos, out, &mut covered);
+    }
+    // 2. Firehawk ARC\0 records and nested cmp\0zlib/zstd streams.
+    if data.starts_with(b"ARC\0") {
+        if find_from(data, &CONTROL_MAGIC, 0).is_some() {
+            xc3_firehawk(data, out, Some(&mut covered));
+        }
+        let mut p = 0;
+        while let Some(pos) = find_from(data, b"cmp\0", p) {
+            p = pos + 4;
+            let Some(end16) = pos.checked_add(16) else { continue };
+            if end16 > data.len() {
+                continue;
+            }
+            let codec = &data[pos + 4..pos + 8];
+            if codec != &b"zlib"[..] && codec != &b"zstd"[..] {
+                continue;
+            }
+            let csz = u32_of(data, pos + 8).unwrap_or(0) as usize;
+            let usz = u32_of(data, pos + 12).unwrap_or(0) as usize;
+            if csz == 0 {
+                continue;
+            }
+            let Some(end) = end16.checked_add(csz) else { continue };
+            if end > data.len() {
+                continue;
+            }
+            let payload = &data[end16..end];
+            let sub = if codec == &b"zstd"[..] {
+                decoder
+                    .decompress(payload, "a cmp block")
+                    .ok()
+                    .filter(|d| d.len() <= XC3_MAX_UNPACKED && (usz == 0 || d.len() <= usz))
+            } else {
+                inflate_zlib(payload, XC3_MAX_UNPACKED)
+            };
+            let Some(sub) = sub else { continue };
+            if find_from(&sub, &CONTROL_MAGIC, 0).is_none() {
+                continue;
+            }
+            out.container += 1;
+            xc3_firehawk(&sub, out, None);
+        }
+    }
+    // 3. Remaining control blocks not handled by HCPS / Firehawk (contiguous runs, and NDSR).
+    let mut ctrls = Vec::new();
+    for pos in find_all(data, &CONTROL_MAGIC) {
+        if !covered.contains(&pos)
+            && pos.checked_add(0xd8).is_some_and(|e| e <= data.len())
+            && u32_of(data, pos + 4) == Some(CONTROL_ID)
+        {
+            ctrls.push(pos);
+        }
+    }
+    if ctrls.is_empty() {
+        return;
+    }
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    let mut cur = vec![ctrls[0]];
+    for &c in &ctrls[1..] {
+        if c == cur[cur.len() - 1] + 0xd8 {
+            cur.push(c);
+        } else {
+            runs.push(std::mem::take(&mut cur));
+            cur.push(c);
+        }
+    }
+    runs.push(cur);
+    for run in runs {
+        let Some(last) = run.last() else { continue };
+        let Some(pos) = last.checked_add(0xd8).and_then(|v| v.checked_add(0xfff)).map(|v| v & !0xfff) else { continue };
+        if pos >= data.len() {
+            continue;
+        }
+        let mut pos = pos;
+        let mut items = Vec::new();
+        for &c in &run {
+            let cs = u32_of(data, c + 0x44).unwrap_or(0) as usize;
+            if cs == 0 || pos.checked_add(cs).is_none_or(|e| e > data.len()) {
+                break;
+            }
+            if let Some((st, id)) = xc3_stage(data, c, pos, cs, out) {
+                items.push((st, id));
+            }
+            match pos.checked_add((cs + 0xff) & !0xff) {
+                Some(v) => pos = v,
+                None => break,
+            }
+        }
+        xc3_pair(&items, out);
+    }
+    if data.starts_with(b"NDSR") {
+        let lo = ctrls[0];
+        let hi = ctrls[ctrls.len() - 1] + 0xd8;
+        let mut items = Vec::new();
+        let mut k = 0;
+        while k + 16 < data.len() {
+            let ctrl = u32_of(data, k).unwrap_or(0) as usize;
+            let code_off = u32_of(data, k + 8).unwrap_or(0) as usize;
+            let field = u32_of(data, k + 12).unwrap_or(0);
+            let size = (field >> 4) as usize;
+            if lo <= ctrl
+                && ctrl < hi
+                && code_off > 0
+                && code_off < lo
+                && size > 0
+                && code_off.checked_add(size).is_some_and(|e| e <= data.len())
+            {
+                items.extend(xc3_stage(data, ctrl, code_off, size, out));
+            }
+            k += 4;
+        }
+        xc3_pair(&items, out);
+    }
+}
+
+/// The shaders of one inflated record and of any `xbc1` stream it holds (up to [`XC3_NEST`] deep).
+fn xc3_blob(data: &[u8], out: &mut Found, decoder: &mut Decoder, depth: usize) {
+    out.container += 1; // (each blob's offsets are its own)
+    xc3_programs(data, out, decoder);
+    if depth < XC3_NEST {
+        xc3_scan_bytes(data, out, decoder, depth + 1);
+    }
+}
+
+/// Each `xbc1` stream in `data`, inflated and read by [`xc3_blob`].
+fn xc3_scan_bytes(data: &[u8], out: &mut Found, decoder: &mut Decoder, depth: usize) {
+    let mut at = 0;
+    while at < data.len() {
+        let Some(p) = find_from(data, b"xbc1", at) else { break };
+        at = p + 4;
+        let Some((kind, unc, comp)) = data.get(p..).and_then(xbc1_header) else { continue };
+        let Some(payload_off) = p.checked_add(XBC1_HEADER) else { continue };
+        let Some(end) = payload_off.checked_add(comp) else { continue };
+        if end > data.len() {
+            continue;
+        }
+        let Some(blob) = inflate_xbc1(&data[payload_off..end], kind, unc, decoder) else { continue };
+        xc3_blob(&blob, out, decoder, depth);
+        at = end;
+    }
+}
+
+/// One XC3 `.ard` file: each `xbc1` stream found in it (a large one is read in ranges, never held whole), inflated and
+/// walked by [`xc3_blob`].
+fn ard_programs(romfs: &dyn Romfs, rel: &str, decoder: &mut Decoder) -> FileFound {
+    let name = rel.rsplit('/').next().unwrap_or_default().to_string();
+    let (mut found, mut skipped) = (Found::default(), Vec::new());
+    let size = match romfs.size(rel) {
+        Ok(s) => s,
+        Err(e) => return (found, vec![format!("{name} skipped: {e}")]),
+    };
+    if size <= XC3_WHOLE {
+        match romfs.read(rel) {
+            Ok(data) => xc3_scan_bytes(&data, &mut found, decoder, 0),
+            Err(e) => skipped.push(format!("{name} skipped: {e}")),
+        }
+        return (found, skipped);
+    }
+    let mut off = 0u64;
+    while off < size {
+        let want = usize::try_from(size - off).unwrap_or(usize::MAX).min(XC3_CHUNK + 3);
+        let chunk = match romfs.read_range(rel, off, want) {
+            Ok(c) => c,
+            Err(e) => {
+                skipped.push(format!("{name} skipped at {off}: {e}"));
+                break;
+            }
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        let limit = chunk.len();
+        let mut at = 0;
+        while let Some(p) = find_from(&chunk[..limit], b"xbc1", at) {
+            if p >= XC3_CHUNK {
+                break;
+            }
+            at = p + 4;
+            let file_at = off + p as u64;
+            let parsed = if p + 16 <= chunk.len() {
+                xbc1_header(&chunk[p..p + 16])
+            } else {
+                match romfs.read_range(rel, file_at, 16) {
+                    Ok(h) => xbc1_header(&h),
+                    Err(_) => None,
+                }
+            };
+            let Some((kind, unc, comp)) = parsed else { continue };
+            let Some(end) = file_at.checked_add(XBC1_HEADER as u64).and_then(|x| x.checked_add(comp as u64)) else {
+                continue;
+            };
+            if end > size {
+                continue;
+            }
+            let payload = match romfs.read_range(rel, file_at + XBC1_HEADER as u64, comp) {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            if payload.len() != comp {
+                continue;
+            }
+            let Some(blob) = inflate_xbc1(&payload, kind, unc, decoder) else { continue };
+            xc3_blob(&blob, &mut found, decoder, 0);
+        }
+        off += XC3_CHUNK as u64;
+    }
+    (found, skipped)
+}
+
 /// One container's programs, all of them or none (a container this cannot read is skipped whole): into `out`, its
 /// place there given back when it is skipped.
 fn programs_in(data: &[u8], out: &mut Found) -> Got<()> {
@@ -410,7 +1032,8 @@ fn blobs(
 }
 
 /// The files the census reads, in its order: each folder of [`FOLDERS`] walked by name, a folder's files before its
-/// folders, its `.zs`, `.bfsha`, `.sarc` and `.pck` files.
+/// folders, its `.zs`, `.bfsha`, `.sarc` and `.pck` files; then XC3's `.ard` archives and its root `ndsr.pck` (the
+/// `__aoc/` copies are the same archives again).
 pub fn archives(romfs: &dyn Romfs) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for folder in FOLDERS {
@@ -423,7 +1046,28 @@ pub fn archives(romfs: &dyn Romfs) -> Result<Vec<String>> {
             })
             .collect();
         files.sort_by(|a, b| walk_order(a, b));
-        out.extend(files);
+        for f in files {
+            if !out.contains(&f) {
+                out.push(f);
+            }
+        }
+    }
+    let mut xc3: Vec<String> = romfs
+        .files()?
+        .into_iter()
+        .filter(|f| {
+            if f.starts_with("__aoc/") {
+                return false;
+            }
+            let n = f.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
+            n.ends_with(".ard") || n == "ndsr.pck"
+        })
+        .collect();
+    xc3.sort();
+    for f in xc3 {
+        if !out.contains(&f) {
+            out.push(f);
+        }
     }
     Ok(out)
 }
@@ -448,6 +1092,8 @@ pub struct Census {
     pub stages: Vec<(u64, u16, Vec<u8>, Vec<u8>)>,
     /// The programs, each once: their stages' indices, sorted.
     pub programs: Vec<Vec<u32>>,
+    /// The programs added from an external XC3 pipeline key list, when one was given (0 otherwise).
+    pub seed_programs: usize,
     /// The files and containers skipped, each with why.
     pub skipped: Vec<String>,
 }
@@ -482,6 +1128,9 @@ type FileFound = (Found, Vec<String>);
 /// One file's programs (and what was skipped), in its containers' order.
 fn file_programs(romfs: &dyn Romfs, rel: &str, decoder: &mut Decoder) -> FileFound {
     let name = rel.rsplit('/').next().unwrap_or_default().to_string();
+    if name.to_ascii_lowercase().ends_with(".ard") {
+        return ard_programs(romfs, rel, decoder);
+    }
     let (mut found, mut skipped) = (Found::default(), Vec::new());
     let data = match romfs.read(rel) {
         Ok(d) => d,
@@ -508,9 +1157,38 @@ fn file_programs(romfs: &dyn Romfs, rel: &str, decoder: &mut Decoder) -> FileFou
     (found, skipped)
 }
 
+/// One stage in the list: its key is the hash of the 0xd8 control bytes and the code area they size (the runtime
+/// keys a stage by the code's FNV instead, from the same bytes), shared with any stage whose bytes match.
+fn add_stage(out: &mut Census, index: &mut HashMap<u64, u32>, (stage, mut control, mut code): Stage) -> u32 {
+    let end = u32::from_le_bytes(control[0x44..0x48].try_into().expect("a control section")) as usize;
+    control.truncate(0xd8);
+    if end <= code.len() {
+        code.truncate(end);
+    }
+    let mut h = sha1_smol::Sha1::new();
+    h.update(&control);
+    h.update(&code);
+    let key = u64::from_le_bytes(h.digest().bytes()[..8].try_into().expect("8 bytes"));
+    *index.entry(key).or_insert_with(|| {
+        out.stages.push((key, stage, control, code));
+        (out.stages.len() - 1) as u32
+    })
+}
+
 /// The census of `romfs`, its files read by `jobs` workers (the list is the same for any number).
 pub fn census(romfs: &dyn Romfs, jobs: usize, progress: &(dyn Fn(f64) + Sync)) -> Result<Census> {
-    let dicts = Dictionaries::load(romfs)?;
+    census_with_seed(romfs, jobs, progress, None)
+}
+
+/// The census of `romfs`, then the programs an external XC3 `NXPKEYS2` pipeline key list names that the archive walk
+/// did not pair (see `add_pipeline_seed`).
+pub fn census_with_seed(
+    romfs: &dyn Romfs,
+    jobs: usize,
+    progress: &(dyn Fn(f64) + Sync),
+    seed: Option<&[u8]>,
+) -> Result<Census> {
+    let dicts = if romfs.has(DICTIONARY_PACK) { Dictionaries::load(romfs)? } else { Dictionaries::none() };
     let paths = archives(romfs)?;
     let results: Vec<Mutex<Option<FileFound>>> = paths.iter().map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
@@ -535,7 +1213,8 @@ pub fn census(romfs: &dyn Romfs, jobs: usize, progress: &(dyn Fn(f64) + Sync)) -
     for slot in results {
         let (found, skipped) = slot.into_inner().unwrap_or_else(|p| p.into_inner()).unwrap_or_default();
         out.skipped.extend(skipped);
-        // (each of the file's stages hashed once, the first time a program names it: the list's order as before)
+        // (each of the file's stages hashed once, the first time a program names it: the list's order as before;
+        // then the stages no program names: XC3's standalone stages, which the seed's index still finds)
         let mut global: Vec<Option<u32>> = vec![None; found.stages.len()];
         let mut stages: Vec<Option<Stage>> = found.stages.into_iter().map(Some).collect();
         for local in found.programs {
@@ -546,21 +1225,7 @@ pub fn census(romfs: &dyn Romfs, jobs: usize, progress: &(dyn Fn(f64) + Sync)) -
                     ids.push(id);
                     continue;
                 }
-                let (stage, mut control, mut code) = stages[l].take().expect("a stage named once");
-                // (what the back end reads of a stage: the 0xd8 control bytes and the code area they size)
-                let end = u32::from_le_bytes(control[0x44..0x48].try_into().expect("a control section")) as usize;
-                control.truncate(0xd8);
-                if end <= code.len() {
-                    code.truncate(end);
-                }
-                let mut h = sha1_smol::Sha1::new();
-                h.update(&control);
-                h.update(&code);
-                let key = u64::from_le_bytes(h.digest().bytes()[..8].try_into().expect("8 bytes"));
-                let id = *index.entry(key).or_insert_with(|| {
-                    out.stages.push((key, stage, control, code));
-                    (out.stages.len() - 1) as u32
-                });
+                let id = add_stage(&mut out, &mut index, stages[l].take().expect("a stage named once"));
                 global[l] = Some(id);
                 ids.push(id);
             }
@@ -569,6 +1234,24 @@ pub fn census(romfs: &dyn Romfs, jobs: usize, progress: &(dyn Fn(f64) + Sync)) -
             if seen.insert(ids.clone()) {
                 out.programs.push(ids);
             }
+        }
+        for s in stages.into_iter().flatten() {
+            add_stage(&mut out, &mut index, s);
+        }
+    }
+    // (a compute stage is a program by itself, even when no container paired it)
+    let computes: Vec<u32> =
+        out.stages.iter().enumerate().filter(|(_, s)| (s.1 & 7) == 5).map(|(i, _)| i as u32).collect();
+    for id in computes {
+        let ids = vec![id];
+        if seen.insert(ids.clone()) {
+            out.programs.push(ids);
+        }
+    }
+    if let Some(seed) = seed {
+        match add_pipeline_seed(seed, &mut out, &mut seen) {
+            Ok(n) => out.seed_programs = n,
+            Err(why) => out.skipped.push(format!("pipeline key list skipped: {why}")),
         }
     }
     Ok(out)
@@ -738,6 +1421,169 @@ mod tests {
         let mut v = vec!["Lib/a/x.zs", "Lib/b.zs", "Lib/a.zs", "Lib/c/d/e.zs", "Lib/c/a.zs"];
         v.sort_by(|a, b| walk_order(a, b));
         assert_eq!(v, ["Lib/a.zs", "Lib/b.zs", "Lib/a/x.zs", "Lib/c/a.zs", "Lib/c/d/e.zs"]);
+    }
+
+    fn xc3_control(stage: u16, end: u32) -> Vec<u8> {
+        let mut c = control(stage, end);
+        c[4..8].copy_from_slice(&CONTROL_ID.to_le_bytes());
+        c[0x38..0x3c].copy_from_slice(&end.to_le_bytes());
+        c
+    }
+
+    /// An HCPS container of one SLCT group: a vertex stage and a fragment stage, their code at 0x100 steps.
+    fn xc3_hcps() -> Vec<u8> {
+        let (slct_tbl, slct_sec, ctrl_sec, code_sec) = (0x38usize, 0x40usize, 0x80usize, 0x230usize);
+        let (ctrl_sz, code_sz) = (2 * 0xd8usize, 0x200usize);
+        let mut d = vec![0u8; code_sec + code_sz];
+        d[..4].copy_from_slice(b"HCPS");
+        for (k, v) in [
+            (2usize, slct_tbl as u32),
+            (3, 1),
+            (6, slct_sec as u32),
+            (7, 0x38),
+            (8, code_sec as u32),
+            (9, code_sz as u32),
+            (10, ctrl_sec as u32),
+            (11, ctrl_sz as u32),
+        ] {
+            d[4 * k..4 * k + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        d[slct_tbl..slct_tbl + 4].copy_from_slice(&0u32.to_le_bytes());
+        d[slct_sec..slct_sec + 4].copy_from_slice(b"SLCT");
+        for (k, v) in [(0x28usize, 0), (0x2c, ctrl_sz as u32), (0x30, 0), (0x34, code_sz as u32)] {
+            d[slct_sec + k..slct_sec + k + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        d[ctrl_sec..ctrl_sec + 0xd8].copy_from_slice(&xc3_control(0, 4));
+        d[ctrl_sec + 0xd8..ctrl_sec + 2 * 0xd8].copy_from_slice(&xc3_control(1, 4));
+        d[code_sec..code_sec + 4].copy_from_slice(b"vvvv");
+        d[code_sec + 0x100..code_sec + 0x104].copy_from_slice(b"ffff");
+        d
+    }
+
+    #[test]
+    fn an_hcps_container_pairs_its_vertex_and_fragment_stages() {
+        let mut f = Found::default();
+        let mut decoder = Decoder::plain();
+        xc3_programs(&xc3_hcps(), &mut f, &mut decoder);
+        assert_eq!(f.stages.len(), 2);
+        assert_eq!(f.programs, vec![vec![0, 1]]);
+        assert_eq!(f.stages[0].0, 0);
+        assert_eq!(f.stages[0].2, b"vvvv");
+        assert_eq!(f.stages[1].0, 1);
+        assert_eq!(f.stages[1].2, b"ffff");
+    }
+
+    #[test]
+    fn an_xbc1_stream_inflates_to_its_xc3_record() {
+        use std::io::Write;
+        let record = xc3_hcps();
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&record).unwrap();
+        let packed = enc.finish().unwrap();
+        let mut d = Vec::new();
+        d.extend_from_slice(b"xbc1");
+        d.extend_from_slice(&1u32.to_le_bytes());
+        d.extend_from_slice(&(record.len() as u32).to_le_bytes());
+        d.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+        d.extend_from_slice(&0u32.to_le_bytes());
+        d.resize(XBC1_HEADER, 0);
+        d.extend_from_slice(&packed);
+        let mut f = Found::default();
+        let mut decoder = Decoder::plain();
+        xc3_scan_bytes(&d, &mut f, &mut decoder, 0);
+        assert_eq!(f.stages.len(), 2);
+        assert_eq!(f.programs, vec![vec![0, 1]]);
+    }
+
+    #[test]
+    fn the_census_reads_xc3_ard_archives_once_and_not_their_aoc_copies() {
+        let romfs = crate::romfs::tests::Memory::default()
+            .with("bf3.ard", vec![0; 0])
+            .with("dlc01/bf3_dlc01.ard", vec![0; 0])
+            .with("__aoc/9/bf3.ard", vec![0; 0]);
+        assert_eq!(archives(&romfs).unwrap(), ["bf3.ard", "dlc01/bf3_dlc01.ard"]);
+    }
+
+    fn nxkeys(records: &[[u64; 3]]) -> Vec<u8> {
+        let mut d = XC3_KEYS_MAGIC.to_vec();
+        d.extend_from_slice(&0u32.to_le_bytes());
+        d.extend_from_slice(&0u32.to_le_bytes());
+        for r in records {
+            for v in r {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+            d.extend_from_slice(&0u64.to_le_bytes());
+        }
+        d.extend_from_slice(&[0xff; 7]); // (a torn last record is ignored)
+        d
+    }
+
+    fn x3prog(records: &[[u64; 3]]) -> Vec<u8> {
+        let mut d = XC3_TRIPLES_MAGIC.to_vec();
+        d.extend_from_slice(&(records.len() as u32).to_le_bytes());
+        d.extend_from_slice(&0u32.to_le_bytes());
+        for r in records {
+            for v in r {
+                d.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        d
+    }
+
+    #[test]
+    fn the_pipeline_key_seed_adds_programs_the_archives_left_unpaired() {
+        let stage = |kind: u16, code: &[u8]| (0u64, kind, Vec::new(), code.to_vec());
+        let stages = vec![
+            stage(0, b"vs-a"),
+            stage(1, b"fs-a"),
+            stage(1, b"fs-a"),
+            stage(0, b"vs-b"),
+            stage(1, b"fs-b"),
+            stage(2, b"gs-b"),
+        ];
+        let h = code_hash;
+        let records = [
+            [h(b"vs-a"), h(b"fs-a"), 0],
+            [h(b"vs-a"), h(b"fs-a"), 0],
+            [h(b"vs-b"), 0, 0],
+            [h(b"vs-b"), h(b"fs-b"), 0],
+            [h(b"vs-a"), h(b"fs-a"), h(b"gs-b")],
+            [0, h(b"fs-a"), 0],
+            [h(b"vs-a"), h(b"fs-none"), 0],
+        ];
+        for seed in [nxkeys(&records), x3prog(&records)] {
+            let mut out = Census { stages: stages.clone(), programs: vec![vec![3, 4]], ..Census::default() };
+            let mut seen: HashSet<Vec<u32>> = out.programs.iter().cloned().collect();
+            assert_eq!(add_pipeline_seed(&seed, &mut out, &mut seen), Ok(5));
+            assert_eq!(
+                out.programs,
+                vec![vec![3, 4], vec![0, 1], vec![0, 2], vec![3], vec![0, 1, 5], vec![0, 2, 5]]
+            );
+        }
+    }
+
+    #[test]
+    fn the_repositorys_xc3_program_seed_has_the_games_combinations() {
+        let packed = include_bytes!("../../../../assets/pipeline_states/xc3_program_seed.bin.xz");
+        let seed = crate::pipelines::unpack(packed, XC3_PROGRAM_SEED, Some(XC3_SEED_MAX)).unwrap();
+        let triples = pipeline_seed_triples(&seed).unwrap();
+        assert_eq!(triples.len(), 15_723);
+        assert!(triples.iter().all(|h| h[0] != 0));
+        assert_eq!(triples.iter().filter(|h| h[1] != 0).count(), 15_012);
+        assert_eq!(triples.iter().filter(|h| h[2] != 0).count(), 3_454);
+    }
+
+    #[test]
+    fn a_pipeline_key_list_that_is_not_one_is_refused() {
+        let mut out = Census::default();
+        let mut seen = HashSet::new();
+        assert!(add_pipeline_seed(b"NOPEKEYS", &mut out, &mut seen).is_err());
+        let mut d = nxkeys(&[[1, 2, 0]]);
+        d[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(add_pipeline_seed(&d, &mut out, &mut seen).is_err());
+        let mut d = x3prog(&[[1, 2, 0]]);
+        d.truncate(d.len() - 1);
+        assert!(add_pipeline_seed(&d, &mut out, &mut seen).is_err());
     }
 
     #[test]

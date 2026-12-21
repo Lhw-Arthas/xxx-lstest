@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <bit>
 #include <string_view>
 #include <vector>
 #include "common/common_types.h"
@@ -195,6 +196,46 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
             const u32 value = bits(index, 32, 8), components = bits(index, 74, 2) + 1;
             if (value != 255) for (u32 i = 0; i < components; ++i) read_register(value + i);
             read_register(bits(index, 64, 8));
+        } else if (opcode == 0x817 || opcode == 0xa17 || opcode == 0xc17 || opcode == 0x217) {
+            // IMNMX: register and immediate (0x817), constant buffer (0xa17), uniform register
+            // (0xc17) or register (0x217) operand; writes Rd. (XC3 geometry programs use it
+            // before the exit setup state is dead, as Lichii models the other ALU ops.)
+            read_sources(false);
+            write_register(bits(index, 16, 8));
+        } else if (opcode == 0x308 || opcode == 0xb08 || opcode == 0xd08) {
+            // MUFU: a register source (0x308), a constant buffer (0xb08) or a uniform register
+            // (0xd08); writes Rd.
+            if (opcode == 0x308) read_register(bits(index, 32, 8));
+            write_register(bits(index, 16, 8));
+        } else if (opcode == 0xb60 || opcode == 0xf60 || opcode == 0x361) {
+            // TEX: coordinates packed into Ra and Rb (or separate for 0x361), components selected
+            // by the mask; writes Rd and, when split, the second destination.
+            const u32 source_a = bits(index, 24, 8), source_b = bits(index, 32, 8);
+            const u32 mask = bits(index, 72, 4), dest = bits(index, 16, 8), second = bits(index, 64, 8);
+            const u32 dimension = bits(index, 61, 3), lod = bits(index, 87, 3);
+            const bool offsets = bits(index, 76, 1) != 0, depth_compare = bits(index, 78, 1) != 0;
+            constexpr u32 kCoordinates[8]{1, 2, 3, 3, 2, 3, 0, 4};
+            const u32 coordinates = dimension < 8 ? kCoordinates[dimension] : 0;
+            const bool has_lod = lod == 2 || lod == 3 || lod == 6 || lod == 7;
+            const u32 handle_slot = opcode == 0x361 ? 1 : 0;
+            const u32 count = coordinates + handle_slot + (has_lod ? 1 : 0) + (offsets ? 1 : 0) +
+                              (depth_compare ? 1 : 0);
+            const u32 in_a = opcode == 0x361 && !bits(index, 60, 1) ? coordinates
+                           : count <= 4 ? (count + 1) / 2 : coordinates;
+            if (source_a != 255)
+                for (u32 i = 0; i < in_a; ++i) read_register(source_a + i);
+            if (count > in_a && source_b != 255)
+                for (u32 i = 0; i < count - in_a; ++i) read_register(source_b + i);
+            const u32 components = std::popcount(mask & 0xf);
+            if (second == 255) {
+                if (dest != 255)
+                    for (u32 i = 0; i < components; ++i) write_register(dest + i);
+            } else {
+                for (u32 i = 0; i < components; ++i) {
+                    const u32 target = i < 2 ? (dest == 255 ? 255U : dest + i) : second + (i - 2);
+                    if (target != 255) write_register(target);
+                }
+            }
         } else if (family == 0x00c && form != 0 && !bits(index, 72, 1)) {
             read_sources(false);
             read_predicate(bits(index, 87, 3));

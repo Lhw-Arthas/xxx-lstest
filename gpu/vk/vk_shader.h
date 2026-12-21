@@ -208,9 +208,9 @@ std::vector<Program::Answer> answers_here(const Program& p, std::vector<Program:
 uint64_t answers_hash_of(const std::vector<Program::Answer>& answers);   // (a variant's: Program::variant)
 uint64_t portable_variant(const Program& p);
 const Program* program_find_portable(uint64_t key, uint64_t variant);
-/// (longshot) The pipeline state list (vk_draw.cpp): a program by its stages' code keys (graphics: vertex, fragment; mesh: mesh,
-/// fragment, task) and the vertex inputs and colour output types it was drawn with, from the seed (seed_open first): translated
-/// and kept unless kept already (null then, or when it does not translate). *key_out: its key, 0 when a stage is not in the seed
+/// (longshot) The pipeline state list (vk_draw.cpp): a program by its stages' code keys (graphics: vertex, fragment, geometry;
+/// mesh: mesh, fragment, task) and the vertex inputs and colour output types it was drawn with, from the seed (seed_open first):
+/// translated and kept unless kept already (null then, or when it does not translate). *key_out: its key, 0 when a stage is not in the seed
 std::unique_ptr<Program> seed_program_of(const uint64_t code[3], bool mesh, const uint32_t attributes[16], const uint8_t color_types[8],
                                          uint64_t* key_out);
 /// (longshot) The same for a program variant made by other textures' answers: translated with the answers given in the order asked

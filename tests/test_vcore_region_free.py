@@ -204,7 +204,8 @@ def main():
     args = parser.parse_args()
     src = args.source.read_text(encoding="utf-8")
     guards = "\n".join(block(src, key) for key in ("int hos_output_page_change_begin(", "void hos_output_page_change_end("))
-    allocator = "\n".join(block(src, key) for key in ("static uint64_t region_alloc(", "uint64_t hos_region_alloc("))
+    allocator = "\n".join(block(src, key) for key in ("static int pages_commit_all(void)", "static uint64_t region_alloc(",
+                                                   "uint64_t hos_region_alloc("))
     fixture = (HARNESS.replace("@PAGE_GUARD@", guards).replace("@ALLOC@", allocator)
                .replace("@FREE@", block(src, "void hos_region_free(uint64_t addr) {")))
     compiler = shutil.which(args.cxx)

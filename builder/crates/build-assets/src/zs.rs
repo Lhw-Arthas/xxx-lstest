@@ -34,6 +34,11 @@ pub struct Dictionaries {
 }
 
 impl Dictionaries {
+    /// No dictionaries (a game whose romfs has no pack: XC3 stores its files in `.ard` archives).
+    pub fn none() -> Dictionaries {
+        Dictionaries { files: Vec::new() }
+    }
+
     /// The dictionaries of `romfs`'s pack.
     pub fn load(romfs: &dyn Romfs) -> Result<Dictionaries> {
         Dictionaries::from_pack(&romfs.read(DICTIONARY_PACK)?)

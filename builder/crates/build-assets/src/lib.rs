@@ -39,7 +39,20 @@ use romfs::Romfs;
 use std::path::{Path, PathBuf};
 
 /// The recipe of the shader list ([`cache`]).
-const CENSUS_RECIPE: &str = "census 1";
+const CENSUS_RECIPE: &str = "census 4";
+
+/// The XC3 program pairing seed to take program combinations from: [`census::XC3_PIPELINE_SEED_ENV`]'s path when it
+/// is set and exists (a developer override), else the repository's [`census::XC3_PROGRAM_SEED`].
+fn xc3_pipeline_seed_path(root: &Path) -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os(census::XC3_PIPELINE_SEED_ENV) {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let repo = root.join(census::XC3_PROGRAM_SEED);
+    repo.is_file().then_some(repo)
+}
 
 /// What the finish stage works with.
 pub struct Finish<'a> {
@@ -84,11 +97,20 @@ impl<'a> Finish<'a> {
 
     /// The shader list (`longshot_shaders.bin`), made again only when the files it reads changed.
     pub fn shader_list(&self, r: &Reporter) -> Result<()> {
+        let seed_path = xc3_pipeline_seed_path(&self.root);
         let mut key = Key::new();
         key.text("recipe", CENSUS_RECIPE);
-        self.cache.key_romfs(&mut key, self.romfs, zs::DICTIONARY_PACK)?;
+        if self.romfs.has(zs::DICTIONARY_PACK) {
+            self.cache.key_romfs(&mut key, self.romfs, zs::DICTIONARY_PACK)?;
+        } else {
+            key.text(zs::DICTIONARY_PACK, "(none)");
+        }
         for rel in census::archives(self.romfs)? {
             self.cache.key_romfs(&mut key, self.romfs, &rel)?;
+        }
+        match &seed_path {
+            Some(path) => self.cache.key_maybe_file(&mut key, "xc3_program_seed", path)?,
+            None => key.text("xc3_program_seed", "(none)"),
         }
         let out = self.game.join(census::FILE);
         if self.cache.fresh("census", &key) {
@@ -96,13 +118,29 @@ impl<'a> Finish<'a> {
             return Ok(());
         }
         self.cache.forget("census")?;
-        let c = census::census(self.romfs, self.jobs, &|_| {})?;
+        let seed = seed_path.as_ref().and_then(|path| {
+            match pipelines::load(path, Some(census::XC3_SEED_MAX)) {
+                Ok(bytes) => Some(bytes),
+                Err(e) => {
+                    r.log(format!("the XC3 program seed {} skipped: {e}", path.display()));
+                    None
+                }
+            }
+        });
+        let c = census::census_with_seed(self.romfs, self.jobs, &|_| {}, seed.as_deref())?;
         for s in &c.skipped {
             r.log(format!("shader list: {s}"));
         }
         fsx::write_atomic(&out, &c.bytes())?;
         self.cache.record("census", &key, std::slice::from_ref(&out))?;
         r.log(format!("the shader list: {} programs from {} stages", c.programs.len(), c.stages.len()));
+        if c.seed_programs > 0 && let Some(path) = &seed_path {
+            r.log(format!(
+                "the shader list: {} programs from the XC3 program seed {}",
+                c.seed_programs,
+                path.display()
+            ));
+        }
         Ok(())
     }
 

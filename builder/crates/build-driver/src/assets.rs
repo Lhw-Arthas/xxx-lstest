@@ -52,6 +52,15 @@ impl Romfs for Indexed {
         self.index.read(rel)
     }
 
+    fn size(&self, rel: &str) -> Result<u64> {
+        let e = self.index.find(rel).ok_or_else(|| Error::format("romfs", format!("no file {rel}")))?;
+        Ok(e.size)
+    }
+
+    fn read_range(&self, rel: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.index.read_range(rel, offset, len)
+    }
+
     fn fingerprint(&self, rel: &str) -> Result<String> {
         let e = self.index.find(rel).ok_or_else(|| Error::format("romfs", format!("no file {rel}")))?;
         Ok(format!("{} {} {} {} {}", self.identity, e.offset, e.size, e.stored, e.codec))

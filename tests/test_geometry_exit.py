@@ -102,18 +102,30 @@ int main() {
     }
 
     {
-        auto tex=code;
-        tex[5]=Instruction{{0x00217b60,0x30800801,0x009e01ff,0x00014200}};
-        const auto lowered=lower(tex,true);
-        CHECK(!lowered);
-        CHECK(lowered.error=="native instruction before exit setup state is dead");
-    }
-    {
-        auto mufu=code;
-        mufu[5]=ins(0x00007308,26,0x800);
-        CHECK(!lower(mufu,true));
-        mufu[5]=ins(0x00057308,3,0x800);
-        CHECK(!lower(mufu,true));
+        // XC3 geometry programs run TEX, MUFU and IMNMX in the exit envelope body after the setup
+        // registers they no longer need are overwritten (the body follows program c6eebc4a4d2b6351).
+        const auto with_candidate = [&](Instruction candidate) {
+            return std::vector<Instruction>{
+                ins(0x734e), ins(0x37802, 11*16, 0x00000f00), ins(0x7210, 3, 0x07f1e0ff),
+                ins(0x01017210, 255, 0x007fe4ff), ins(0x7357),
+                ins(0x00007919, 0, 0x00001d00),
+                ins(0x00017816, 0x7772, 0x000000ff),
+                ins(0x0100720c, 0x000000ff, 0x03f03070),
+                candidate,
+                ins(0x00037a02, 0x00c00000, 0x00000f00),
+                exit,
+                ins(0x00ff7324, 255, 0),
+                ins(0x7957),
+                exit,
+            };
+        };
+        CHECK(lower(with_candidate(Instruction{{0x00217b60, 0x30800801, 0x009e01ff, 0x00014200}}), true));
+        CHECK(lower(with_candidate(Instruction{{0x000a7308, 0x0000000a, 0x00001400, 0x000fe200}}), true));
+        CHECK(lower(with_candidate(Instruction{{0x04017817, 0x00000002, 0x03800000, 0x002fc800}}), true));
+        // A body instruction that reads a still-live exit setup register is refused.
+        const auto refused = lower(with_candidate(Instruction{{0x03217b60, 0x30800801, 0x009e01ff, 0x00014200}}), true);
+        CHECK(!refused);
+        CHECK(refused.error == "native body reads exit setup state");
     }
     {
         auto conditional=code;

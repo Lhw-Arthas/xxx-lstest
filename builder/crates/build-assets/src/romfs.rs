@@ -15,6 +15,19 @@ pub trait Romfs: Sync {
     /// A file's bytes, by its path under the romfs.
     fn read(&self, rel: &str) -> Result<Vec<u8>>;
 
+    /// A file's size in bytes.
+    fn size(&self, rel: &str) -> Result<u64> {
+        Ok(self.read(rel)?.len() as u64)
+    }
+
+    /// At most `len` bytes of a file from `offset` (fewer at its end; empty for an offset past it).
+    fn read_range(&self, rel: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let data = self.read(rel)?;
+        let start = offset.min(data.len() as u64) as usize;
+        let end = start.saturating_add(len).min(data.len());
+        Ok(data[start..end].to_vec())
+    }
+
     /// What a cache key holds of a file: a string that changes whenever its contents do (a hash of them, or where
     /// they are in a .nup that never changes). Cheap: it is asked for every file an output is made from.
     fn fingerprint(&self, rel: &str) -> Result<String>;
@@ -72,6 +85,34 @@ impl Romfs for Folder {
         std::fs::read(&p).at(&p)
     }
 
+    fn size(&self, rel: &str) -> Result<u64> {
+        let p = self.path(rel);
+        Ok(std::fs::metadata(&p).at(&p)?.len())
+    }
+
+    fn read_range(&self, rel: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let p = self.path(rel);
+        let mut f = std::fs::File::open(&p).at(&p)?;
+        let size = f.metadata().at(&p)?.len();
+        if offset >= size || len == 0 {
+            return Ok(Vec::new());
+        }
+        let n = (size - offset).min(len as u64) as usize;
+        let mut data = vec![0u8; n];
+        f.seek(SeekFrom::Start(offset)).at(&p)?;
+        let mut got = 0;
+        while got < n {
+            let k = f.read(&mut data[got..]).at(&p)?;
+            if k == 0 {
+                break;
+            }
+            got += k;
+        }
+        data.truncate(got);
+        Ok(data)
+    }
+
     fn fingerprint(&self, rel: &str) -> Result<String> {
         crate::cache::sha1_file(&self.path(rel))
     }
@@ -103,6 +144,12 @@ pub(crate) mod tests {
         }
         fn read(&self, rel: &str) -> Result<Vec<u8>> {
             self.0.get(rel).cloned().ok_or_else(|| Error::format("romfs", format!("no file {rel}")))
+        }
+        fn size(&self, rel: &str) -> Result<u64> {
+            self.0
+                .get(rel)
+                .map(|d| d.len() as u64)
+                .ok_or_else(|| Error::format("romfs", format!("no file {rel}")))
         }
         fn fingerprint(&self, rel: &str) -> Result<String> {
             Ok(build_core::key::sha1_hex(&self.read(rel)?))

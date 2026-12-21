@@ -70,6 +70,9 @@ class SeedVariantCleanupTests(unittest.TestCase):
     def test_duplicate_destroys_only_temporary_modules(self):
         self.run_case('duplicate')
 
+    def test_geometry_stage_is_passed_to_key_and_translation(self):
+        self.run_case('geometry')
+
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)

@@ -140,6 +140,23 @@ void hos_output_boot_region(uint64_t *addr, uint64_t *size) {
     UNLOCK();
 }
 
+/* (longshot) Windows: pages handed out by AllocateAddressRegion and AllocateMemoryPages are left reserved and committed as
+   they are touched (mkw_glue.c commit_on_touch), as the heap is (SetMemoryHeapSize below). A title that maps most of the
+   console's memory before touching it (XC3 maps up to 9809 MB of pages with a 0 MB heap) had a commit charge near three
+   times its working set and reached the commit limit, whose texture retirement stuttered the game. The pages read zero
+   when first committed; a read or write by the guest or host faults into commit_on_touch, a host API given guest memory
+   commits its range (nn_fs.c), and a Vulkan pool import commits the pool's pages (vk_memory.cpp).
+   HOS_PAGES_COMMIT=1: all committed here, as before. Linux's window is MAP_NORESERVE already */
+static int pages_commit_all(void) {
+#if defined(_WIN32)
+    static int all = -1;
+    if (all < 0) all = env_on("HOS_PAGES_COMMIT");
+    return all;
+#else
+    return 1;
+#endif
+}
+
 static uint64_t region_alloc(uint64_t size, uint64_t align, int boot_output, int force_refusal) {
     if (align < 0x1000) align = 0x1000;
     size = (size + 0xFFF) & ~0xFFFULL;
@@ -224,7 +241,7 @@ static uint64_t region_alloc(uint64_t size, uint64_t align, int boot_output, int
     }
     UNLOCK();
     if (boot_output) return found;
-    if (found) hos_commit(found, size);
+    if (found && pages_commit_all()) hos_commit(found, size);
     if (!found) hos_fatal(NULL, "address space exhausted (%#llx bytes asked, heap %#llx)", (unsigned long long)size,
                           (unsigned long long)hos_heap_size);
     return found;
@@ -271,14 +288,11 @@ static void discard_pages(uint64_t addr, uint64_t size) {
 #if defined(_WIN32) && !defined(__EMSCRIPTEN__)
     extern int hos_large_pages;   /* (hos_main.c: large pages cannot be discarded) */
     if (hos_large_pages) return;
-    typedef DWORD(WINAPI * DiscardFn)(PVOID, SIZE_T);
-    static DiscardFn discard;
-    static int looked;
-    if (!looked) {
-        looked = 1;
-        discard = (DiscardFn)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "DiscardVirtualMemory");
-    }
-    if (!discard || discard(GP(lo), (SIZE_T)(hi - lo)) != ERROR_SUCCESS)
+    /* (longshot) MEM_DECOMMIT, not DiscardVirtualMemory: a region only touched in part is mostly reserved pages, and
+       DiscardVirtualMemory fails on such a mixed range (error 87) and keeps the commit charge of the pages it does
+       discard. VirtualFree decommits the committed pages of a mixed range, keeps the reservation and gives the commit
+       back; the pages read zero when next committed */
+    if (!VirtualFree(GP(lo), (SIZE_T)(hi - lo), MEM_DECOMMIT))
         VirtualAlloc(GP(lo), (SIZE_T)(hi - lo), MEM_RESET, PAGE_READWRITE);
 #elif !defined(__EMSCRIPTEN__)
     extern int hos_posix_guest_discard(void *p, size_t n);   /* (hos_main.c: MADV_REMOVE on the memfd window) */
@@ -546,8 +560,8 @@ HLE(_ZN2nn2os19AllocateMemoryPagesEmm) {
         /* (mkw-recomp) above 4 GB the used-page bitmap does not reach, and zeroing the whole range wiped live data
            when the game mapped pages over memory it already used (a heap's list lost its links). Horizon's rule
            instead: only newly mapped pages read as zero. A commit leaves committed pages as they are and gives fresh
-           ones zeroed; FreeMemoryPages decommits. */
-        hos_commit(a, n);
+           ones zeroed; FreeMemoryPages decommits. (longshot: Windows leaves them reserved until touched, pages_commit_all) */
+        if (pages_commit_all()) hos_commit(a, n);
     } else if (zero_all || end > (1ULL << 32) || end < a) {
         memset(GP(a), 0, n);
     } else {

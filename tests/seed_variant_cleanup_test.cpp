@@ -54,7 +54,11 @@ struct SeedStage { uint32_t stage = 0; };
 struct { std::unordered_map<uint64_t, uint32_t> index; std::vector<SeedStage> stages; } seed;
 Code stage_of_seed(const SeedStage&) { return {}; }
 uint64_t mesh_key(const Code*, const Code&, const Code*, const Code*, const uint8_t*) { return 71; }
-uint64_t graphics_key(const Code&, const Code*, const uint32_t*, const uint8_t*, const program_hooks::Curve*) { return 31; }
+bool key_gs_seen = false, translate_gs_seen = false;
+uint64_t graphics_key(const Code&, const Code*, const uint32_t*, const uint8_t*, const program_hooks::Curve*, const Code* gs) {
+    key_gs_seen = gs != nullptr;
+    return 31;
+}
 std::shared_ptr<const program_hooks::Curve> curve_for(const Code*) { return nullptr; }
 thread_local const std::vector<uint8_t>* questions_in = nullptr;
 thread_local size_t questions_at = 0;
@@ -80,8 +84,9 @@ void synthetic_translation(Program& p, const NvnState& s, unsigned modules) {
     p.failed = translation_fails;
     p.ready = true;
 }
-void translate_into(Program& p, const NvnState& s, const Code*, const Code*, const Code*, const uint8_t*) {
+void translate_into(Program& p, const NvnState& s, const Code*, const Code*, const Code*, const uint8_t*, bool, const Code* gs) {
     ++graphics_calls;
+    translate_gs_seen = gs != nullptr;
     synthetic_translation(p, s, 1);
 }
 void translate_mesh_into(Program& p, const NvnState& s, const Code*, const Code&, const Code*, const Code*, const uint8_t*) {
@@ -94,6 +99,7 @@ int main(int argc, char** argv) {
     CHECK(argc == 2);
     const std::string name = argv[1];
     const bool mesh = name == "mesh_failure";
+    const bool geometry = name == "geometry";
     translation_fails = name == "graphics_failure" || mesh || name == "null_failure";
     null_only = name == "null_failure";
     seed.index.emplace(42, 0);
@@ -101,8 +107,8 @@ int main(int argc, char** argv) {
     seed.index.emplace(43, 1);
     seed.stages.push_back({1});
     seed.index.emplace(44, 2);
-    seed.stages.push_back({6});
-    const uint64_t code[3] = {42, 43, mesh ? 44u : 0u};
+    seed.stages.push_back({mesh ? 6u : 2u});
+    const uint64_t code[3] = {42, 43, (mesh || geometry) ? 44u : 0u};
     uint32_t attributes[16] = {12};
     const uint8_t color_types[8]{};
     const std::vector<uint8_t> questions{4};
@@ -120,13 +126,17 @@ int main(int argc, char** argv) {
         CHECK(result == programs.at(31).front().get());
         CHECK(result->stages[0].module == 1 && created == 1 && releases == 0);
         CHECK(result->codes[0] == 42 && result->codes[1] == 43);
+        if (geometry) {
+            CHECK(key_gs_seen && translate_gs_seen);
+            CHECK(result->codes[2] == 44);
+        } else CHECK(!key_gs_seen && !translate_gs_seen);
         if (name == "duplicate") {
             const auto* duplicate = seed_variant_of(code, false, attributes, color_types, questions, answers);
             CHECK(duplicate == result && programs.at(31).size() == 1);
             CHECK(created == 2 && releases == 1);
             CHECK(destroyed.at(1) == 0 && destroyed.at(2) == 1);
             CHECK(questions_in == nullptr && answers_in == nullptr);
-        } else CHECK(name == "success");
+        } else CHECK(name == "success" || name == "geometry");
     }
     // The process owns the synthetic retained handles until exit; clearing the
     // cache must not supply the cleanup under test or hide premature destruction.

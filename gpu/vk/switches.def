@@ -164,6 +164,7 @@ SW(HOS_PAD_SPEAKER_LOW_LATENCY, kill, bool, "on: a 20 ms buffer that follows the
 SW(HOS_PAD_SPEAKER_TEST, diag, bool, "off", "=1 plays a short tone on the controller's speaker when it opens.")
 SW(HOS_PAD_SPEAKER_TV_DELAY, kill, bool, "on: a Controller sync below 0 holds the TV's copy of the Controller + TV sounds back", "=0 never holds the TV back.")
 SW(HOS_PAD_VOLUME_PIN, attempt, bool, "off: Windows' volume of a DualSense's own audio device is left as the player set it", "=1: on Windows, while a DualSense's voice coils play over its cable, its audio device is held at full volume and unmuted, then put back (a low volume there weakens the haptics; a game that ends without closing leaves it at full).")
+SW(HOS_PAGES_COMMIT, kill, bool, "Windows: address regions and mapped pages are reserved and committed as they are touched", "=1 commits every address region and AllocateMemoryPages range at once, as before.")
 SW(HOS_PAGES_LIMIT, attempt, bool, "off: mapped pages are only counted and logged", "=1 makes AllocateMemoryPages fail past the console's total memory, as on the console.")
 SW(HOS_PGO, diag, string, "unset: no counter dumps", "In an RX_PGO=gen build, <file>.reset clears and <file>.dump writes the profile counters; also turns the crash window off.")
 SW(HOS_PIN, attempt, string, "off: no affinity by thread name", "Sets host CPU affinity by thread name: <name part>=<hex mask>,... with * for the rest.")

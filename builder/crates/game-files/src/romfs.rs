@@ -552,6 +552,26 @@ impl Index {
         }
         Ok(out)
     }
+
+    /// `len` bytes of a file from `offset`, fewer at its end. A stored file is read in place; a zstd frame is
+    /// decoded whole and cut (its frames are small or rare; the census walks the big ones in ranges).
+    pub fn read_range(&self, rel: &str, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let e = self.find(rel).ok_or_else(|| Error::format("romfs", format!("no file {rel}")))?;
+        if e.codec == 0 {
+            if offset >= e.size || len == 0 {
+                return Ok(Vec::new());
+            }
+            let n = (e.size - offset).min(len as u64) as usize;
+            let mut data = vec![0u8; n];
+            let got = read_at(&self.file, &mut data, e.offset + offset).at(&self.nup)?;
+            data.truncate(got);
+            return Ok(data);
+        }
+        let data = self.read(rel)?;
+        let start = offset.min(data.len() as u64) as usize;
+        let end = start.saturating_add(len).min(data.len());
+        Ok(data[start..end].to_vec())
+    }
 }
 
 #[cfg(test)]

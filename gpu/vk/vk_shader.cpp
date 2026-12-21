@@ -2721,9 +2721,10 @@ std::unique_ptr<Program> seed_translate(const SeedStage* const by_stage[8], cons
     for (int k = 0; k < 8; k++)
         if (by_stage[k]) head[k].key = by_stage[k]->key, std::memcpy(head[k].sph, by_stage[k]->sph, sizeof head[k].sph);
     const Code* fs_head = by_stage[1] ? &head[1] : nullptr;
+    const Code* gs_head = by_stage[2] ? &head[2] : nullptr;
     const uint64_t key = by_stage[5] ? by_stage[5]->key
                          : by_stage[7] ? mesh_key(by_stage[6] ? &head[6] : nullptr, head[7], fs_head, nullptr, color_types)
-                                       : graphics_key(head[0], fs_head, attributes, color_types);
+                                       : graphics_key(head[0], fs_head, attributes, color_types, nullptr, gs_head);
     if (key_out) *key_out = key;
     bool have;
     {
@@ -2754,7 +2755,8 @@ std::unique_ptr<Program> seed_translate(const SeedStage* const by_stage[8], cons
         translate_into(*p, *blank, nullptr, nullptr, &code[5], color_types);
         seed_cs_control = nullptr;
     } else
-        translate_into(*p, *blank, &code[0], by_stage[1] ? &code[1] : nullptr, nullptr, color_types);
+        translate_into(*p, *blank, &code[0], by_stage[1] ? &code[1] : nullptr, nullptr, color_types, false,
+                       by_stage[2] ? &code[2] : nullptr);
     return p;
 }
 
@@ -2891,17 +2893,17 @@ SeedVariants seed_compute(size_t i, size_t cap, const std::function<void(Program
 }
 
 
-/// (longshot) a program of the pipeline state list (vk_draw.cpp): by its stages' code keys (graphics: vertex, fragment; mesh: mesh,
-/// fragment, task), as the seed holds them, and the vertex input and colour output types it was drawn with
+/// (longshot) a program of the pipeline state list (vk_draw.cpp): by its stages' code keys (graphics: vertex, fragment,
+/// geometry; mesh: mesh, fragment, task), as the seed holds them, and the vertex input and colour output types it was drawn with
 std::unique_ptr<Program> seed_program_of(const uint64_t code[3], bool mesh, const uint32_t attributes[16], const uint8_t color_types[8],
                                          uint64_t* key_out) {
     *key_out = 0;
     const SeedStage* by_stage[8]{};
-    const int want[3] = {mesh ? 7 : 0, 1, mesh ? 6 : -1};
+    const int want[3] = {mesh ? 7 : 0, 1, mesh ? 6 : 2};
     for (int k = 0; k < 3; k++) {
         if (!code[k]) continue;
         const auto it = seed.index.find(code[k]);
-        if (want[k] < 0 || it == seed.index.end()) return nullptr;
+        if (it == seed.index.end()) return nullptr;
         const SeedStage& st = seed.stages[it->second];
         if ((int)(st.stage & 7) != want[k]) return nullptr;
         by_stage[want[k]] = &st;
@@ -2914,11 +2916,11 @@ std::unique_ptr<Program> seed_program_of(const uint64_t code[3], bool mesh, cons
 static const Program* seed_variant_made(const uint64_t code[3], bool mesh, const uint32_t attributes[16], const uint8_t color_types[8],
                                         const std::vector<uint8_t>* questions, const std::vector<Program::Answer>* answers) {
     const SeedStage* by_stage[8]{};
-    const int want[3] = {mesh ? 7 : 0, 1, mesh ? 6 : -1};
+    const int want[3] = {mesh ? 7 : 0, 1, mesh ? 6 : 2};
     for (int k = 0; k < 3; k++) {
         if (!code[k]) continue;
         const auto it = seed.index.find(code[k]);
-        if (want[k] < 0 || it == seed.index.end()) return nullptr;
+        if (it == seed.index.end()) return nullptr;
         const SeedStage& st = seed.stages[it->second];
         if ((int)(st.stage & 7) != want[k]) return nullptr;
         by_stage[want[k]] = &st;
@@ -2931,13 +2933,14 @@ static const Program* seed_variant_made(const uint64_t code[3], bool mesh, const
             if (!code_of[k].ok) return nullptr;
         }
     const Code* fs = by_stage[1] ? &code_of[1] : nullptr;
+    const Code* gs = by_stage[2] ? &code_of[2] : nullptr;
     auto blank = std::make_unique<NvnState>();
     blank->nvattr = 16;
     std::memcpy(blank->vattr, attributes, sizeof blank->vattr);
     auto p = std::make_unique<Program>();
     if (!mesh) p->curve = curve_for(fs);
     p->key = mesh ? mesh_key(by_stage[6] ? &code_of[6] : nullptr, code_of[7], fs, nullptr, color_types)
-                  : graphics_key(code_of[0], fs, attributes, color_types, p->curve.get());
+                  : graphics_key(code_of[0], fs, attributes, color_types, p->curve.get(), gs);
     if (mesh && !dev.mesh_shader && !dev.mesh_fallback) return nullptr;
     p->fallback = mesh && dev.uses_mesh_fallback(by_stage[6] != nullptr);
     p->mesh = mesh && !p->fallback;
@@ -2945,7 +2948,7 @@ static const Program* seed_variant_made(const uint64_t code[3], bool mesh, const
     if (questions) questions_in = questions, questions_at = 0, answers_in = answers;
     struct Reset { ~Reset() { questions_in = nullptr, answers_in = nullptr; } } reset;
     if (mesh) translate_mesh_into(*p, *blank, by_stage[6] ? &code_of[6] : nullptr, code_of[7], nullptr, fs, color_types);
-    else translate_into(*p, *blank, &code_of[0], fs, nullptr, color_types);
+    else translate_into(*p, *blank, &code_of[0], fs, nullptr, color_types, false, gs);
     if (p->failed) {
         for (Stage& st : p->stages)
             if (st.module) vkDestroyShaderModule(dev.device, st.module, nullptr);
