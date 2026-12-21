@@ -145,6 +145,12 @@ static bool xc3_sdr_composite(VkCommandBuffer cmd, Texture* src, Texture* dst);
 static bool g_xc3_dlss_ever = false;   // (the game has evaluated its NVN2 DLSS: its own pipeline now draws the scene)
 static uint64_t g_xc3_dlss_frame = 0;  // (the frame of the last evaluation: the blit returns if they stop)
 static Texture* g_xc3_dlss_out_tex = nullptr;  // (#102, the last DLSS output: LONGSHOT_XC3_DLSS_OUT_BLIT draws it straight)
+static Texture* g_xc3_scene_tex = nullptr;     // (#349, the 17e6ee638a343aa9 draw's colour target)
+static uint64_t g_xc3_scene_frame = ~0ull;     // (the frame of the last scene capture)
+static uint64_t g_xc3_cand_frame = ~0ull;      // (the frame the scene-target candidates belong to)
+static int g_xc3_cand_n = 0;                   // (scene targets drawn into this frame, the main one has the most draws)
+static struct Xc3SceneCand { Texture* tex; uint32_t draws; } g_xc3_cand[16];
+static bool xc3_dlss_recent_now() { return g_xc3_dlss_ever && texture_frame_no() <= g_xc3_dlss_frame + 2; }
 // (EvilOOT, RX_VK_DRAW_STATS: the pointer table's regions, vk_bank.cpp)
 struct PointerEntry { uint64_t addr, size; };
 const PointerEntry* pointer_table(const NvnState& s, int stage);
@@ -12704,15 +12710,34 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     }
     ps.sampled_targets |= samples;
     ps.written |= writes;
-    static Texture* g_xc3_scene_tex = nullptr;
     static uint64_t g_xc3_blit_frame = ~0ull;
+    const uint64_t xc3_draw_frame = texture_frame_no();
     if (p.key == 0x17e6ee638a343aa9ull && at.n > 0 && at.color[0]) {
         g_xc3_scene_tex = at.color[0];
+        g_xc3_scene_frame = xc3_draw_frame;
     }
-    const bool xc3_dlss_recent = g_xc3_dlss_ever && texture_frame_no() <= g_xc3_dlss_frame + 2;
+    // (longshot) The scene target can differ between phases (field, real-time cutscene, loading). Track the B10G11R11
+    // targets drawn into this frame: the main scene target takes the most draws. 17e6's target stays the persistent hint
+    // if no draw this frame matched.
+    if (at.n > 0 && at.color[0]) {
+        Texture* const ct = at.color[0];
+        if (ct->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && ct->type == VK_IMAGE_TYPE_2D && ct->depth == 1 &&
+            ct->layers == 1 && ct->levels == 1 && ct->width >= 1280 && ct->height >= 720) {
+            if (g_xc3_cand_frame != xc3_draw_frame) g_xc3_cand_frame = xc3_draw_frame, g_xc3_cand_n = 0;
+            int slot = -1;
+            for (int i = 0; i < g_xc3_cand_n; i++)
+                if (g_xc3_cand[i].tex == ct) { g_xc3_cand[i].draws++; slot = i; break; }
+            if (slot < 0 && g_xc3_cand_n < 16) g_xc3_cand[g_xc3_cand_n++] = {ct, 1};
+            if (!g_xc3_scene_tex) g_xc3_scene_tex = ct;
+        }
+    }
+    const bool xc3_dlss_recent = xc3_dlss_recent_now();
     const bool xc3_dlss_out_blit = env_on("LONGSHOT_XC3_DLSS_OUT_BLIT") && xc3_dlss_recent && g_xc3_dlss_out_tex &&
                                    g_xc3_dlss_out_tex != (at.n > 0 ? at.color[0] : nullptr);
-    if (p.key == 0xf1c6d3670584432aull && (xc3_dlss_out_blit || !xc3_dlss_recent || env_on("LONGSHOT_XC3_UPSCALE_BLIT")) && g_xc3_scene_tex && at.n > 0 && at.color[0] && g_xc3_scene_tex != at.color[0] && g_xc3_blit_frame != texture_frame_no()) {
+    // (The old end-of-UI fallback overwrote the final target after the UI pass had drawn into it, erasing the title logo
+    // and cutscene/video layers when DLSS was not evaluated. The native-res path now writes the scene at the compute
+    // dispatch that feeds the final target, below; keep this only for the two explicit A/B overrides.)
+    if (p.key == 0xf1c6d3670584432aull && (xc3_dlss_out_blit || env_on("LONGSHOT_XC3_UPSCALE_BLIT")) && g_xc3_scene_tex && at.n > 0 && at.color[0] && g_xc3_scene_tex != at.color[0] && g_xc3_blit_frame != texture_frame_no()) {
         g_xc3_blit_frame = texture_frame_no();
         Texture* src = xc3_dlss_out_blit ? g_xc3_dlss_out_tex : g_xc3_scene_tex;
         Texture* dst = at.color[0];
@@ -16425,6 +16450,87 @@ void compute_optimize(Program& q) {
         logf("vk: compute pipeline of %016llx: optimized in %lld ms, bound from now on", (unsigned long long)q.key, (long long)ms);
 }
 
+// (longshot) XC3's native-resolution path does not call nvnCommandBufferEvaluateDlss, so the game's own upscale/composite
+// compute network (55e7ec32342ef4ae) is the only pass that writes the scene to the window target before the UI pass. The old
+// fallback waited for the last UI draw (f1c6d3670584432a) and overwrote everything already drawn in the final pass (title
+// logo, cutscene movie). Supply the scene here instead, where the network writes its output; the title and cutscene paths
+// have no dispatch and draw directly, so they are left untouched.
+static bool xc3_scene_compute_fallback(VkCommandBuffer cmd, const NvnState& s, uint64_t key) {
+    if (key != 0x55e7ec32342ef4aeull || xc3_dlss_recent_now()) return false;
+    Texture* src = nullptr;
+    if (g_xc3_cand_frame == texture_frame_no() && g_xc3_cand_n > 0) {
+        for (int i = 0; i < g_xc3_cand_n; i++)
+            if (g_xc3_cand[i].tex == g_xc3_scene_tex && g_xc3_cand[i].draws) src = g_xc3_scene_tex;   // (the known target)
+        if (!src) {
+            uint32_t best = 0;
+            for (int i = 0; i < g_xc3_cand_n; i++)
+                if (g_xc3_cand[i].draws > best) best = g_xc3_cand[i].draws, src = g_xc3_cand[i].tex;
+        }
+    }
+    if (!src) src = g_xc3_scene_tex;
+    if (!src || !src->image) return false;
+    uint64_t tex_gpu[128]{};
+    int ntex = 0;
+    uint32_t ntex_slots = 0, nimg_slots = 0;
+    cs_slot_counts(s, &ntex_slots, &nimg_slots);
+    ntex_slots = std::min(ntex_slots, 128u), nimg_slots = std::min(nimg_slots, 32u);
+    for (uint32_t i = 0; i < ntex_slots; i++) {
+        nvn_tex t{};
+        nvn_view v{};
+        bool hv = false;
+        if (s.tex[5][i] && texture_of(s.trace_tex_pool, (int)(s.tex[5][i] & 0xFFFFF), &t, &v, &hv)) tex_gpu[ntex++] = t.gpu;
+    }
+    Texture* dst = nullptr;
+    uint64_t dst_area = 0;
+    for (uint32_t i = 0; i < nimg_slots; i++) {
+        if (!s.img[5][i]) continue;
+        nvn_tex t{};
+        nvn_view v{};
+        bool hv = false;
+        if (!texture_of(s.trace_tex_pool, (int)(s.img[5][i] & 0xFFFFF), &t, &v, &hv)) continue;
+        if (std::find(tex_gpu, tex_gpu + ntex, t.gpu) != tex_gpu + ntex) continue;
+        Texture* cand = texture_get(&t, false);
+        if (!cand || cand == src || cand->image == src->image) continue;
+        if (cand->format != VK_FORMAT_R8G8B8A8_UNORM || cand->type != VK_IMAGE_TYPE_2D || cand->depth != 1 ||
+            cand->layers != 1 || cand->levels != 1 || cand->samples != VK_SAMPLE_COUNT_1_BIT || cand->skip ||
+            cand->aspect != VK_IMAGE_ASPECT_COLOR_BIT || !(cand->usage & VK_IMAGE_USAGE_STORAGE_BIT))
+            continue;
+        const uint64_t area = (uint64_t)cand->width * cand->height;
+        if (area > dst_area) dst = cand, dst_area = area;
+    }
+    if (!dst) {
+        static std::atomic<bool> logged_skip{false};
+        if (!logged_skip.exchange(true, std::memory_order_relaxed))
+            logf("vk: XC3 scene compute fallback skipped: prog %016llx frame %llu no RGBA8 output (src %#llx)",
+                 (unsigned long long)key, (unsigned long long)texture_frame_no(), (unsigned long long)src->gpu);
+        return false;
+    }
+    end_pass(cmd);
+    full_barrier(cmd, "xc3_scene_compute_pre");
+    const bool composed = xc3_sdr_composite(cmd, src, dst);
+    if (!composed) {
+        VkImageBlit reg{};
+        reg.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        reg.srcOffsets[1] = {(int32_t)src->width, (int32_t)src->height, 1};
+        reg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        reg.dstOffsets[1] = {(int32_t)dst->width, (int32_t)dst->height, 1};
+        vkCmdBlitImage(cmd, src->image, VK_IMAGE_LAYOUT_GENERAL, dst->image, VK_IMAGE_LAYOUT_GENERAL, 1, &reg,
+                       VK_FILTER_LINEAR);
+    }
+    full_barrier(cmd, "xc3_scene_compute_post");
+    texture_written(dst, composed ? "XC3 SDR tone-map composite (compute fallback)"
+                                  : "XC3 scene upscale blit fallback (compute fallback)");
+    static std::atomic<uint64_t> handled_shared{0};
+    const uint64_t n = handled_shared.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 3 || n % 600 == 0)
+        logf("vk: XC3 scene compute fallback: frame %llu #%llu prog %016llx src %#llx %ux%u fmt %d -> dst %#llx %ux%u fmt %d (%s)",
+             (unsigned long long)texture_frame_no(), (unsigned long long)n, (unsigned long long)key,
+             (unsigned long long)src->gpu, src->width, src->height, (int)src->format,
+             (unsigned long long)dst->gpu, dst->width, dst->height, (int)dst->format,
+             composed ? "ACES composite" : "linear blit");
+    return true;
+}
+
 void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t z, uint64_t indirect,
               const TurfActorSnapshot& turf_actor) {
     PROF(PROF_DISPATCH);
@@ -16451,6 +16557,20 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
         st_waits++;
         st_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
+    // (longshot) XC3's fixed-resolution path skips DLSS; write the scene at the compute network that would carry it to the
+    // window target, before the UI pass draws over it. See xc3_scene_compute_fallback.
+    {
+        static std::mutex mu;
+        static std::unordered_set<uint64_t> seen;
+        const uint64_t dk = cp ? cp->key : compute_code_key(s);
+        bool first = false;
+        std::lock_guard lk(mu);
+        if (seen.size() < 16 && seen.insert(dk).second) first = true;
+        if (first)
+            logf("vk: compute dispatch: prog %016llx grid %ux%ux%u frame %llu", (unsigned long long)dk, s.grid[0], s.grid[1],
+                 s.grid[2], (unsigned long long)texture_frame_no());
+    }
+    if (xc3_scene_compute_fallback(cmd, s, cp ? cp->key : compute_code_key(s))) return void(st_dispatches++);
     if (!cp || cp->failed) {   // (longshot) the program's resources, once a control section: what a rejected dispatch reads/writes
         static std::mutex mu2;
         static std::unordered_set<uint64_t> seen2;

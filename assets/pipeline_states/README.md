@@ -2,9 +2,10 @@
 
 **These are not Nintendo files, and they hold no game code or game data.** Each is a list of Vulkan pipelines that
 Longshot's renderer made while someone played on their own PC, written by Longshot itself. Keep it that way: only lists
-written by Longshot and this folder's tool go in here. The lists named `contrib/pmwork-personal-fritchii-recipe*` are converted
-instead: made from the pipeline records another emulator ships for the game (hashes and draw state, no code), matched to
-Longshot's shader hashes; their notes say how. They hold the same records as any other list and nothing more.
+written by Longshot and this folder's tool go in here. The lists named `contrib/pmwork-personal-fritchii-recipe*` and
+`contrib/xc3-ref-seed` are converted instead: made from the pipeline records another emulator ships for the game
+(hashes and draw state, no code), matched to Longshot's shader hashes; their notes say how. They hold the same records
+as any other list and nothing more.
 
 - **What a record is:** one pipeline the game asked for. Each record holds:
   - the hashes of its shaders and of the program variant
