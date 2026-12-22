@@ -96,9 +96,12 @@ namespace mkwvk {
 extern std::recursive_mutex settings_mu;
 extern std::atomic<bool> movie_networks_slow;   // (vk_draw.cpp: the movie networks left out)
 void game_xfb_bind_buf(uint32_t idx, uint64_t addr, uint64_t size);
-void game_xfb_arm(uint64_t counter_addr);
+void game_xfb_arm(VkCommandBuffer cmd, uint64_t counter_addr);
 void game_xfb_begin(VkCommandBuffer cmd, NvnState& s);
 void game_xfb_end(VkCommandBuffer cmd, NvnState& s);
+void game_xfb_pause(VkCommandBuffer cmd, NvnState& s);
+void game_xfb_resume(VkCommandBuffer cmd, NvnState& s, uint64_t control);
+void game_xfb_draw(VkCommandBuffer cmd, NvnState& s, int mode, uint64_t control);
 int64_t presents_now;   // (the presents so far, for SlowWatch)
 /// (longshot) The last present confirmed *shown* by VK_KHR_present_wait, in microseconds from vkQueuePresentKHR to the
 /// frame reaching the screen: written by the presenter thread, taken by the frame trace. -1 when no present was waited
@@ -2021,7 +2024,8 @@ void mesh_conv_at_barrier(VkCommandBuffer cmd, const uint8_t* next, const uint8_
                                             NOP_DRAW_IDX, NOP_SET_TEX_POOL, NOP_SET_SAMP_POOL, NOP_COPY_STRIDE, NOP_BLEND_COLOR,
                                             NOP_BIND_IMG, NOP_RESET_COUNTER, NOP_DEPTH_CLAMP, NOP_RENDER_ENABLE,
                                             NOP_RASTER_DISCARD, NOP_RENDER_COND, NOP_PRIMITIVE_RESTART, NOP_BIND_BUFS,
-                                            NOP_DRAW_INDIRECT, NOP_PUSH_CONST, NOP_BIND_XFB, NOP_BEGIN_XFB, NOP_END_XFB};
+                                            NOP_DRAW_INDIRECT, NOP_PUSH_CONST, NOP_BIND_XFB, NOP_BEGIN_XFB, NOP_END_XFB,
+                                            NOP_PAUSE_XFB, NOP_RESUME_XFB, NOP_DRAW_XFB};
     // (each op's kind in a table made from the list at compile time: the scan looks an op up, it does not walk the list)
     static_assert(NOP_COUNT_ <= mesh_conv::kOpTable, "mesh_conv.h kOpTable: an op past it would be Stop");
     static constexpr mesh_conv::Ops ops =
@@ -2055,7 +2059,7 @@ bool fallback_batch_goes_on(uint32_t op, const uint8_t* a, uint32_t avail) {
         NOP_BIND_PROGRAM, NOP_BIND_STATE, NOP_BIND_VATTR, NOP_BIND_VSTREAM, NOP_BIND_VBUF, NOP_BIND_BUFS, NOP_BIND_UBO,
         NOP_BIND_SSBO, NOP_BIND_TEX, NOP_BIND_SAMP, NOP_BIND_IMG, NOP_STENCIL, NOP_POLY_OFFSET, NOP_BLEND_COLOR,
         NOP_PRIMITIVE_RESTART, NOP_DEPTH_CLAMP, NOP_RASTER_DISCARD, NOP_RENDER_ENABLE, NOP_COPY_STRIDE, NOP_PUSH_CONST,
-        NOP_RENDER_COND, NOP_BIND_XFB, NOP_BEGIN_XFB, NOP_END_XFB};
+        NOP_RENDER_COND, NOP_BIND_XFB, NOP_BEGIN_XFB, NOP_END_XFB, NOP_PAUSE_XFB, NOP_RESUME_XFB};
     for (const uint32_t s : kState)
         if (op == s) return true;
     if (op != NOP_DRAW_MESH) return false;
@@ -2066,7 +2070,7 @@ bool fallback_batch_goes_on(uint32_t op, const uint8_t* a, uint32_t avail) {
 /// A draw or a dispatch: what a part is a count of (maybe_split)
 bool op_is_work(uint32_t op) {
     return op == NOP_DRAW || op == NOP_DRAW_IDX || op == NOP_DRAW_INDIRECT || op == NOP_DRAW_MESH || op == NOP_DISPATCH ||
-           op == NOP_DISPATCH_INDIRECT || op == NOP_EVAL_DLSS;
+           op == NOP_DISPATCH_INDIRECT || op == NOP_EVAL_DLSS || op == NOP_DRAW_XFB;
 }
 
 void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActorSnapshot& turf_actor,
@@ -2089,7 +2093,7 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
         const uint32_t avail = h.size - 8;
         // (the part's end maybe_split asked for: here, right before a draw with a vertex stage that will be recorded, so that
         // the next part begins with it and not with a mesh draw or a dispatch)
-        if (part_end_wanted && (h.op == NOP_DRAW || h.op == NOP_DRAW_IDX || h.op == NOP_DRAW_INDIRECT) &&
+        if (part_end_wanted && (h.op == NOP_DRAW || h.op == NOP_DRAW_IDX || h.op == NOP_DRAW_INDIRECT || h.op == NOP_DRAW_XFB) &&
             s.render_enabled)
             split_part(cmd);
         switch (h.op) {
@@ -2675,13 +2679,16 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
         case NOP_BIND_XFB: {
             const auto r = payload<nvn_p_bind_xfb>(a, avail);
             if (r.index < 4) {
+                s.xfb_buf[r.index].addr = r.addr, s.xfb_buf[r.index].size = r.size;
                 game_xfb_bind_buf(r.index, r.addr, r.size);
             }
             break;
         }
         case NOP_BEGIN_XFB: {
             const auto r = payload<nvn_p_xfb>(a, avail);
-            game_xfb_arm(r.counter_addr); static int xlog = 0; if (xlog++ < 5) logf("vk: NOP_BEGIN_XFB hit! buf0=%#llx size0=%llu", (unsigned long long)s.xfb_buf[0].addr, (unsigned long long)s.xfb_buf[0].size);
+            game_xfb_arm(cmd, r.counter_addr);
+            s.xfb_active = 1;
+            static int xlog = 0; if (xlog++ < 5) logf("vk: NOP_BEGIN_XFB hit! buf0=%#llx size0=%llu control=%#llx", (unsigned long long)s.xfb_buf[0].addr, (unsigned long long)s.xfb_buf[0].size, (unsigned long long)r.counter_addr);
             s.xfb_counter_addr = r.counter_addr;
             break;
         }
@@ -2690,6 +2697,25 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
                 game_xfb_end(cmd, s);
                 s.xfb_active = 0;
             }
+            break;
+        }
+        case NOP_PAUSE_XFB: {
+            const auto r = payload<nvn_p_xfb>(a, avail);
+            game_xfb_pause(cmd, s);
+            s.xfb_active = 0;
+            s.xfb_counter_addr = r.counter_addr;
+            break;
+        }
+        case NOP_RESUME_XFB: {
+            const auto r = payload<nvn_p_xfb>(a, avail);
+            game_xfb_resume(cmd, s, r.counter_addr);
+            s.xfb_active = 1;
+            s.xfb_counter_addr = r.counter_addr;
+            break;
+        }
+        case NOP_DRAW_XFB: {
+            const auto r = payload<nvn_p_xfb>(a, avail);
+            if (s.render_enabled) game_xfb_draw(cmd, s, r.mode, r.counter_addr);
             break;
         }
         default: break;
@@ -4203,7 +4229,7 @@ const char* rb_what_name(uint32_t what) {
     case NOP_COPY_B2B: return "copy";
     case NOP_CLEAR_BUF: return "clear";
     case NOP_COPY_T2B: return "texture->buffer";
-    case NOP_DRAW: case NOP_DRAW_IDX: case NOP_DRAW_INDIRECT: case NOP_DRAW_MESH: return "draw";
+    case NOP_DRAW: case NOP_DRAW_IDX: case NOP_DRAW_INDIRECT: case NOP_DRAW_MESH: case NOP_DRAW_XFB: return "draw";
     case NOP_DISPATCH: case NOP_DISPATCH_INDIRECT: return "dispatch";
     case NOP_EVAL_DLSS: return "dlss";
     default: return "other";

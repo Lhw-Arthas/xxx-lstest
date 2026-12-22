@@ -522,6 +522,7 @@ bool create_device() {
     optional(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME, dev.push_descriptor);
     optional(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME, dev.conditional_rendering);
     optional(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME, dev.provoking_vertex);
+    optional(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME, dev.attachment_feedback_loop);
     optional(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME, dev.vertex_divisor);
     optional(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME, dev.stencil_export);
     optional(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME, dev.memory_budget);
@@ -653,6 +654,7 @@ bool create_device() {
     VkPhysicalDeviceDepthClipControlFeaturesEXT clip{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
     VkPhysicalDeviceConditionalRenderingFeaturesEXT cond{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT};
     VkPhysicalDeviceProvokingVertexFeaturesEXT pv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT};
+    VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT fbf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT};
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
     void** tail = &f13.pNext;
     // (longshot: the load at a program's create call makes a pipeline from the caches by its module's identifier, without the
@@ -667,6 +669,7 @@ bool create_device() {
     if (dev.depth_clip_control) *tail = &clip, tail = &clip.pNext;
     if (dev.conditional_rendering) *tail = &cond, tail = &cond.pNext;
     if (dev.provoking_vertex) *tail = &pv, tail = &pv.pNext;
+    if (dev.attachment_feedback_loop) *tail = &fbf, tail = &fbf.pNext;
     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT vdiv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT};
     if (dev.vertex_divisor) *tail = &vdiv, tail = &vdiv.pNext;
     if (dev.graphics_pipeline_library) *tail = &gpl, tail = &gpl.pNext;
@@ -699,6 +702,7 @@ bool create_device() {
     antilag_device_features(tail);   // (AMD Anti-Lag 2's, when its extension is there)
     rt::scene_device_features(tail);   // (their feature structures, chained for the query: vk_rt_scene.cpp)
     vkGetPhysicalDeviceFeatures2(dev.physical, &f);
+    dev.attachment_feedback_loop = dev.attachment_feedback_loop && fbf.attachmentFeedbackLoopLayout;
     rt::scene_device_features_checked();   // (what is not used of them turned off before the device is made)
     if (module_id && module_idf.shaderModuleIdentifier) module_ids_on();
     descriptor_buffer.descriptorBufferCaptureReplay = VK_FALSE;

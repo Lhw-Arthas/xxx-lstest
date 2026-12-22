@@ -70,6 +70,8 @@
 #include "vk_effects.h"    // (longshot: script mods' screen effects at the gameplay upscale, fx_run)
 #include "spirv_switch_fix.h"   // (longshot: Maxwell switch fall-through fix for particle simulator VSes)
 #include "spirv_init_outputs.h" // (longshot: console output defaults for vertex/geometry stream-out)
+#include "spirv_xfb.h"          // (longshot: transform feedback outputs and geometry input topology)
+#include "vk_progcache.h"       // (longshot: cached stage SPIR-V for transform feedback shaders)
 #include "vk_world_layer.h"   // (longshot: script mods' world layer on the gameplay upscale's picture, world_layer_run)
 #include "vk_fsr3fi.h"     // (frames_wanted)
 #include "vk_fsr3.h"          // (AMD FSR 3.1 in the gameplay upscale's place)
@@ -4020,8 +4022,38 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
 /// part: -1 the whole pipeline, or the graphics pipeline library it stands for: 0 vertex input, 1 pre-rasterization, 2 fragment
 /// shader, 3 fragment output
 /// cold: made only if the driver has it compiled already; set, and nothing made, when it would have had to compile
-/// (vk_rt.h scene_xfb_module) Set while rt_xfb_pipeline builds: the vertex module the pipeline takes in its vertex stage's place
+/// (longshot) Set while rt_xfb_pipeline builds: the vertex module the pipeline takes in its vertex stage's place
 thread_local VkShaderModule rt_xfb_vertex = VK_NULL_HANDLE;
+/// (transform feedback) Set while a stream-out pipeline builds: the geometry stage's transform-feedback module
+thread_local VkShaderModule rt_xfb_geometry = VK_NULL_HANDLE;
+/// (transform feedback) Set while a stream-out pipeline builds: omit the fragment stage from the pipeline and its key.
+/// The reference's stream-out pipeline writes vertex/geometry output to buffers only (nvn_pipeline.cpp
+/// resolve_stage_modules drops stage 1 when key.xfb); compiling a fragment shader for it stalled the render thread
+/// on XC3's first cutscene GS stream-out pipelines (~700 ms each).
+thread_local bool rt_xfb_no_fs = false;
+
+/// (longshot) A geometry shader's input primitive comes from the draw call on the console; the translator's module
+/// has one fixed input execution mode and gl_in[] length. Patch a copy for this draw topology (cached per program
+/// variant and topology; the unpatched module when it already matches or the patch cannot be made).
+static VkShaderModule geometry_module_for_topology(const Program& p, size_t stage_index, const Stage& st, VkPrimitiveTopology topo) {
+    static std::mutex mu;
+    static std::unordered_map<uint64_t, VkShaderModule> patched;
+    const uint64_t key = p.key ^ (p.variant * 0x9e3779b97f4a7c15ull) ^ ((uint64_t)(uint32_t)topo << 1) ^
+                         ((uint64_t)stage_index * 0xbf58476d1ce4e5b9ull);
+    { std::lock_guard lk(mu); auto it = patched.find(key); if (it != patched.end()) return it->second; }
+    std::vector<uint32_t> spv, out;
+    if (!program_cache_stage_code(p, stage_index, spv) || !spirv_xfb::gs_input_topology(spv, (uint32_t)topo, out))
+        return st.module;
+    VkShaderModule mod = VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    mi.codeSize = out.size() * 4; mi.pCode = out.data();
+    if (guarded_shader_module(&mi, &mod) != VK_SUCCESS || !mod) return st.module;
+    static std::atomic<int> told{0};
+    if (told++ < 8)
+        logf("vk: geometry input topology rewritten for program %016llx (topology %d, %zu words)",
+             (unsigned long long)p.key, (int)topo, out.size());
+    std::lock_guard lk(mu); patched[key] = mod; return mod;
+}
 
 VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, int part, bool* cold) {
 #ifdef TRACY_ENABLE
@@ -4031,16 +4063,22 @@ VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at
     const Shader::Info& vs = *vertex_info(p);
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<VkPipelineShaderStageCreateInfo> stages;
-    for (const Stage& st : p.stages) {
+    for (size_t stage_index = 0; stage_index < p.stages.size(); stage_index++) {
+        const Stage& st = p.stages[stage_index];
         // (longshot: the fallback's dispatches are not graphics stages. Only a fallback program's: with native mesh shaders
         // the task and mesh stages are the pipeline's own, and a mesh program built without them would be a fragment stage
         // alone, which draws none of its geometry and then loses the device)
         if (p.fallback && (st.vk_stage & (VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)))
             continue;
+        if (rt_xfb_no_fs && st.vk_stage == VK_SHADER_STAGE_FRAGMENT_BIT)
+            continue;   // (stream-out pipeline: output goes to buffers, no fragment stage; reference resolve_stage_modules)
         VkPipelineShaderStageCreateInfo si{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
         si.stage = st.vk_stage;
         si.module = st.module;
         if (rt_xfb_vertex && st.vk_stage == VK_SHADER_STAGE_VERTEX_BIT) si.module = rt_xfb_vertex;   // (rt_xfb_pipeline)
+        if (rt_xfb_geometry && st.vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT) si.module = rt_xfb_geometry;   // (stream-out pipeline)
+        if (!rt_xfb_geometry && !p.fallback && st.vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT)
+            si.module = geometry_module_for_topology(p, stage_index, st, topo);
         si.pName = "main";
         pin_subgroup(si);
         stages.push_back(si);
@@ -4175,6 +4213,7 @@ VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at
     ci.pColorBlendState = &bs;
     ci.pDynamicState = &dy;
     ci.layout = p.layout;
+    if (dev.attachment_feedback_loop) ci.flags |= VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
     VkGraphicsPipelineLibraryCreateInfoEXT library{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT};
     std::vector<VkPipelineShaderStageCreateInfo> part_stages;
     if (part >= 0) {
@@ -4184,6 +4223,7 @@ VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at
         library.flags = parts[part];
         ri.pNext = &library;
         ci.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+        if (dev.attachment_feedback_loop) ci.flags |= VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
         for (const VkPipelineShaderStageCreateInfo& si : stages)
             if ((part == 2 && si.stage == VK_SHADER_STAGE_FRAGMENT_BIT) || (part == 1 && si.stage != VK_SHADER_STAGE_FRAGMENT_BIT))
                 part_stages.push_back(si);
@@ -5461,6 +5501,138 @@ TLS_OBJECT(draw_sampled, std::vector<const Texture*>)   // (the textures the des
 TLS_OBJECT(gfx_sampled, std::vector<const Texture*>)    // (the last draw's: kept while its descriptors are reused)
 TLS_OBJECT(gfx_depth_sampled, std::vector<Texture*>)    // (the last graphics draw's sampled depth/stencil textures)
 
+// (longshot: self-sampled colour targets) A draw that samples a colour attachment it also writes cannot bind the live
+// target to its sampler without a feedback loop. The reference's XC3 cloud-sea composite (f55686deaf0d98a0) samples
+// linear depth t437 while blending t437.rgb: on NVIDIA hardware feedback is not used for blended self-writes, a
+// snapshot is copied before the draw and sampled instead. Keep one reusable snapshot image per colour target, copied
+// outside the render pass just before such a draw.
+struct FeedbackSnap {
+    VkImage src = VK_NULL_HANDLE;
+    VkImage image = VK_NULL_HANDLE;
+    VmaAllocation alloc = nullptr;
+    VkImageView view = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t width = 0, height = 0;
+    bool inited = false;
+};
+TLS_OBJECT(fb_snaps, std::unordered_map<Texture*, FeedbackSnap>)
+TLS_OBJECT(fb_requested, std::vector<Texture*>)
+TLS_OBJECT(fb_targets, std::array<Texture*, 8>)
+TLS_OBJECT(fb_target_n, uint32_t)
+TLS_OBJECT(fb_writes, uint16_t)
+TLS_OBJECT(fb_blend_mask, uint32_t)
+TLS_OBJECT(fb_snapshot_mask, uint32_t)
+TLS_OBJECT(fb_prog, uint64_t)
+thread_local bool fb_last_used = false;
+
+// (reference nvn_replay.cpp shares_image) Two texture objects over one piece of GPU storage (same gpu address) are one
+// image: a sampled texture aliasing a colour target has to be matched to that target as well as the same object.
+static bool feedback_same_image(const Texture* a, const Texture* b) {
+    if (!a || !b) return false;
+    if (a == b) return true;
+    return a->gpu != 0 && a->gpu == b->gpu;
+}
+static int feedback_target_index(const Texture* t) {
+    if (!t) return -1;
+    for (uint32_t i = 0; i < fb_target_n(); i++)
+        if (feedback_same_image(fb_targets()[i], t)) return (int)i;
+    return -1;
+}
+static void feedback_scope_begin(const Targets& at, uint16_t writes, uint32_t blend_en, uint64_t prog_key) {
+    fb_targets().fill(nullptr);
+    fb_target_n() = std::min<uint32_t>(8, (uint32_t)std::max(0, at.n));
+    for (uint32_t i = 0; i < fb_target_n(); i++) fb_targets()[i] = at.color[i];
+    fb_writes() = writes;
+    fb_blend_mask() = blend_en;
+    fb_prog() = prog_key;
+    fb_requested().clear();
+    fb_snapshot_mask() = 0;
+}
+static void feedback_scope_end() {
+    fb_last_used = fb_snapshot_mask() != 0;
+    fb_target_n() = 0;
+    fb_writes() = 0;
+    fb_blend_mask() = 0;
+    fb_requested().clear();
+    fb_snapshot_mask() = 0;
+}
+static VkImageView feedback_snapshot_view(Texture* t, VkImageViewType vt) {
+    const int ti = feedback_target_index(t);
+    if (ti < 0 || !(fb_writes() & (1u << ti))) return VK_NULL_HANDLE;
+    Texture* const att = fb_targets()[ti];   // (the colour attachment this sampled texture aliases)
+    if (!att) return VK_NULL_HANDLE;
+    // (reference feedback_prepare: opaque self-sampling stays on the zero-copy hardware feedback loop when the device
+    // and image have it; blended self-writes use the FbClone snapshot on NVIDIA too, as do all reads without the loop)
+    const bool hw_feedback = dev.attachment_feedback_loop &&
+                             (att->usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) != 0;
+    const bool blended = (fb_blend_mask() & (1u << ti)) != 0;
+    if (hw_feedback && !blended) {
+        static std::atomic<int> told_hw{0};
+        if (told_hw.fetch_add(1) < 16)
+            logf("vk: feedback in place: program %016llx samples colour target #%u (sampled #%u%s) (%ux%u format %d)",
+                 (unsigned long long)fb_prog(), att->id, t->id, t != att ? ", shared storage" : "", att->width,
+                 att->height, (int)att->format);
+        return VK_NULL_HANDLE;
+    }
+    if (vt != VK_IMAGE_VIEW_TYPE_2D || att->type != VK_IMAGE_TYPE_2D || att->depth != 1 || att->layers != 1 ||
+        att->levels != 1 || att->samples != VK_SAMPLE_COUNT_1_BIT || att->aspect != VK_IMAGE_ASPECT_COLOR_BIT ||
+        att->bc || att->astc || att->image == VK_NULL_HANDLE) {
+        static std::atomic<int> told_bad{0};
+        if (told_bad.fetch_add(1) < 8)
+            logf("vk: feedback snapshot unsupported: program %016llx target #%u type %d %ux%ux%u layers %u levels %u "
+                 "samples %d aspect %#x bc %d astc %d vt %d",
+                 (unsigned long long)fb_prog(), att->id, (int)att->type, att->width, att->height, att->depth,
+                 att->layers, att->levels, (int)att->samples, (unsigned)att->aspect, (int)att->bc, (int)att->astc,
+                 (int)vt);
+        return VK_NULL_HANDLE;
+    }
+    FeedbackSnap& s = fb_snaps()[att];
+    if (s.src != att->image || s.format != att->format || s.width != att->width || s.height != att->height) {
+        if (s.image) destroy_image_later(s.image, s.alloc, s.view ? std::vector<VkImageView>{s.view} : std::vector<VkImageView>{});
+        s = FeedbackSnap{};
+        VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        ci.imageType = VK_IMAGE_TYPE_2D;
+        ci.format = att->format;
+        ci.extent = {att->width, att->height, 1};
+        ci.mipLevels = 1;
+        ci.arrayLayers = 1;
+        ci.samples = VK_SAMPLE_COUNT_1_BIT;
+        ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (!create_image(ci, s.image, s.alloc)) {
+            static std::atomic<int> told{0};
+            if (told++ < 4)
+                logf("vk: feedback snapshot image %ux%u format %d not made", att->width, att->height, (int)att->format);
+            s = FeedbackSnap{};
+            return VK_NULL_HANDLE;
+        }
+        VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vi.image = s.image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = att->format;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        if (vkCreateImageView(dev.device, &vi, nullptr, &s.view) != VK_SUCCESS) {
+            destroy_image_later(s.image, s.alloc);
+            s = FeedbackSnap{};
+            return VK_NULL_HANDLE;
+        }
+        s.src = att->image, s.format = att->format, s.width = att->width, s.height = att->height, s.inited = false;
+    }
+    if (s.view) {
+        if (std::find(fb_requested().begin(), fb_requested().end(), att) == fb_requested().end())
+            fb_requested().push_back(att);
+        fb_snapshot_mask() |= 1u << ti;
+        static std::atomic<int> told_snap{0};
+        if (told_snap.fetch_add(1) < 16)
+            logf("vk: feedback snapshot bound: program %016llx samples colour target #%u (sampled #%u%s) (%ux%u format %d)",
+                 (unsigned long long)fb_prog(), att->id, t->id, t != att ? ", shared storage" : "", att->width,
+                 att->height, (int)att->format);
+    }
+    return s.view;
+}
+void feedback_do_snapshots(VkCommandBuffer cmd, const Program& p);
+
 /// Fills dw with the program's descriptors for the bound state (bindings in Eden's order). Storage the program
 /// writes is noted: textures it stores into are GPU-written, buffers it stores into are stamped (vk_memory.cpp).
 struct DumpWritten { Texture* tex; uint32_t level; };
@@ -6315,8 +6487,14 @@ void build_descriptors(const NvnState& s, const Program& p) {
                         if (hr.sampled_tex) tm_sampled->push_back(hr.sampled_tex);
                         if (hr.depth_tex) out.depth_samples.push_back({hr.depth_tex, out.imgs.size()});
                         if (hr.nonzero_dummy) st_dummy_textures++;
-                        if (draw_overhead_lean::image_unbindable(hr.img, dev.null_descriptor)) out.unbindable_image = true;
-                        out.imgs.push_back(hr.img);
+                        VkDescriptorImageInfo hit_img = hr.img;
+                        Texture* const hit_tex = hr.sampled_tex ? hr.sampled_tex : hr.tex;
+                        if (hit_tex && !d.is_depth) {
+                            const VkImageView snap = feedback_snapshot_view(hit_tex, vt);
+                            if (snap) hit_img.imageView = snap, hit_img.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                        }
+                        if (draw_overhead_lean::image_unbindable(hit_img, dev.null_descriptor)) out.unbindable_image = true;
+                        out.imgs.push_back(hit_img);
                         continue;
                     }
                     const uint32_t pre_slot_ver = texture_slot_version((int)(handle & 0xFFFFF));
@@ -6467,7 +6645,10 @@ void build_descriptors(const NvnState& s, const Program& p) {
                                tex ? tex->width : 0, tex ? tex->height : 0, tex ? tex->layers : 0, tex ? (void*)tex->image : nullptr,
                                (void*)view, view ? "" : " (dummy)");
                 const VkImageView raw_view = view;
-                const bool depth_img = view && is_depth_texture(tex);
+                const VkImageView snap_view = raw_view && tex ? feedback_snapshot_view(tex, vt) : VK_NULL_HANDLE;
+                const bool using_snapshot = snap_view != VK_NULL_HANDLE;
+                if (using_snapshot) view = snap_view;
+                const bool depth_img = raw_view && !using_snapshot && is_depth_texture(tex);
                 if (view && tex && tex->gpu_written) draw_sampled().push_back(tex);
                 if (depth_img) out.depth_samples.push_back({tex, out.imgs.size()});
                 if (!view) view = dummy_view, st_dummy_textures += handle != 0;
@@ -6479,7 +6660,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                                     actual_img, tex, raw_view != VK_NULL_HANDLE);
                 if (draw_overhead_lean::image_unbindable(actual_img, dev.null_descriptor)) out.unbindable_image = true;
                 out.imgs.push_back(actual_img);
-                if (tm_mode == 2 && !is_table) {
+                if (tm_mode == 2 && !is_table && !using_snapshot) {
                     tex_desc_checks++;
                     const bool touch_expected = peek_res.hit && peek_res.tex && peek_res.tex_epoch != tm_epoch;
                     bool ok = fast_handle == handle && check_touched == touch_expected && (!peek_res.hit || check_lookup);
@@ -6517,7 +6698,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                     if (handle == 0 && samp != VK_NULL_HANDLE) {
                         tm_st->zero_sampler[d.is_depth ? 1 : 0] = samp;
                     } else if (handle != 0 && samp != VK_NULL_HANDLE && (raw_view != VK_NULL_HANDLE || tex == nullptr) &&
-                               texture_slot_version((int)(handle & 0xFFFFF)) == pre_slot_ver) {
+                               !using_snapshot && texture_slot_version((int)(handle & 0xFFFFF)) == pre_slot_ver) {
                         tex_desc_memo::store(*tm_st, handle, vt, d.is_depth, tm_defer, samp, raw_view, tex, depth_img,
                                              tm_dgen, pre_slot_ver, tm_epoch);
                     }
@@ -8416,12 +8597,12 @@ uint16_t draw_hazards(VkCommandBuffer cmd, const Program& p, const NvnState& s, 
         for (const Texture* t : gfx_sampled()) {
             if (!t) continue;
             for (int i = 0; i < at.n; ++i)
-                if (at.color[i] == t) samples |= (uint16_t)(1u << i);
-            if (at.depth == t) samples |= 1u << 8;
+                if (feedback_same_image(at.color[i], t) && !(fb_snapshot_mask() & (1u << i))) samples |= (uint16_t)(1u << i);
+            if (feedback_same_image(at.depth, t)) samples |= 1u << 8;
         }
         if (at.depth && !(samples & (1u << 8)))
             for (const Texture* t : gfx_depth_sampled())
-                if (at.depth == t) { samples |= 1u << 8; break; }
+                if (feedback_same_image(at.depth, t)) { samples |= 1u << 8; break; }
         const uint16_t feedback = samples & writes;
         static std::atomic<int> self_logged{0};
         if (feedback && self_logged.load(std::memory_order_relaxed) < 12 &&
@@ -8929,9 +9110,11 @@ void probe_log(uint64_t f) {
 namespace {
 TLS_OBJECT(dump_mesh_indirect, std::vector<std::pair<uint64_t, uint64_t>>)   // (program key, indirect address)
 } // namespace
+void game_xfb_end_in_pass(VkCommandBuffer cmd);
 void end_pass(VkCommandBuffer cmd) {
     Pass& ps = pass();   // (once: the accessor is a call and a thread-local read at each use. The same object for the thread's life: draw_begin_recording resets it in place)
     if (!ps.open) return;
+    game_xfb_end_in_pass(cmd);
     vkCmdEndRendering(cmd);
     ps.open = false;
     ps.depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -9001,6 +9184,59 @@ void end_pass(VkCommandBuffer cmd) {
     dump_sampled().clear();
     ps.prog = 0;
 }
+
+namespace {
+void feedback_do_snapshots(VkCommandBuffer cmd, const Program& p) {
+    if (fb_requested().empty()) return;
+    bool any = false;
+    for (Texture* t : fb_requested()) {
+        auto it = fb_snaps().find(t);
+        if (it != fb_snaps().end() && it->second.image && it->second.src == t->image) { any = true; break; }
+    }
+    if (!any) { fb_requested().clear(); return; }
+    if (pass().open) end_pass(cmd);
+    full_barrier(cmd, "barrier (feedback snapshot)");
+    for (Texture* t : fb_requested()) {
+        auto it = fb_snaps().find(t);
+        if (it == fb_snaps().end()) continue;
+        FeedbackSnap& s = it->second;
+        if (!s.image || s.src != t->image || !s.inited) {
+            if (!s.image || s.src != t->image) continue;
+            VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            ib.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+            ib.srcAccessMask = VK_ACCESS_2_NONE;
+            ib.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            ib.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            ib.image = s.image;
+            ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            di.imageMemoryBarrierCount = 1;
+            di.pImageMemoryBarriers = &ib;
+            vkCmdPipelineBarrier2(cmd, &di);
+            s.inited = true;
+        }
+    }
+    for (Texture* t : fb_requested()) {
+        auto it = fb_snaps().find(t);
+        if (it == fb_snaps().end() || !it->second.image || it->second.src != t->image) continue;
+        FeedbackSnap& s = it->second;
+        VkImageCopy rc{};
+        rc.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        rc.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        rc.extent = {t->width, t->height, 1};
+        vkCmdCopyImage(cmd, t->image, VK_IMAGE_LAYOUT_GENERAL, s.image, VK_IMAGE_LAYOUT_GENERAL, 1, &rc);
+        static std::atomic<int> told{0};
+        if (told++ < 12)
+            logf("vk: feedback snapshot: program %016llx samples its own colour target #%u (%ux%u format %d); copy bound for this draw",
+                 (unsigned long long)p.key, t->id, t->width, t->height, (int)t->format);
+    }
+    full_barrier(cmd, "barrier (feedback snapshot)");
+    fb_requested().clear();
+}
+} // namespace
 
 // Keep the game's stock record window compatible for a producer or reader variant the IR pass cannot patch, then sample
 // the raw reservation count (incremented even when a record is clipped). The copies share one pair of barriers. A reverse
@@ -11771,6 +12007,7 @@ namespace {
 PFN_vkCmdBindTransformFeedbackBuffersEXT game_xfb_bind = nullptr;
 PFN_vkCmdBeginTransformFeedbackEXT game_xfb_begin_fn = nullptr;
 PFN_vkCmdEndTransformFeedbackEXT game_xfb_end_fn = nullptr;
+PFN_vkCmdDrawIndirectByteCountEXT game_xfb_draw_fn = nullptr;
 bool game_xfb_inited = false;
 
 void ensure_game_xfb_procs() {
@@ -11779,109 +12016,220 @@ void ensure_game_xfb_procs() {
     game_xfb_bind = (PFN_vkCmdBindTransformFeedbackBuffersEXT)vkGetDeviceProcAddr(dev.device, "vkCmdBindTransformFeedbackBuffersEXT");
     game_xfb_begin_fn = (PFN_vkCmdBeginTransformFeedbackEXT)vkGetDeviceProcAddr(dev.device, "vkCmdBeginTransformFeedbackEXT");
     game_xfb_end_fn = (PFN_vkCmdEndTransformFeedbackEXT)vkGetDeviceProcAddr(dev.device, "vkCmdEndTransformFeedbackEXT");
+    game_xfb_draw_fn = (PFN_vkCmdDrawIndirectByteCountEXT)vkGetDeviceProcAddr(dev.device, "vkCmdDrawIndirectByteCountEXT");
     if (game_xfb_bind && game_xfb_begin_fn && game_xfb_end_fn)
-        logf("vk: VK_EXT_transform_feedback enabled for 3D skinned vertex output");
+        logf("vk: VK_EXT_transform_feedback enabled for 3D skinned vertex output%s",
+             game_xfb_draw_fn ? "" : " (vkCmdDrawIndirectByteCountEXT missing)");
 }
-
-bool patch_game_xfb_spirv(std::vector<uint32_t>& w) {
-    if (w.size() < 6 || w[0] != 0x07230203) return false;
-    size_t caps_end = 5, modes_at = 0, dec_end = 0; uint32_t entry = 0; bool has_cap = false;
-    struct XT { uint32_t loc, id, mem; bool is_mem; };
-    std::vector<XT> locs, poss;
-    std::unordered_map<uint32_t, uint32_t> p2t;
-    std::unordered_set<uint32_t> out_types, out_vars;
-    for (size_t i = 5; i < w.size();) {
-        const uint32_t op = w[i] & 0xffff, n = w[i] >> 16;
-        if (!n || i + n > w.size()) return false;
-        if (op == 17) { has_cap |= (w[i + 1] == 53); caps_end = i + n; }
-        else if (op == 15) { if (w[i + 1] == 0) entry = w[i + 2]; modes_at = i + n; }
-        else if (op == 16 || op == 331) { modes_at = i + n; }
-        else if (op == 32 && n >= 4 && w[i + 2] == 3) { p2t[w[i + 1]] = w[i + 3]; }
-        else if (op == 59 && n >= 4 && w[i + 3] == 3) {
-            out_vars.insert(w[i + 2]);
-            if (auto it = p2t.find(w[i + 1]); it != p2t.end()) out_types.insert(it->second);
-        } else if (op == 71 && n >= 4) {
-            dec_end = i + n;
-            if (w[i + 2] == 30) locs.push_back({w[i + 3], w[i + 1], 0, false});
-            else if (w[i + 2] == 11 && w[i + 3] == 0) poss.push_back({0, w[i + 1], 0, false});
-        } else if (op == 72 && n >= 5) {
-            dec_end = i + n;
-            if (w[i + 3] == 30) locs.push_back({w[i + 4], w[i + 1], w[i + 2], true});
-            else if (w[i + 3] == 11 && w[i + 4] == 0) poss.push_back({0, w[i + 1], w[i + 2], true});
-        } else if (op == 54) { break; }
-        i += n;
-    }
-    if (!entry || !modes_at || out_vars.empty()) return false;
-    if (!dec_end) dec_end = modes_at;
-    std::vector<XT> ch;
-    for (const auto& t : locs) if ((!t.is_mem && out_vars.count(t.id)) || (t.is_mem && out_types.count(t.id))) ch.push_back(t);
-    if (ch.empty()) for (const auto& t : poss) if ((!t.is_mem && out_vars.count(t.id)) || (t.is_mem && out_types.count(t.id))) ch.push_back(t);
-    if (ch.empty()) return false;
-    std::sort(ch.begin(), ch.end(), [](const XT& a, const XT& b) { return a.loc != b.loc ? a.loc < b.loc : a.mem < b.mem; });
-    const uint32_t stride = (uint32_t)ch.size() * 16u;
-    std::vector<uint32_t> dec; uint32_t off = 0;
-    for (const auto& t : ch) {
-        for (const uint32_t d : {35u, 36u, 37u}) {
-            const uint32_t val = (d == 35u) ? off : (d == 36u) ? 0u : stride;
-            if (t.is_mem) dec.insert(dec.end(), {(5u << 16) | 72u, t.id, t.mem, d, val});
-            else dec.insert(dec.end(), {(4u << 16) | 71u, t.id, d, val});
-        }
-        off += 16u;
-    }
-    w.insert(w.begin() + (ptrdiff_t)dec_end, dec.begin(), dec.end());
-    const uint32_t mode[3] = {(3u << 16) | 16u, entry, 11u};
-    w.insert(w.begin() + (ptrdiff_t)modes_at, mode, mode + 3);
-    if (!has_cap) { const uint32_t cap[2] = {(2u << 16) | 17u, 53u}; w.insert(w.begin() + (ptrdiff_t)caps_end, cap, cap + 2); }
-    return true;
-}
+} // namespace
 
 VkPipeline game_xfb_pipeline(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo) {
     static std::mutex mu; static std::unordered_map<uint64_t, VkPipeline> cache;
     const uint64_t key = pipeline_key(p, s, at, topo) ^ 0x58464247414d45ull;
     { std::lock_guard lk(mu); if (auto it = cache.find(key); it != cache.end()) return it->second; }
+    if (!program_cache_complete_graphics(p)) return VK_NULL_HANDLE;
+    const Stage* xfb_stage = nullptr; size_t xfb_index = 0;
+    for (size_t i = 0; i < p.stages.size(); i++) {
+        if (p.stages[i].vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT) { xfb_stage = &p.stages[i]; xfb_index = i; break; }
+        if (!xfb_stage && p.stages[i].vk_stage == VK_SHADER_STAGE_VERTEX_BIT) { xfb_stage = &p.stages[i]; xfb_index = i; }
+    }
     VkShaderModule xfb_mod = VK_NULL_HANDLE; std::vector<uint32_t> spv;
-    const bool got = get_vertex_spirv(p.key, p.variant, spv), ok = got && patch_game_xfb_spirv(spv);
+    bool got = false, ok = false; uint32_t stride = 0;
+    std::vector<spirv_xfb::XfbOutput> lay;
+    if (xfb_stage) {
+        if (xfb_stage->vk_stage == VK_SHADER_STAGE_VERTEX_BIT) got = get_vertex_spirv(p.key, p.variant, spv);
+        if (!got) got = program_cache_stage_code(p, xfb_index, spv);
+        if (got) {
+            std::vector<uint32_t> base;
+            const bool gs = xfb_stage->vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT;
+            if (gs && spirv_xfb::gs_input_topology(spv, (uint32_t)topo, base))
+                spv.swap(base);
+            ok = spirv_xfb::add_xfb(spv, base, &lay, &stride);
+            if (ok) spv.swap(base);
+        }
+    }
     if (ok) {
         VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         mi.codeSize = spv.size() * 4; mi.pCode = spv.data(); guarded_shader_module(&mi, &xfb_mod);
-        if (xfb_mod) { static std::atomic<int> n{0}; if (n++ < 8) logf("vk: XFB vertex shader patched in memory for program %016llx", (unsigned long long)p.key); }
+        if (xfb_mod) {
+            static std::atomic<int> n{0};
+            if (n++ < 8) {
+                logf("vk: XFB %s shader patched for program %016llx, stride %u bytes (%zu outputs)",
+                     xfb_stage->vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT ? "geometry" : "vertex",
+                     (unsigned long long)p.key, stride, lay.size());
+            }
+        }
     } else {
-        static std::atomic<int> fn{0}; if (fn++ < 8) logf("vk: XFB patch failed for program %016llx (got=%d words=%zu)", (unsigned long long)p.key, (int)got, spv.size());
+        static std::atomic<int> fn{0};
+        if (fn++ < 8) logf("vk: XFB patch failed for program %016llx (got=%d words=%zu stage=%s)", (unsigned long long)p.key,
+                           (int)got, spv.size(), xfb_stage && xfb_stage->vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT ? "gs" : "vs");
     }
-    if (!xfb_mod) return VK_NULL_HANDLE;
-    rt_xfb_vertex = xfb_mod; const VkPipeline pl = build_graphics(p, s, at, topo); rt_xfb_vertex = VK_NULL_HANDLE;
+    if (!xfb_mod) { std::lock_guard lk(mu); cache[key] = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
+    const bool gs = xfb_stage->vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT;
+    if (gs) rt_xfb_geometry = xfb_mod; else rt_xfb_vertex = xfb_mod;
+    rt_xfb_no_fs = true;
+    const auto xfb_t0 = std::chrono::steady_clock::now();
+    const VkPipeline pl = build_graphics(p, s, at, topo);
+    rt_xfb_no_fs = false;
+    rt_xfb_vertex = VK_NULL_HANDLE; rt_xfb_geometry = VK_NULL_HANDLE;
     vkDestroyShaderModule(dev.device, xfb_mod, nullptr);
+    {
+        static std::atomic<int> built{0};
+        if (built++ < 12)
+            logf("vk: XFB pipeline for program %016llx built in %.1f ms%s", (unsigned long long)p.key,
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - xfb_t0).count(),
+                 pl ? "" : " (failed)");
+    }
     std::lock_guard lk(mu); cache[key] = pl; return pl;
 }
-} // namespace
 
-struct GlobalXfb { int active = 0; uint64_t counter_addr = 0; struct { uint64_t addr = 0; uint64_t size = 0; } buf[4]; };
+constexpr uint32_t kGameXfbSlots = 4096, kGameXfbSlotBytes = 16;
+struct GlobalXfb {
+    int active = 0;
+    uint64_t counter_addr = 0;
+    struct { uint64_t addr = 0, size = 0; } buf[4];
+    VkBuffer counter_buf = VK_NULL_HANDLE;
+    VmaAllocation counter_alloc = nullptr;
+    std::unordered_map<uint64_t, uint32_t> slot_of;
+    uint32_t slot_next = 0, cur = 0;
+    bool slot_written[kGameXfbSlots]{};
+    uint64_t slot_addr[kGameXfbSlots]{};
+    uint64_t slot_use[kGameXfbSlots]{};
+    uint64_t use_seq = 0;
+    bool began = false, have_counter = false;
+};
 GlobalXfb g_xfb;
-void game_xfb_bind_buf(uint32_t idx, uint64_t addr, uint64_t size) { if (idx < 4) { g_xfb.buf[idx].addr = addr; g_xfb.buf[idx].size = size; if (addr && size) { static int blog = 0; if (blog++ < 5) logf("vk: XFB_BIND_BUF idx=%u addr=%#llx size=%llu", idx, (unsigned long long)addr, (unsigned long long)size); } } }
-void game_xfb_arm(uint64_t counter_addr) { g_xfb.active = 1; g_xfb.counter_addr = counter_addr; }
-void game_xfb_begin(VkCommandBuffer cmd, NvnState&) {
-    if (g_xfb.active == 2) return;
-    ensure_game_xfb_procs(); if (!game_xfb_bind || !game_xfb_begin_fn) return;
-    VkBuffer bufs[4]{}; VkDeviceSize offsets[4]{}, sizes[4]{}; uint32_t count = 0;
-    for (uint32_t i = 0; i < 4; i++) {
-        if (!g_xfb.buf[i].addr || !g_xfb.buf[i].size) break;
-        BufferRef r = gpu_buffer_bind(g_xfb.buf[i].addr, g_xfb.buf[i].size, true); if (!r) break;
-        bufs[i] = r.buffer; offsets[i] = r.offset; sizes[i] = g_xfb.buf[i].size; count++;
+void game_xfb_bind_buf(uint32_t idx, uint64_t addr, uint64_t size) {
+    if (idx >= 4) return;
+    g_xfb.buf[idx].addr = addr; g_xfb.buf[idx].size = size;
+    if (addr && size) { static int blog = 0; if (blog++ < 8) logf("vk: XFB_BIND_BUF idx=%u addr=%#llx size=%llu", idx, (unsigned long long)addr, (unsigned long long)size); }
+}
+static uint32_t game_xfb_slot_for(uint64_t addr) {
+    auto it = g_xfb.slot_of.find(addr);
+    if (it != g_xfb.slot_of.end()) return it->second;
+    uint32_t slot = 0;
+    if (g_xfb.slot_next < kGameXfbSlots) {
+        slot = g_xfb.slot_next++;
+    } else {
+        uint64_t oldest = UINT64_MAX;
+        for (uint32_t i = 0; i < kGameXfbSlots; i++)
+            if (g_xfb.slot_use[i] < oldest) { oldest = g_xfb.slot_use[i]; slot = i; }
+        g_xfb.slot_of.erase(g_xfb.slot_addr[slot]);
     }
-    if (!count) return;
-    ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT); game_xfb_bind(cmd, 0, count, bufs, offsets, sizes);
-    ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT); game_xfb_begin_fn(cmd, 0, 0, nullptr, nullptr);
+    g_xfb.slot_addr[slot] = addr;
+    g_xfb.slot_of[addr] = slot;
+    g_xfb.slot_written[slot] = false;
+    return slot;
+}
+void game_xfb_end_in_pass(VkCommandBuffer cmd) {
+    if (!g_xfb.began) return;
+    if (game_xfb_end_fn) {
+        ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);
+        if (g_xfb.counter_buf) {
+            VkBuffer cb = g_xfb.counter_buf;
+            VkDeviceSize off = (VkDeviceSize)g_xfb.cur * kGameXfbSlotBytes;
+            game_xfb_end_fn(cmd, 0, 1, &cb, &off);
+        } else {
+            game_xfb_end_fn(cmd, 0, 0, nullptr, nullptr);
+        }
+    }
+    g_xfb.began = false;
+    g_xfb.have_counter = true;
+    if (g_xfb.cur < kGameXfbSlots) g_xfb.slot_written[g_xfb.cur] = true;
+}
+void game_xfb_arm(VkCommandBuffer cmd, uint64_t counter_addr) {
+    game_xfb_end_in_pass(cmd);
+    const uint32_t slot = game_xfb_slot_for(counter_addr);
+    g_xfb.cur = slot;
+    g_xfb.slot_use[slot] = ++g_xfb.use_seq;
+    g_xfb.slot_written[slot] = false;
+    g_xfb.active = 1;
+    g_xfb.counter_addr = counter_addr;
+    g_xfb.have_counter = false;
+}
+void game_xfb_begin(VkCommandBuffer cmd, NvnState&) {
+    if (!g_xfb.active || g_xfb.began) return;
+    ensure_game_xfb_procs();
+    if (!game_xfb_bind || !game_xfb_begin_fn) return;
+    if (!g_xfb.buf[0].addr || !g_xfb.buf[0].size) return;
+    BufferRef r = gpu_buffer_bind(g_xfb.buf[0].addr, g_xfb.buf[0].size, true);
+    if (!r || (r.offset & 3)) return;
+    uint64_t size = g_xfb.buf[0].size;
+    if (r.size && r.size < size) size = r.size;
+    size &= ~(uint64_t)3;
+    if (!size) return;
+    if (!g_xfb.counter_buf) {
+        if (!create_buffer((uint64_t)kGameXfbSlots * kGameXfbSlotBytes,
+                           VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           false, g_xfb.counter_buf, g_xfb.counter_alloc, nullptr)) {
+            static std::atomic<int> told{0};
+            if (told++ < 2) logf("vk: transform feedback counter buffer not made");
+            return;
+        }
+    }
+    VkBuffer xbuf = r.buffer;
+    VkDeviceSize xoff = r.offset, xsize = size;
+    ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);
+    game_xfb_bind(cmd, 0, 1, &xbuf, &xoff, &xsize);
+    if (g_xfb.have_counter) {
+        VkBuffer cb = g_xfb.counter_buf;
+        VkDeviceSize coff = (VkDeviceSize)g_xfb.cur * kGameXfbSlotBytes;
+        ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);
+        game_xfb_begin_fn(cmd, 0, 1, &cb, &coff);
+    } else {
+        ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);
+        game_xfb_begin_fn(cmd, 0, 0, nullptr, nullptr);
+    }
+    g_xfb.began = true;
     g_xfb.active = 2;
 }
-
 void game_xfb_end(VkCommandBuffer cmd, NvnState& s) {
-    if (g_xfb.active == 2 && game_xfb_end_fn) {
-        ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT); game_xfb_end_fn(cmd, 0, 0, nullptr, nullptr);
-    }
+    (void)s;
+    game_xfb_end_in_pass(cmd);
+    g_xfb.active = 0;
+    g_xfb.have_counter = false;
     for (uint32_t i = 0; i < 4; i++)
         if (g_xfb.buf[i].addr && g_xfb.buf[i].size)
             if (const uint64_t g = host->gpu_guest(g_xfb.buf[i].addr)) memory_stamp_gpu(g, g_xfb.buf[i].size);
+}
+void game_xfb_pause(VkCommandBuffer cmd, NvnState&) {
+    game_xfb_end_in_pass(cmd);
     g_xfb.active = 0;
+}
+void game_xfb_resume(VkCommandBuffer cmd, NvnState&, uint64_t control) {
+    auto sit = g_xfb.slot_of.find(control);
+    if (sit == g_xfb.slot_of.end() || !g_xfb.slot_written[sit->second]) return;
+    end_pass(cmd);   // order the prior EndTransformFeedback counter write before Resume's BeginTransformFeedback read
+    g_xfb.cur = sit->second;
+    g_xfb.slot_use[g_xfb.cur] = ++g_xfb.use_seq;
+    g_xfb.active = 1;
+    g_xfb.counter_addr = control;
+    g_xfb.have_counter = true;
+}
+void game_xfb_draw(VkCommandBuffer cmd, NvnState& s, int mode, uint64_t control) {
+    ensure_game_xfb_procs();
+    if (!game_xfb_draw_fn) return;
+    auto it = g_xfb.slot_of.find(control);
+    if (!g_xfb.counter_buf || it == g_xfb.slot_of.end() || !g_xfb.slot_written[it->second]) {
+        static std::atomic<int> told{0};
+        if (told++ < 8)
+            logf("vk: DrawTransformFeedback control %#llx skipped (counter=%d slot=%d written=%d)", (unsigned long long)control,
+                 (int)(g_xfb.counter_buf != VK_NULL_HANDLE), (int)(it != g_xfb.slot_of.end()),
+                 (int)(it != g_xfb.slot_of.end() && g_xfb.slot_written[it->second]));
+        return;
+    }
+    if (mode == NVN_DRAW_PRIMITIVE_QUADS || mode == NVN_DRAW_PRIMITIVE_PATCHES) return;
+    const uint32_t slot = it->second;
+    g_xfb.slot_use[slot] = ++g_xfb.use_seq;
+    end_pass(cmd);
+    full_barrier(cmd, "barrier (transform feedback draw)");
+    static std::atomic<int> logged{0};
+    if (logged++ < 8) logf("vk: DrawTransformFeedback mode=%d control=%#llx slot=%u", mode, (unsigned long long)control, slot);
+    DrawArgs da;
+    da.prim = mode;
+    da.xfb_draw = true;
+    da.xfb_control = control;
+    draw(cmd, s, da);
 }
 
 
@@ -12320,8 +12668,9 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     }
     if (use.on) use.pipeline_made(pe->how.load(std::memory_order_relaxed));
     VkPipeline pl = pe->pipeline;
+    bool xfb_pipe = false;
     if (g_xfb.active) {
-        if (const VkPipeline xpl = game_xfb_pipeline(p, s, at, topo)) pl = xpl;
+        if (const VkPipeline xpl = game_xfb_pipeline(p, s, at, topo)) pl = xpl, xfb_pipe = true;
     }
     if (!pl) SKIP_HERE();
     static const bool kHasDlssTrace = getenv("RX_VK_DLSS_TRACE") && atoi(getenv("RX_VK_DLSS_TRACE")) > 0;
@@ -12461,6 +12810,20 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     // in the same recording): the set it pushed or bound named that texture's old views, which go once the GPU is past the texture's
     // last use, a use the reused set no longer counted. The draws after it would sample freed memory, whatever the driver put there
     // next: plants and fences glowing white
+    uint16_t fb_writes_mask = 0;
+    for (int i = 0; i < at.n; i++)
+        if (at.color[i] && target_write_mask(p, s, i)) fb_writes_mask |= (uint16_t)(1u << i);
+    bool fb_self_cached = false;
+    if (fb_writes_mask)
+        for (const Texture* t : gfx_sampled())
+            if (t)
+                for (int i = 0; i < at.n; i++)
+                    if ((fb_writes_mask & (1u << i)) && feedback_same_image(at.color[i], t)) fb_self_cached = true;
+    const bool fb_prev_snapshot = fb_last_used;
+    feedback_scope_begin(at, fb_writes_mask, (uint32_t)s.color.blend_en, p.key);
+    struct FeedbackScope {
+        ~FeedbackScope() { feedback_scope_end(); }
+    } feedback_scope;
     const uint64_t reg_gen = registrations_generation(), ub_gen = ub_generation();
     static const bool no_reuse = desc_reuse_level() == 0;   // (RX_VK_DESC_REUSE=never: every draw builds its own)
     const uint64_t dgen = texture_destroy_generation();
@@ -12484,21 +12847,24 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     const bool depth_w = depth_writes_enabled(s, at);
     const bool prev_depth_fb = cb.desc.valid && cb.desc.depth_feedback;
     const bool may_depth_fb = depth_w && at.depth &&
-                              std::find(gfx_depth_sampled().begin(), gfx_depth_sampled().end(), at.depth) !=
-                                  gfx_depth_sampled().end();
-    const bool same_desc = !no_reuse && !early_rebind && !prev_depth_fb && !may_depth_fb &&
+                              std::any_of(gfx_depth_sampled().begin(), gfx_depth_sampled().end(),
+                                          [&](const Texture* t) { return feedback_same_image(at.depth, t); });
+    bool same_desc = !no_reuse && !early_rebind && !prev_depth_fb && !may_depth_fb &&
                            cb.desc.valid && cb.desc.prog == &p && desc_pools_match(cb.desc, s) &&
                            (cb.desc.bind == s.bind_gen || (desc_delta_on() && desc_stages_match(cb.desc, s, p, false))) &&
                            cb.desc.ub == ub_gen && cb.desc.dgen == dgen && cb.desc.pgen == pgen &&
                            (slotgen ? cb.desc.fp_on && desc_slots_kept(cb.desc, reg_gen) : cb.desc.reg == reg_gen) &&
                            (!p.fallback || dw().prog == &p);
-    const bool ubo_delta = !same_desc && desc_delta_on() && !no_reuse && !early_rebind &&
+    bool ubo_delta = !same_desc && desc_delta_on() && !no_reuse && !early_rebind &&
                            !prev_depth_fb && !may_depth_fb && cb.desc.valid && cb.desc.prog == &p && desc_pools_match(cb.desc, s) &&
                            cb.desc.dgen == dgen && cb.desc.pgen == pgen &&
                            (slotgen ? cb.desc.fp_on && desc_slots_kept(cb.desc, reg_gen) : cb.desc.reg == reg_gen) &&
                            dw().prog == &p && dw().build_id == cb.desc.build_id &&
                            dw().ubo_delta_safe && !dw().ubo_entries.empty() &&
                            desc_stages_match(cb.desc, s, p, true) && !dump_on() && !watched(p.key);
+    // (a draw that samples its own colour target must bind the snapshot view, not the live attachment; a bound set
+    // made with a snapshot view is not reusable for any other target either)
+    if (fb_self_cached || fb_prev_snapshot) same_desc = false, ubo_delta = false, cb.desc.valid = false;
     if (p.fallback && !same_desc && dw().prog != &p && cb.desc.valid && cb.desc.prog == &p) {
         static std::atomic<int> told{0};
         if (told++ < 3) logf("vk: fallback: %016llx's descriptors built again after a dispatch", (unsigned long long)p.key);
@@ -12576,6 +12942,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         FINE_SCOPE(FT_HAZARD);
         writes = draw_hazards(cmd, p, s, at, samples);
     }
+    feedback_do_snapshots(cmd, p);
     bool depth_fb = false;
     if (at.depth) {
         const bool open_ro = ps.open && ps.depth == at.depth_view &&
@@ -12779,6 +13146,11 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         begin_pass(cmd, at);
     }
     if (pl != cb.pipeline) {
+        if (g_xfb.began) {
+            // Switching pipelines mid-XFB ends transform feedback in this pass, orders the counter write, and reopens it.
+            end_pass(cmd);
+            begin_pass(cmd, at);
+        }
         FINE_SCOPE(FT_BINDPL);
         FINE_N(FC_BIND_PIPE, 1);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl), cb.pipeline = pl;
@@ -12790,7 +13162,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
             cb.vertex_set.on = false;
         }
     }
-    if (g_xfb.active == 1) game_xfb_begin(cmd, s);
+    if (g_xfb.active && xfb_pipe && !g_xfb.began) game_xfb_begin(cmd, s);
     if (!same_desc || pre_recorded) {   // (longshot: after DLAA's commands, its pushes are gone: temporal_pre_bloom)
         FINE_SCOPE(FT_BINDDESC);
         if (ubo_delta && !pre_recorded) {
@@ -13067,6 +13439,25 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     }
     if (g_fine) fine_ns[FT_VERTEX] += prof_now() - fine_vertex_t0;
     if (!vertex_complete) occ.drop(kOccVertexInput);
+    if (d.xfb_draw) {
+        uint32_t xfb_stride = 0;
+        const Shader::Info& vinfo = *vertex_info(p);
+        for (int i = 0; i < 16 && !xfb_stride; i++) {
+            if (!vinfo.loads.Generic(i)) continue;
+            const nvn_va_st a = *reinterpret_cast<const nvn_va_st*>(&s.vattr[i]);
+            if (a.stream < 16) xfb_stride = s.vstream[a.stream].stride;
+        }
+        if (!xfb_stride)
+            for (int b = 0; b < 16; b++) if (s.vstream[b].stride) { xfb_stride = s.vstream[b].stride; break; }
+        const auto xsit = g_xfb.slot_of.find(d.xfb_control);
+        if (!xfb_stride || !game_xfb_draw_fn || !g_xfb.counter_buf || xsit == g_xfb.slot_of.end()) SKIP_HERE();
+        FINE_SCOPE(FT_DRAWCALL);
+        occ.issue();
+        ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);
+        game_xfb_draw_fn(cmd, 1, 0, g_xfb.counter_buf, (VkDeviceSize)xsit->second * kGameXfbSlotBytes, 0, xfb_stride);
+        st_draws++, ps.draws++;
+        return;
+    }
     const VkIndexType itype = d.itype == 0 ? VK_INDEX_TYPE_UINT8_EXT : d.itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
     // (quads read their indices on the CPU and draw with 32-bit ones: they need no uint8 index support)
     if (d.indexed && d.itype == 0 && !dev.index_uint8 && d.prim != NVN_DRAW_PRIMITIVE_QUADS) SKIP_HERE();
@@ -13082,6 +13473,133 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
                 uint32_t v = 0;
                 std::memcpy(&v, raw.data() + i * unit, unit);
                 src[i] = v;
+            }
+        }
+        // (longshot: reference nvn_replay.cpp quad_split) A huge thin sheet (XC3's cloud sea: 1..16 quads, tens of
+        // thousands of units wide, read as a bare float3 position) subdivided into an n x n grid keeps the hardware
+        // triangle interpolator's screen-space derivatives stable. Only draws whose vertex shader reads just attribute
+        // 0 as R32G32B32_SFLOAT are touched; other quads take the two-triangle path below. RX_VK_QUAD_SPLIT=0 disables.
+        static const int qsplit = [] {
+            const char* e = getenv("RX_VK_QUAD_SPLIT");
+            int v = e ? atoi(e) : 16;
+            if (v < 2) v = 0;
+            if (v > 64) v = 64;
+            return v;
+        }();
+        const Shader::Info* qvsi = vertex_info(p);
+        bool qpos_only = false;
+        if (qvsi && qvsi->loads.Generic(0) && !qvsi->loads_indexed_attributes) {
+            auto qinputs = qvsi->loads.mask;
+            const size_t qg0 = static_cast<size_t>(Shader::IR::Attribute::Generic0X);
+            qinputs.reset(qg0);
+            qinputs.reset(qg0 + 1);
+            qinputs.reset(qg0 + 2);
+            qpos_only = qinputs.none();
+        }
+        const nvn_va_st qa = *reinterpret_cast<const nvn_va_st*>(&s.vattr[0]);
+        const uint32_t qstream = qa.stream;
+        const uint32_t qstride = qstream < 16 ? s.vstream[qstream].stride : 0;
+        const uint32_t qroff = qa.offset & 0x3FFF;
+        const uint64_t qvbase = qstream < 16 ? s.vbuf[qstream].address : 0;
+        const uint64_t qvbsize = qstream < 16 ? s.vbuf[qstream].size : 0;
+        static std::atomic<int> qrej_logged{0};
+        auto qreject = [&](const char* why) {
+            if (qrej_logged.fetch_add(1) < 24)
+                logf("vk: quads not split: program %016llx %u quads indexed %d first %d instances %d count %d: %s "
+                     "(generic0 %d indexed_attr %d pos_only %d fmt %#x stream %u divisor %u stride %u offset %u nvattr %d qsplit %d depth_test %d)",
+                     (unsigned long long)p.key, quads, (int)d.indexed, d.first, d.instances, d.count, why,
+                     qvsi ? (int)qvsi->loads.Generic(0) : -1, qvsi ? (int)qvsi->loads_indexed_attributes : -1,
+                     (int)qpos_only, (unsigned)qa.fmt, qstream, qstream < 16 ? s.vstream[qstream].divisor : 0u,
+                     qstride, qroff, s.nvattr, qsplit, (int)s.ds.dt);
+        };
+        const bool qshape = qsplit && !d.indirect && quads >= 1 && quads <= 16 && std::max(1, d.instances) == 1 &&
+                            (uint32_t)d.count == quads * 4 && d.first >= 0 && s.nvattr > 0;
+        if (!qshape) qreject(qsplit ? "shape/limit" : "qsplit off");
+        if (qshape) {
+            bool pos_only = qpos_only;
+            const nvn_va_st a = qa;
+            const uint32_t stream = qstream;
+            const uint32_t stride = qstride;
+            const uint32_t roff = qroff;
+            const uint64_t vbase = qvbase;
+            const uint64_t vbsize = qvbsize;
+            const bool qattr = pos_only && a.fmt == 0x22 && stream < 15 && s.vstream[stream].divisor == 0 &&
+                               stride >= roff + 12 && vbase;
+            if (!qattr) qreject("shader/attr");
+            if (qattr) {
+                float corners[16][4][3]{};
+                bool ok = true, has_z = false;
+                for (uint32_t k = 0; k < quads && ok; k++)
+                    for (int j = 0; j < 4 && ok; j++) {
+                        int64_t vi = d.indexed ? (int64_t)src[k * 4 + (uint32_t)j] + (int64_t)d.base_vertex
+                                               : (int64_t)d.first + (int64_t)(k * 4 + (uint32_t)j);
+                        if (vi < 0 || vi > 0xFFFFFFFFll) { ok = false; break; }
+                        const uint64_t v = (uint64_t)vi;
+                        if (v > (UINT64_MAX - roff - 12) / stride) { ok = false; break; }
+                        const uint64_t rel = v * stride + roff;
+                        if (vbsize && rel + 12 > vbsize) { ok = false; break; }
+                        if (vbase > UINT64_MAX - rel || !memory_read_as_submitted(vbase + rel, corners[k][j], 12)) {
+                            ok = false;
+                            break;
+                        }
+                        if (j > 0 && std::fabs(corners[k][j][2] - corners[k][0][2]) > 1e-4f) has_z = true;
+                    }
+                // (reference quad_split_candidate: 1..3 quads need depth test, and the grid check skips flat NDC quads)
+                const bool qgrid = ok && (quads >= 4 || (s.ds.dt && has_z));
+                if (!qgrid) qreject(ok ? "1-3 quads need depth test and varying z" : "corner read");
+                if (qgrid) {
+                    const uint32_t g = (uint32_t)qsplit + 1;
+                    const uint64_t nv = (uint64_t)quads * g * g;
+                    const uint64_t ni = (uint64_t)quads * (uint64_t)qsplit * (uint64_t)qsplit * 6;
+                    const uint64_t vbytes = nv * stride;
+                    const uint64_t voff_pad = (vbytes + 15) & ~15ull;
+                    const bool qsize = vbytes < (16ull << 20) && ni * 4 < (16ull << 20);
+                    if (!qsize) qreject("split grid too large");
+                    if (qsize) {
+                        const uint64_t atboth = stream_alloc(voff_pad + ni * 4, 16);
+                        if (atboth == UINT64_MAX) qreject("stream alloc failed");
+                        if (atboth != UINT64_MAX) {
+                            uint8_t* verts = cur->mapped + atboth;
+                            std::memset(verts, 0, (size_t)vbytes);
+                            uint32_t* idx = reinterpret_cast<uint32_t*>(cur->mapped + atboth + voff_pad);
+                            uint64_t m = 0;
+                            for (uint32_t k = 0; k < quads; k++) {
+                                const float (*c)[3] = corners[k];
+                                for (uint32_t y = 0; y < g; y++)
+                                    for (uint32_t x = 0; x < g; x++) {
+                                        const double u = (double)x / qsplit, w = (double)y / qsplit;
+                                        float pos[3];
+                                        for (int c_i = 0; c_i < 3; c_i++)
+                                            pos[c_i] = (float)((1 - u) * (1 - w) * c[0][c_i] + u * (1 - w) * c[1][c_i] +
+                                                               u * w * c[2][c_i] + (1 - u) * w * c[3][c_i]);
+                                        std::memcpy(verts + ((uint64_t)k * g * g + (uint64_t)y * g + x) * stride + roff,
+                                                    pos, 12);
+                                    }
+                                for (uint32_t y = 0; y < (uint32_t)qsplit; y++)
+                                    for (uint32_t x = 0; x < (uint32_t)qsplit; x++) {
+                                        const uint32_t va = k * g * g + y * g + x, vb2 = va + 1, vc = va + g + 1, vd = va + g;
+                                        idx[m++] = va; idx[m++] = vb2; idx[m++] = vc;
+                                        idx[m++] = va; idx[m++] = vc; idx[m++] = vd;
+                                    }
+                            }
+                            VkBuffer vb = cur->stream;
+                            VkDeviceSize voff = atboth, vfix_size = vbytes, vstride = stride;
+                            vkCmdBindVertexBuffers2(cmd, stream, 1, &vb, &voff, &vfix_size, &vstride);
+                            cb.vb_valid = false;
+                            cb.vertex_set.on = false;
+                            bind_index(cmd, cur->stream, atboth + voff_pad, VK_INDEX_TYPE_UINT32);
+                            static std::atomic<int> split_logged{0};
+                            if (split_logged++ < 8)
+                                logf("vk: quad split: program %016llx %u quads -> %llu vertices, %llu triangles (n=%d)",
+                                     (unsigned long long)p.key, quads, (unsigned long long)nv, (unsigned long long)(ni / 3),
+                                     qsplit);
+                            occ.issue();
+                            vkCmdDrawIndexed(cmd, (uint32_t)ni, 1, 0, 0, (uint32_t)d.base_instance);
+                            st_draws++, ps.draws++;
+                            return;
+                        }
+                    }
+                }
             }
         }
         const uint64_t at6 = stream_alloc((uint64_t)quads * 6 * 4, 16);

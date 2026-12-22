@@ -182,6 +182,9 @@ enum {
     NOP_BIND_XFB,
     NOP_BEGIN_XFB,
     NOP_END_XFB,
+    NOP_PAUSE_XFB,
+    NOP_RESUME_XFB,
+    NOP_DRAW_XFB,
     NOP_EVAL_DLSS,
     NOP_COUNT_
 };

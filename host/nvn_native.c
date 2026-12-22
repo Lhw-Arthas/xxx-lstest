@@ -4269,16 +4269,46 @@ NV(nvnCommandBufferBindTransformFeedbackBuffer) {
     r->size = U64(3);
 }
 
+NV(nvnCommandBufferBindTransformFeedbackBuffers) {
+    const int first = I(1), n = I(2);
+    if (first < 0 || first > 4 || n < 0 || n > 4 - first) return;
+    const NVNbufferRange *rg = (const NVNbufferRange *)bind_span(c, 3, n, sizeof(NVNbufferRange));
+    for (int i = 0; i < n; i++) {
+        nvn_p_bind_xfb *r = REC(CB(P(0)), NOP_BIND_XFB, nvn_p_bind_xfb);
+        r->index = (uint32_t)(first + i);
+        r->addr = rg[i].address;
+        r->size = rg[i].size;
+    }
+}
+
 NV(nvnCommandBufferBeginTransformFeedback) {
     nvn_p_xfb *r = REC(CB(P(0)), NOP_BEGIN_XFB, nvn_p_xfb);
     r->counter_addr = U64(1);
-    r->mode = I(2);
+    r->mode = 0;
 }
 
 NV(nvnCommandBufferEndTransformFeedback) {
     nvn_p_xfb *r = REC(CB(P(0)), NOP_END_XFB, nvn_p_xfb);
     r->counter_addr = U64(1);
     r->mode = 0;
+}
+
+NV(nvnCommandBufferPauseTransformFeedback) {
+    nvn_p_xfb *r = REC(CB(P(0)), NOP_PAUSE_XFB, nvn_p_xfb);
+    r->counter_addr = U64(1);
+    r->mode = 0;
+}
+
+NV(nvnCommandBufferResumeTransformFeedback) {
+    nvn_p_xfb *r = REC(CB(P(0)), NOP_RESUME_XFB, nvn_p_xfb);
+    r->counter_addr = U64(1);
+    r->mode = 0;
+}
+
+NV(nvnCommandBufferDrawTransformFeedback) {
+    nvn_p_xfb *r = REC(CB(P(0)), NOP_DRAW_XFB, nvn_p_xfb);
+    r->mode = I(1);
+    r->counter_addr = U64(2);
 }
 
 /* ---- the procs ---- */
@@ -4774,8 +4804,12 @@ static const nvn_impl impls[] = {
     {"nvnDlssParametersSetOverlayJitterDebug", n_nvnDlssParametersSetOverlayJitterDebug},
     {"nvnCommandBufferEvaluateDlss", n_nvnCommandBufferEvaluateDlss},
     {"nvnCommandBufferBindTransformFeedbackBuffer", n_nvnCommandBufferBindTransformFeedbackBuffer},
+    {"nvnCommandBufferBindTransformFeedbackBuffers", n_nvnCommandBufferBindTransformFeedbackBuffers},
     {"nvnCommandBufferBeginTransformFeedback", n_nvnCommandBufferBeginTransformFeedback},
     {"nvnCommandBufferEndTransformFeedback", n_nvnCommandBufferEndTransformFeedback},
+    {"nvnCommandBufferPauseTransformFeedback", n_nvnCommandBufferPauseTransformFeedback},
+    {"nvnCommandBufferResumeTransformFeedback", n_nvnCommandBufferResumeTransformFeedback},
+    {"nvnCommandBufferDrawTransformFeedback", n_nvnCommandBufferDrawTransformFeedback},
 /* end of table */
 };
 

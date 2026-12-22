@@ -64,6 +64,9 @@ struct DrawArgs {
     uint32_t occ_query = 0;
     // (longshot) its op in the stream (a mesh draw's: RX_VK_MESH_CONV=2 finds its arguments converted at the barrier before it)
     const void* op = nullptr;
+    // (longshot) NVN DrawTransformFeedback: vertices come from the section's counter buffer (vkCmdDrawIndirectByteCountEXT)
+    bool xfb_draw = false;
+    uint64_t xfb_control = 0;
 };
 
 /// A recording starts (its slot's descriptor pool and upload stream are reset); value: the timeline value it signals

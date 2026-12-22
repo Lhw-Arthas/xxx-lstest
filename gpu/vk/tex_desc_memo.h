@@ -83,6 +83,7 @@ struct HitResult {
     VkDescriptorImageInfo img;
     Texture* sampled_tex;
     Texture* depth_tex;
+    Texture* tex;
     uint64_t fp_word;
     bool fp_dummy;
     bool nonzero_dummy;
@@ -183,6 +184,7 @@ template <typename StillResolvedFn, typename ZeroSampFn, typename TouchFn, typen
         out.img = {zs, dummy_view, VK_IMAGE_LAYOUT_GENERAL};
         out.sampled_tex = nullptr;
         out.depth_tex = nullptr;
+        out.tex = nullptr;
         out.fp_word = ((uint64_t)st.slot0_ver << 20);
         out.fp_dummy = true;
         out.nonzero_dummy = false;
@@ -211,6 +213,7 @@ template <typename StillResolvedFn, typename ZeroSampFn, typename TouchFn, typen
                 out.img = {e.sampler, dummy_view, VK_IMAGE_LAYOUT_GENERAL};
                 out.sampled_tex = nullptr;
                 out.depth_tex = nullptr;
+                out.tex = nullptr;
                 out.fp_word = ((uint64_t)e.slot_ver << 20) | (handle & 0xFFFFFu);
                 out.fp_dummy = false;
                 out.nonzero_dummy = true;
@@ -222,6 +225,7 @@ template <typename StillResolvedFn, typename ZeroSampFn, typename TouchFn, typen
                        depth_img ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL};
             out.sampled_tex = (e.tex && e.tex->gpu_written) ? e.tex : nullptr;
             out.depth_tex = depth_img ? e.tex : nullptr;
+            out.tex = e.tex;
             out.fp_word = ((uint64_t)e.slot_ver << 20) | (handle & 0xFFFFFu);
             out.fp_dummy = false;
             out.nonzero_dummy = false;

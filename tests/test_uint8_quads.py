@@ -20,14 +20,44 @@ RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = r"""
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 enum VkIndexType { VK_INDEX_TYPE_UINT16 = 0, VK_INDEX_TYPE_UINT32 = 1, VK_INDEX_TYPE_UINT8_EXT = 1000265000 };
 enum { NVN_DRAW_PRIMITIVE_TRIANGLES = 0x4, NVN_DRAW_PRIMITIVE_QUADS = 0x7 };
 using VkCommandBuffer = int;
 using VkBuffer = int;
+using VkDeviceSize = uint64_t;
+static void logf(const char*, ...) {}
+struct nvn_va_st { uint32_t fmt = 0, stream = 15, offset = 0; };
+struct nvn_vstream { uint32_t stride = 0, divisor = 0; };
+struct nvn_vbuf { uint64_t address = 0, size = 0; };
+struct NvnState {
+    nvn_va_st vattr[16]{};
+    nvn_vstream vstream[16]{};
+    nvn_vbuf vbuf[16]{};
+    uint32_t nvattr = 0;
+    struct { bool dt = false; } ds;
+};
+namespace Shader {
+namespace IR { enum class Attribute { Generic0X }; }
+struct Info {
+    struct Loads {
+        struct Mask { void reset(size_t) {} bool none() const { return false; } } mask;
+        bool Generic(int) const { return false; }
+    } loads;
+    bool loads_indexed_attributes = false;
+};
+}  // namespace Shader
+struct Program { uint64_t key = 0; };
+const Shader::Info* vertex_info(const Program&) { static Shader::Info i; return &i; }
+struct Cb { struct { bool on = false; } vertex_set; bool vb_valid = true; } cb;
+void vkCmdBindVertexBuffers2(VkCommandBuffer, uint32_t, uint32_t, const VkBuffer*, const VkDeviceSize*,
+                             const VkDeviceSize*, const VkDeviceSize*) {}
 int skipped, draws, binds, bound_type = -1, drawn_count, drawn_instances;
 #define SKIP_HERE() { ++skipped; return; }
 struct Dev { bool index_uint8 = false; } dev;
@@ -56,6 +86,9 @@ struct DrawArgs {
 };
 void draw(const DrawArgs& d) {
     VkCommandBuffer cmd = 0;
+    NvnState s;
+    Program prog;
+    const Program& p = prog;
 @BLOCK@
 }
 int failures;

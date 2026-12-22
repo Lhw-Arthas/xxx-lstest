@@ -52,6 +52,15 @@ int main(void) {
     d.flags = 0, d.width = 1920, d.height = 1080, d.levels = 1;
     nvn_tex_layout(&d, &L);
     CHECK(L.size == 8847360);
+    /* a 3D texture's block depth is the smallest power of two covering its slices, at most 16 GOBs */
+    const struct { uint32_t depth; unsigned tileD; } vols[] = {
+        {1, 0}, {2, 1}, {3, 2}, {4, 2}, {5, 3}, {8, 3}, {9, 4}, {16, 4}, {17, 4}};
+    d.target = 2, d.format = 0x42, d.width = 256, d.height = 128, d.levels = 1;
+    for (size_t i = 0; i < sizeof vols / sizeof *vols; i++) {
+        d.depth = vols[i].depth;
+        nvn_tex_layout(&d, &L);
+        CHECK(L.tileH == 0 && L.tileD == vols[i].tileD);
+    }
     printf("PASS: texture storage covers the game's sizes, and a level count cannot loop\n");
     return 0;
 }

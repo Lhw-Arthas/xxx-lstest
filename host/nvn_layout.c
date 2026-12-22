@@ -146,7 +146,14 @@ void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
             tileH = pick_tile(gobs > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)gobs);
         }
     }
-    else if (dpl == 3) tileD = pick_tile(z + z / 2);
+    else if (dpl == 3) {
+        /* (reference nvn_texture_layout.cpp: volume_block_depth) the smallest power of two covering the slices, at most
+           16 GOBs deep. The old depth*1.5 rule picked 4 for 5 slices and 8 for 9-10, scrambling pre-tiled 3D data
+           (the 256x128x8 BC4 lightning flipbook). */
+        unsigned depth_blocks = 1, depth_shift = 0;
+        while (depth_blocks < z && depth_blocks < 16) { depth_blocks <<= 1; depth_shift++; }
+        tileD = depth_shift;
+    }
     uint64_t ls = layer_bytes(d, dpl, layered, w, h, z, tileH, tileD, t);
     /* NVN v55 sdk+0x4429c8 compares the default footprint against one-GOB tiles for MINIMAL_LAYOUT. Keep the default if
        equal; otherwise use tile H=D=0. Packaged layouts override this choice */
