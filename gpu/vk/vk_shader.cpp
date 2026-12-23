@@ -2311,14 +2311,25 @@ std::string program_textures(const NvnState& s, const Program& p) {
             nvn_tex t;
             nvn_view v;
             bool has_view = false;
-            char b[160];
+            char b[320];
             const bool known = h && texture_of(s.trace_tex_pool, (int)(h & 0xFFFFF), &t, &v, &has_view);
             if (known)
-                snprintf(b, sizeof b, " tex %#x %ux%ux%u fmt %#x target %d view %d", h, (unsigned)t.d.width, (unsigned)t.d.height, (unsigned)t.d.depth,
-                         (unsigned)t.d.format, (int)t.d.target, (int)has_view);
+                snprintf(b, sizeof b, " tex %#x %ux%ux%u fmt %#x target %d view %d lv %u fl %#x th %u td %u pkg %d/%02x",
+                         h, (unsigned)t.d.width, (unsigned)t.d.height, (unsigned)t.d.depth,
+                         (unsigned)t.d.format, (int)t.d.target, (int)has_view, (unsigned)t.d.levels, (unsigned)t.d.flags,
+                         (unsigned)t.L.tileH, (unsigned)t.L.tileD, (int)t.has_layout,
+                         (unsigned)(t.has_layout ? t.layout[0] : 0));
             else
                 snprintf(b, sizeof b, " tex %#x (not registered)", h);
             out += b;
+            nvn_samp_par sp{};
+            if (h && sampler_of(s.trace_samp_pool, (int)(h >> 20), &sp)) {
+                char sb[160];
+                snprintf(sb, sizeof sb, " smp %#x min %u mag %u ws %u wt %u wr %u cmp %u/%u bias %.2f",
+                         h >> 20, (unsigned)sp.minf, (unsigned)sp.magf, (unsigned)sp.ws, (unsigned)sp.wt,
+                         (unsigned)sp.wr, (unsigned)sp.cmp_mode, (unsigned)sp.cmp_func, (double)sp.lod_bias);
+                out += sb;
+            }
         }
     return out;
 }

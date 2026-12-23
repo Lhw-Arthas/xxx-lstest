@@ -3354,6 +3354,11 @@ void nvn_output_preview_poll(Ctx *c) {
 #define XC3_RES_LADDER1_VA 0x8150D08CULL  /* mode 1/2 ladder: 1.3333, 1.2667, 1.1667, 1.0667, 1.0, 1.0 */
 #define XC3_RES_LADDER2_VA 0x8150D0A4ULL  /* other-mode ladder: 0.6667, 0.6333, 0.5833, 0.5333, 0.5, 0.5 */
 #define XC3_RES_MODE3_VA 0x814FAB40ULL    /* mode 3 heights: 900, 864, 786, 720, 648, 630, 590, 540 */
+#define XC3_RES_PLATFORM_PTR_VA 0x81B2CA28ULL /* *off_7101ACAC98: graphics platform manager */
+#define XC3_RES_PLATFORM_MODES_OFF 24184u     /* platform->upscaler mode table holder */
+#define XC3_RES_MODE_STRIDE 528u              /* one upscaler mode record */
+#define XC3_RES_MODE_NUM_OFF 1332u            /* numerator byte read by sub_71011BE300 */
+#define XC3_RES_MODE_DEN_OFF 1333u            /* denominator byte */
 
 typedef struct {
     int saved;            /* the dynamic-resolution object's fields below were saved from d */
@@ -3378,6 +3383,13 @@ typedef struct {
     int mode3_saved;
     uint64_t mode3_va;
     float orig_mode3;
+    int v5_saved;         /* Gfx+6440: the quality render-scale ratio (0.333..1.0) */
+    uint64_t v5_gfx;
+    float orig_v5;
+    int mode_n;           /* platform upscaler mode records whose ratio was overridden */
+    uint64_t mode_addr[8];
+    uint8_t mode_orig_num[8];
+    uint8_t mode_orig_den[8];
 } xc3_res_patch;
 static xc3_res_patch xc3_res;
 
@@ -3466,9 +3478,18 @@ static void xc3_res_restore(void) {
         xc3_wr_f32(XC3_RES_LADDER2_VA, xc3_res.orig_l2);
         if (xc3_res.mode3_saved) xc3_wr_f32(xc3_res.mode3_va, xc3_res.orig_mode3);
     }
+    if (xc3_res.v5_saved && hos_mem_region(xc3_res.v5_gfx, 6444))
+        xc3_wr_f32(xc3_res.v5_gfx + 6440, xc3_res.orig_v5);
+    for (int i = 0; i < xc3_res.mode_n; i++) {
+        if (!hos_mem_region(xc3_res.mode_addr[i], 2)) continue;
+        xc3_wr_u8(xc3_res.mode_addr[i], xc3_res.mode_orig_num[i]);
+        xc3_wr_u8(xc3_res.mode_addr[i] + 1, xc3_res.mode_orig_den[i]);
+    }
+    xc3_res.mode_n = 0;
     xc3_res.saved = 0;
     xc3_res.tables_saved = 0;
     xc3_res.mode3_saved = 0;
+    xc3_res.v5_saved = 0;
     xc3_res.robj_n = 0;
     xc3_res.cfg_n = 0;
 }
@@ -3525,6 +3546,97 @@ static void xc3_res_state_log(uint64_t g, uint64_t d, int percent, int quality, 
             (unsigned long long)cfg, cflags, cw, ch, cbw, cbh, csw, csh, c2w, c2h,
             (unsigned long long)r0, aa0, (double)fb40, (double)fb80, (double)sc0x, (double)sc0y, st0,
             (unsigned long long)r1, aa1, (double)fb41, (double)fb81, (double)sc1x, (double)sc1y, st1);
+    int c3aw = 0, c3ah = 0;
+    if (cfg && hos_mem_region(cfg, 0x58)) {
+        xc3_rd_i32(cfg + 32, &c3aw); xc3_rd_i32(cfg + 36, &c3ah);
+    }
+    uint8_t u117876 = 0, u117878 = 0;
+    xc3_rd_u8(g + 117876, &u117876);
+    xc3_rd_u8(g + 117878, &u117878);
+    uint64_t gfx = 0, qobj = 0;
+    int g6400 = -1, g6416 = -1, g6420 = 0, g6424 = 0;
+    int q24 = 0, q28 = 0, q32 = 0, q48 = 0, q52 = 0, q56 = 0, q60 = 0;
+    xc3_rd_u64(g + 120, &gfx);
+    if (gfx && hos_mem_region(gfx, 6444)) {
+        xc3_rd_i32(gfx + 6400, &g6400);
+        xc3_rd_i32(gfx + 6416, &g6416);
+        xc3_rd_i32(gfx + 6420, &g6420);
+        xc3_rd_i32(gfx + 6424, &g6424);
+        xc3_rd_u64(gfx + 6432, &qobj);
+        if (qobj && hos_mem_region(qobj, 68)) {
+            xc3_rd_i32(qobj + 24, &q24); xc3_rd_i32(qobj + 28, &q28);
+            xc3_rd_i32(qobj + 32, &q32); xc3_rd_i32(qobj + 48, &q48);
+            xc3_rd_i32(qobj + 52, &q52); xc3_rd_i32(qobj + 56, &q56);
+            xc3_rd_i32(qobj + 60, &q60);
+        }
+    }
+    float rsharp = 0, rin0 = 0, rin1 = 0, rcp0 = 0, rcp1 = 0;
+    int32_t rstage0 = -1;
+    if (r0 && hos_mem_region(r0, 0xB10)) {
+        xc3_rd_f32(r0 + 2776, &rsharp);
+        xc3_rd_f32(r0 + 2792, &rin0); xc3_rd_f32(r0 + 2796, &rin1);
+        xc3_rd_f32(r0 + 2800, &rcp0); xc3_rd_f32(r0 + 2804, &rcp1);
+        xc3_rd_i32(r0 + 2808, &rstage0);
+    }
+    float ga0 = 0, ga4 = 0, ga8 = 0, gac0 = 0, gac1 = 0, ge8 = 0, gec = 0, gf0 = 0, gf4 = 0;
+    const uint64_t gb = g + 0x4000;
+    if (hos_mem_region(gb + 0xAB0, 0x044) && hos_mem_region(gb + 0xAE8, 0x010)) {
+        xc3_rd_f32(gb + 0xAB0, &ga0);
+        xc3_rd_f32(gb + 0xAB4, &ga4);
+        xc3_rd_f32(gb + 0xAB8, &ga8);
+        xc3_rd_f32(gb + 0xABC, &gac0);
+        xc3_rd_f32(gb + 0xAC0, &gac1);
+        xc3_rd_f32(gb + 0xAE8, &ge8);
+        xc3_rd_f32(gb + 0xAEC, &gec);
+        xc3_rd_f32(gb + 0xAF0, &gf0);
+        xc3_rd_f32(gb + 0xAF4, &gf4);
+    }
+    uint64_t plat = 0, modes = 0, mtable = 0;
+    int32_t mode_count = 0;
+    uint8_t mnum = 0, mden = 0;
+    if (xc3_rd_u64(XC3_RES_PLATFORM_PTR_VA, &plat) && plat &&
+        xc3_rd_u64(plat + XC3_RES_PLATFORM_MODES_OFF, &modes) && modes &&
+        xc3_rd_u64(modes, &mtable) && mtable) {
+        xc3_rd_i32(modes + 16, &mode_count);
+        if (mode_res >= 0 && mode_res <= 32) {
+            const uint64_t a = mtable + (uint64_t)mode_res * XC3_RES_MODE_STRIDE + XC3_RES_MODE_NUM_OFF;
+            xc3_rd_u8(a, &mnum); xc3_rd_u8(a + 1, &mden);
+        }
+    }
+    float g1928 = 0.0f;
+    int g18b0 = 0, g18b4 = 0, g1eb8 = 0, g2808 = 0;
+    xc3_rd_f32(g + 6440, &g1928);
+    xc3_rd_i32(g + 6320, &g18b0); xc3_rd_i32(g + 6324, &g18b4);
+    xc3_rd_i32(g + 7864, &g1eb8);
+    xc3_rd_i32(g + 10248, &g2808);
+    uint64_t gsub = 0, gstate = 0, groot = 0;
+    float q1928 = 0.0f, r1928 = 0.0f;
+    int q18b0 = 0, q18b4 = 0, q1eb8 = 0, q2808 = 0;
+    int r18b0 = 0, r18b4 = 0, r1eb8 = 0, r2808 = 0;
+    if (xc3_rd_u64(g + 0xF0, &gsub) && gsub && xc3_rd_u64(gsub + 0x2978, &gstate) && gstate &&
+        hos_mem_region(gstate, 0x2810)) {
+        xc3_rd_f32(gstate + 0x1928, &q1928);
+        xc3_rd_i32(gstate + 0x18B0, &q18b0); xc3_rd_i32(gstate + 0x18B4, &q18b4);
+        xc3_rd_i32(gstate + 0x1EB8, &q1eb8);
+        xc3_rd_i32(gstate + 0x2808, &q2808);
+    }
+    if (xc3_rd_u64(g + 0x70, &groot) && groot && hos_mem_region(groot, 0x2810)) {
+        xc3_rd_f32(groot + 0x1928, &r1928);
+        xc3_rd_i32(groot + 0x18B0, &r18b0); xc3_rd_i32(groot + 0x18B4, &r18b4);
+        xc3_rd_i32(groot + 0x1EB8, &r1eb8);
+        xc3_rd_i32(groot + 0x2808, &r2808);
+    }
+    hos_log("nvn: XC3 res detail: cfg out %dx%d; G117876 %u G117878 %u; gfx6400 %d g6416 %d g6420 %dx%d q 0x%llx q24/28/32 %d/%d/%d dims %dx%d/%dx%d; G+1928 %.4f G+18b0/b4 %d/%d G+1eb8 %d G+2808 %d; gsub 0x%llx gstate 0x%llx q+1928 %.4f q+18b0/b4 %d/%d q+1eb8 %d q+2808 %d; root 0x%llx root+1928 %.4f root+18b0/b4 %d/%d root+1eb8 %d root+2808 %d; r0 sharp %.3f scaleIn %.3f %.3f copy %.3f %.3f st %d; g4000 %.3f/%.3f/%.3f/%.3f/%.3f sec %.3f/%.3f/%.3f/%.3f; r0sec %.3f/%.3f/%.3f/%.3f; mode %d %u/%u n %d",
+            c3aw, c3ah, u117876, u117878, g6400, g6416, g6420, g6424,
+            (unsigned long long)qobj, q24, q28, q32, q48, q52, q56, q60,
+            (double)g1928, g18b0, g18b4, g1eb8, g2808,
+            (unsigned long long)gsub, (unsigned long long)gstate, (double)q1928, q18b0, q18b4, q1eb8, q2808,
+            (unsigned long long)groot, (double)r1928, r18b0, r18b4, r1eb8, r2808,
+            (double)rsharp, (double)rin0, (double)rin1, (double)rcp0, (double)rcp1, rstage0,
+            (double)ga0, (double)ga4, (double)ga8, (double)gac0, (double)gac1,
+            (double)ge8, (double)gec, (double)gf0, (double)gf4,
+            (double)rin0, (double)rin1, (double)rcp0, (double)rcp1,
+            mode_res, mnum, mden, mode_count);
 }
 static void xc3_render_resolution_tick(void) {
     if (strncmp(hos_main_build_id, XC3_BUILD_PREFIX, sizeof XC3_BUILD_PREFIX - 1)) return;
@@ -3578,9 +3690,66 @@ static void xc3_render_resolution_tick(void) {
     /* sub_7100FF0000(G): whether the renderer takes its upscaling path (G+19276 == 1 and Gfx->6288->632 bit 0). */
     int upscale = 0;
     uint8_t u16 = 0;
-    uint64_t up = 0, upb = 0;
+    uint64_t up = 0;
+    uint8_t upb = 0;
     if (gfx && xc3_rd_u8(g + 19276, &u16) && u16 == 1 && xc3_rd_u64(gfx + 6288, &up) && up &&
         hos_mem_region(up, 633) && xc3_rd_u8(up + 632, &upb) && (upb & 1)) upscale = 1;
+
+    /* Gfx+0x1928 is the quality render-scale ratio (0.333 in quality mode 1 here). sub_7100FCC850 uses it for
+       modes 1/2, sub_7100FEB640 derives its s50/s52 view scales from it, and sub_71012345A0 copies it into a
+       post-process UBO. Patching only the ladders/D moves the render targets; leaving this ratio at the old
+       upscaler size keeps half-res effect coordinates and screen-space effects sized for the old target. */
+    if (gfx) {
+        float cur = 0;
+        if (xc3_rd_f32(gfx + 6440, &cur)) {
+            if (!xc3_res.v5_saved || xc3_res.v5_gfx != gfx) {
+                xc3_res.v5_gfx = gfx;
+                xc3_res.orig_v5 = cur;
+                xc3_res.v5_saved = 1;
+            } else if (cur != want && cur != xc3_res.orig_v5) {
+                xc3_res.orig_v5 = cur;   /* the game changed quality mode while fixed */
+            }
+            if (cur != want) xc3_wr_f32(gfx + 6440, want);
+            v5 = want;
+        }
+    }
+
+    /* sub_7100FCCD30 (Gfx+6420/6424 and the Gfx+6432 object's render size) and sub_7101080D00's target set
+       read the upscaler's mode ratio through sub_7100FBB4B0 (sub_71011BE300's byte pair at +1332/+1333).  That
+       ratio stayed at the upscaler's old 1/2 while the rest of the 3D set followed the fixed percentage, so
+       the lighting/effect targets (slots 75..78) and the Gfx+6432 object kept the old size.  Keep the active
+       mode record (and mode 7, which sub_7101080D00 selects from the frozen level table) at the chosen share. */
+    uint64_t plat = 0, modes = 0, mode_table = 0;
+    if (xc3_rd_u64(XC3_RES_PLATFORM_PTR_VA, &plat) && plat &&
+        xc3_rd_u64(plat + XC3_RES_PLATFORM_MODES_OFF, &modes) && modes &&
+        xc3_rd_u64(modes, &mode_table) && mode_table) {
+        int32_t mode_count = 0, cur_mode = 7;
+        xc3_rd_i32(modes + 16, &mode_count);
+        if (!xc3_rd_i32(d + 0x4C, &cur_mode)) cur_mode = 7;
+        const int wanted[2] = { cur_mode, 7 };
+        for (int k = 0; k < 2; k++) {
+            if (k == 1 && wanted[0] == 7) continue;
+            const int m = wanted[k];
+            if (m < 0 || m > 32 || (mode_count > 0 && m >= mode_count)) continue;
+            const uint64_t addr = mode_table + (uint64_t)m * XC3_RES_MODE_STRIDE + XC3_RES_MODE_NUM_OFF;
+            uint8_t num = 0, den = 0;
+            if (!xc3_rd_u8(addr, &num) || !xc3_rd_u8(addr + 1, &den) || den == 0) continue;
+            int idx = -1;
+            for (int i = 0; i < xc3_res.mode_n; i++) if (xc3_res.mode_addr[i] == addr) { idx = i; break; }
+            if (idx < 0) {
+                if (xc3_res.mode_n >= 8) continue;
+                idx = xc3_res.mode_n++;
+                xc3_res.mode_addr[idx] = addr;
+                xc3_res.mode_orig_num[idx] = num;
+                xc3_res.mode_orig_den[idx] = den;
+            } else if (num != (uint8_t)percent && num != xc3_res.mode_orig_num[idx]) {
+                xc3_res.mode_orig_num[idx] = num;   /* the game changed modes while fixed */
+                xc3_res.mode_orig_den[idx] = den;
+            }
+            if (num != (uint8_t)percent) xc3_wr_u8(addr, (uint8_t)percent);
+            if (den != 100) xc3_wr_u8(addr + 1, 100);
+        }
+    }
 
     static long long ticks;
     const int loud = xc3_res.applied != percent || (++ticks % 300) == 0;
@@ -3619,7 +3788,9 @@ static void xc3_render_resolution_tick(void) {
         factor = upscale ? 0.5f : 1.0f;
     }
     if (factor < 0.05f) factor = 0.05f;
-    const float max_want = want / factor;
+    /* With quality 1 sub_7100FCC850 either takes its mode table (already solved to want) or, when upscaling is
+       off, uses D+0x1C directly; only the quality-0 path multiplies the stored maximum by 0.5. */
+    const float max_want = (quality == 1) ? want : want / factor;
     xc3_wr_f32(d + 0x1C, max_want);
     xc3_wr_f32(d + 0x24, max_want);
     xc3_wr_u8(d, 1);

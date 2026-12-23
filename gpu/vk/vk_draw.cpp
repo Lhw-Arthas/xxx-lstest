@@ -5525,12 +5525,12 @@ TLS_OBJECT(fb_snapshot_mask, uint32_t)
 TLS_OBJECT(fb_prog, uint64_t)
 thread_local bool fb_last_used = false;
 
-// (reference nvn_replay.cpp shares_image) Two texture objects over one piece of GPU storage (same gpu address) are one
-// image: a sampled texture aliasing a colour target has to be matched to that target as well as the same object.
+// Guest GPU addresses are not Vulkan image identities: the same storage address can have distinct images when its
+// target, extent, mip layout, sample count or format class differs. Match wrappers only when they name one VkImage.
 static bool feedback_same_image(const Texture* a, const Texture* b) {
     if (!a || !b) return false;
     if (a == b) return true;
-    return a->gpu != 0 && a->gpu == b->gpu;
+    return a->image != VK_NULL_HANDLE && a->image == b->image;
 }
 static int feedback_target_index(const Texture* t) {
     if (!t) return -1;
@@ -6508,7 +6508,9 @@ void build_descriptors(const NvnState& s, const Program& p) {
                     const bool depth_img = raw_view && is_depth_texture(tex);
                     if (raw_view && tex && tex->gpu_written) tm_sampled->push_back(tex);
                     if (depth_img) out.depth_samples.push_back({tex, out.imgs.size()});
-                    const VkImageView view = raw_view ? raw_view : (st_dummy_textures += handle != 0, dummy_view);
+                    const VkImageView snap_view = raw_view && tex && !d.is_depth
+                        ? feedback_snapshot_view(tex, vt) : VK_NULL_HANDLE;
+                    const VkImageView view = snap_view ? snap_view : raw_view ? raw_view : (st_dummy_textures += handle != 0, dummy_view);
                     const VkSampler samp = sampler_for(s.trace_samp_pool, (int)(handle >> 20), d.is_depth, tex && tex->levels <= 1);
                     const VkDescriptorImageInfo img{samp, view,
                         depth_img ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL};
@@ -9102,6 +9104,43 @@ void probe_log(uint64_t f) {
         for (const uint32_t slot : {a, b, c})
             for (const std::string& l : probe_ubos[slot]) fprintf(o, "%s%c", l.c_str(), 10);
         fclose(o);
+    }
+}
+// (longshot, diagnosis) the constant buffers of XC3's half-res cloud pipeline and its depth downsample /
+// composite: RX_VK_PASS_TRACE already on, one hex line per buffer around every 600th frame.
+void xc3_ubo_trace(const NvnState& s, const Program& p) {
+    static const bool on = pass_trace_on();
+    if (!on) return;
+    static const uint64_t keys[] = {
+        0x30004d29cbe00f92ull, 0xf34e38c64874faa3ull, 0x983b0e0bdb6218b2ull,
+        0xea572f21e1d9ad36ull, 0x2768006207cf4b37ull, 0x6b3b90009d7eba18ull,
+    };
+    int slot = -1;
+    for (int i = 0; i < (int)(sizeof keys / sizeof keys[0]); i++) if (keys[i] == p.key) { slot = i; break; }
+    if (slot < 0) return;
+    const uint64_t f = texture_frame_no();
+    if (f < 300 || (f % 600) != 0) return;
+    static uint64_t last_f[6];
+    if (last_f[slot] == f) return;
+    last_f[slot] = f;
+    for (const Stage& st : p.stages) {
+        const int ns = std::clamp(st.nvn_stage, 0, kNvnStages - 1);
+        for (int i = 0; i < 8; i++) {
+            const nvn_p_bind_buf& u = s.ubo[ns][i];
+            if (!u.addr || !(i + 3 < Shader::Info::MAX_CBUFS && st.info.constant_buffer_used_sizes[i + 3])) continue;
+            uint8_t b[320];
+            const uint64_t k = std::min<uint64_t>(u.size ? u.size : sizeof b, sizeof b);
+            if (!memory_read_as_submitted(u.addr, b, k)) continue;
+            char line[800];
+            int n = snprintf(line, sizeof line, "vk: XC3UBO f%llu %016llx s%d c%d +%#llx %llu:", (unsigned long long)f,
+                             (unsigned long long)p.key, ns, i + 3, (unsigned long long)u.addr, (unsigned long long)k);
+            for (uint64_t j = 0; j + 4 <= k && n + 10 < (int)sizeof line; j += 4) {
+                uint32_t w;
+                std::memcpy(&w, b + j, 4);
+                n += snprintf(line + n, sizeof line - (size_t)n, " %08x", w);
+            }
+            logf("%s", line);
+        }
     }
 }
 
@@ -13065,6 +13104,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         }
     }
     probe_draw(s, p, ps.draws);   // (longshot: RX_VK_PROBE)
+    xc3_ubo_trace(s, p);          // (longshot: RX_VK_PASS_TRACE, cloud pipeline constants)
     gprof_run(cmd, p.key);   // (RX_VK_PASS_TIMING=2)
     ps.prog = p.key;
     if (!ps.first_prog) ps.first_prog = p.key;
