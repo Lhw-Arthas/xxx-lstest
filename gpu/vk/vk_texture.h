@@ -59,6 +59,7 @@ struct Texture {
     uint64_t gpu = 0, guest = 0, guest_size = 0;   // storage (GPU address, guest address, bytes)
     nvn_texdesc d{};
     nvn_texlayout L{};
+    int decode_tile_h = -1;   // (longshot) level-0 block height chosen from the guest data's seams (-1: host layout)
     int nvn_format = 0;       // the format it was made for
     // contents
     bool uploaded = false;    // from guest memory, as of upload_gen

@@ -7600,6 +7600,8 @@ struct Pass {
     uint32_t wm_or = 0, wm_n = 0;   // (RX_VK_PASS_TRACE: the colour write masks its draws set, target 0, and the targets)
     int clears = 0;          // (RX_VK_PASS_TRACE: its clears, and the first program it drew with)
     uint64_t first_prog = 0;
+    uint64_t progs[16]{};    // (RX_VK_PASS_TRACE: up to 16 distinct program keys this pass drew with)
+    int nprogs = 0;
     VkFormat format0 = VK_FORMAT_UNDEFINED;
     std::vector<const Texture*> sampled;   // First six distinct samples for pass tracing only.
     uint16_t sampled_targets = 0;          // (colour i bit i, depth bit 8: targets earlier draws sampled)
@@ -7806,7 +7808,7 @@ void begin_pass(VkCommandBuffer cmd, const Targets& at, VkImageAspectFlags depth
     gprof_begin(cmd);
     ps.draws = 0, ps.format0 = at.n ? at.color_format[0] : at.depth_format;
     ps.wm_or = 0, ps.wm_n = 0;
-    ps.clears = 0, ps.first_prog = 0;
+    ps.clears = 0, ps.first_prog = 0, ps.nprogs = 0;
     ps.sampled.clear(), ps.sampled_targets = 0, ps.written = 0;
     vkCmdBeginRendering(cmd, &ri);
     ps.open = true;
@@ -9114,13 +9116,15 @@ void xc3_ubo_trace(const NvnState& s, const Program& p) {
     static const uint64_t keys[] = {
         0x30004d29cbe00f92ull, 0xf34e38c64874faa3ull, 0x983b0e0bdb6218b2ull,
         0xea572f21e1d9ad36ull, 0x2768006207cf4b37ull, 0x6b3b90009d7eba18ull,
+        0x23d21cd22f7578fdull, 0xdd873a942d485b63ull, 0x8910417112cba68aull,
+        0x66510f83ba988869ull, 0xc37ea66b64905e5dull,
     };
     int slot = -1;
     for (int i = 0; i < (int)(sizeof keys / sizeof keys[0]); i++) if (keys[i] == p.key) { slot = i; break; }
     if (slot < 0) return;
     const uint64_t f = texture_frame_no();
     if (f < 300 || (f % 600) != 0) return;
-    static uint64_t last_f[6];
+    static uint64_t last_f[11];
     if (last_f[slot] == f) return;
     last_f[slot] = f;
     for (const Stage& st : p.stages) {
@@ -9181,11 +9185,17 @@ void end_pass(VkCommandBuffer cmd) {
         int k = 0;
         for (size_t i = 0; i < ps.sampled.size() && i < 6 && k < 140; i++)
             k += snprintf(sampled + k, sizeof sampled - k, " %#llx", (unsigned long long)ps.sampled[i]->gpu);
+        char all[400] = "";
+        if (ps.draws <= 32 && ps.nprogs > 0) {
+            int a = 0;
+            for (int i = 0; i < ps.nprogs && a + 20 < (int)sizeof all; i++)
+                a += snprintf(all + a, sizeof all - (size_t)a, " %016llx", (unsigned long long)ps.progs[i]);
+        }
         trace_line("pass %ux%u f%d %dc%s wm%x/%u: %d draws %d clears, c0 %#llx/%u, depth %#llx/%u, progs %016llx..%016llx, "
-                   "sampled%s", ps.width, ps.height, (int)ps.format0, ps.n, ps.depth ? "+d" : "", ps.wm_or, ps.wm_n, ps.draws,
+                   "sampled%s, allprogs%s", ps.width, ps.height, (int)ps.format0, ps.n, ps.depth ? "+d" : "", ps.wm_or, ps.wm_n, ps.draws,
                    ps.clears, (unsigned long long)(ps.n && ps.tex[0] ? ps.tex[0]->gpu : 0), ps.layer[0],
                    (unsigned long long)(ps.depth_tex ? ps.depth_tex->gpu : 0), ps.depth_layer,
-                   (unsigned long long)ps.first_prog, (unsigned long long)ps.prog, sampled);
+                   (unsigned long long)ps.first_prog, (unsigned long long)ps.prog, sampled, all);
     }
     if (gprof_on()) {
         char label[160];
@@ -13108,6 +13118,11 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     gprof_run(cmd, p.key);   // (RX_VK_PASS_TIMING=2)
     ps.prog = p.key;
     if (!ps.first_prog) ps.first_prog = p.key;
+    if (pass_trace_on() && ps.nprogs < 16) {
+        bool seen = false;
+        for (int i = 0; i < ps.nprogs; i++) if (ps.progs[i] == p.key) { seen = true; break; }
+        if (!seen) ps.progs[ps.nprogs++] = p.key;
+    }
     if (pass_trace_on() && ps.sampled.size() < 6) {
         for (const Texture* t : gfx_sampled()) {
             if (!t || std::find(ps.sampled.begin(), ps.sampled.end(), t) != ps.sampled.end()) continue;
@@ -17643,7 +17658,7 @@ void record_draw(const NvnState& s, const Program& p, const DrawArgs& d, const T
     }
     {
         static std::atomic<int> told{0};
-        if (told++ < 300) logf("vk: record: %s", line);
+        if (told++ < 2000) logf("vk: record: %s", line);
     }
     // (RX_VK_RECORD_FLOATS=<words>: the fragment stage's first uniform buffer as floats, each draw, one line: which constant does what)
     static const int words = getenv("RX_VK_RECORD_FLOATS") ? atoi(getenv("RX_VK_RECORD_FLOATS")) : 0;

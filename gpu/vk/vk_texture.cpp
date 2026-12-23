@@ -1465,6 +1465,7 @@ LevelGeo level_geo(const Texture& tex, uint32_t level) {   // (level: the image'
     g.th = (g.h + tex.block_h - 1) / tex.block_h;
     g.td = g.d;
     host->tex_level_tiles(&tex.d, gl, &g.tile_h, &g.tile_d);
+    if (gl == 0 && tex.decode_tile_h >= 0 && g.tile_d == 0) g.tile_h = (unsigned)tex.decode_tile_h;
     const uint64_t gobs_x = ((uint64_t)g.tw * tex.bpb + 63) / 64;
     const uint64_t rows_y = (g.th + (8ull << g.tile_h) - 1) >> (3 + g.tile_h);
     const uint64_t slices = (g.td + (1ull << g.tile_d) - 1) >> g.tile_d;
@@ -1497,6 +1498,74 @@ const uint8_t* guest_bytes(uint64_t gpu, uint64_t n, std::vector<uint8_t>& scrat
         for (uint64_t at = 0; at < n; at += 0x10000) host->gpu_read(gpu + at, scratch.data() + at, std::min<uint64_t>(0x10000, n - at));
     }
     return scratch.data();
+}
+
+/// The seam energy of a BC1 block-linear level decoded with tile_h: the sum of neighbouring blocks' endpoint-colour
+/// differences across the whole image. A pre-tiled layout decoded with the wrong block height scrambles GOB groups and
+/// raises this; the real layout is the lower one.
+uint64_t bc1_seam_score(std::span<const uint8_t> raw, uint32_t tw, uint32_t th, unsigned tile_h) {
+    const size_t n = (size_t)tw * th;
+    if (!n || n > (size_t)-1 / 8) return UINT64_MAX;
+    std::vector<uint8_t> lin(n * 8);
+    if (!texdecode::deswizzle(std::span<uint8_t>(lin.data(), lin.size()), raw, 8, tw, th, 1, tile_h, 0, true))
+        return UINT64_MAX;
+    struct C { uint16_t r, g, b; };
+    std::vector<C> col(n);
+    for (size_t i = 0; i < n; i++) {
+        const uint8_t* b = &lin[i * 8];
+        const unsigned c0 = b[0] | (unsigned)b[1] << 8, c1 = b[2] | (unsigned)b[3] << 8;
+        col[i].r = (uint16_t)((((c0 >> 11) & 31) + ((c1 >> 11) & 31)) * 255 / 31);
+        col[i].g = (uint16_t)((((c0 >> 5) & 63) + ((c1 >> 5) & 63)) * 255 / 63);
+        col[i].b = (uint16_t)(((c0 & 31) + (c1 & 31)) * 255 / 31);
+    }
+    auto diff = [](const C& a, const C& b) -> uint64_t {
+        const unsigned dr = a.r > b.r ? a.r - b.r : b.r - a.r;
+        const unsigned dg = a.g > b.g ? a.g - b.g : b.g - a.g;
+        const unsigned db = a.b > b.b ? a.b - b.b : b.b - a.b;
+        return (uint64_t)dr + dg + db;
+    };
+    uint64_t sum = 0;
+    for (uint32_t y = 0; y < th; y++)
+        for (uint32_t x = 0; x < tw; x++) {
+            const size_t i = (size_t)y * tw + x;
+            if (x + 1 < tw) sum += diff(col[i], col[i + 1]);
+            if (y + 1 < th) sum += diff(col[i], col[i + tw]);
+        }
+    return sum;
+}
+
+/// (longshot) host/nvn_layout.c forces single-level BC1 2D textures to tileH=2 for the upgrade pack's UI atlases,
+/// but the base game's pre-tiled BC1 textures follow the automatic height*1.5 rule (the sky clouds' 256^2/2048^2
+/// textures are tileH 3/4). Where the automatic choice differs, pick the one whose decoded block seams are smoother.
+void choose_bc1_decode_tile_h(Texture& tex) {
+    if (tex.decode_tile_h >= 0) return;
+    const LevelGeo base = level_geo(tex, 0);
+    unsigned auto_h = 0;
+    {
+        const uint64_t rows = base.th;
+        const uint64_t gobs = (rows + rows / 2) / 8;
+        auto_h = gobs >= 16 ? 4 : gobs >= 8 ? 3 : gobs >= 4 ? 2 : gobs >= 2 ? 1 : 0;
+    }
+    if (tex.skip || tex.levels != 1 || tex.layers != 1 || tex.type != VK_IMAGE_TYPE_2D ||
+        tex.d.target != NVN_TEXTURE_TARGET_2D || tex.d.format != NVN_FORMAT_RGBA_DXT1 || (tex.d.samples > 1) ||
+        tex.block_w != 4 || tex.block_h != 4 || tex.bpb != 8 || base.td != 1 || base.tile_d != 0 ||
+        base.tile_h != 2 || auto_h == 2 || base.offset >= tex.guest_size || base.swizzled > tex.guest_size - base.offset) {
+        tex.decode_tile_h = (int)base.tile_h;
+        return;
+    }
+    std::vector<uint8_t> scratch;
+    const uint8_t* raw = guest_bytes(tex.gpu + base.offset, base.swizzled, scratch);
+    const uint64_t s_host = bc1_seam_score(std::span<const uint8_t>(raw, base.swizzled), base.tw, base.th, base.tile_h);
+    const uint64_t s_auto = bc1_seam_score(std::span<const uint8_t>(raw, base.swizzled), base.tw, base.th, auto_h);
+    unsigned chosen = base.tile_h;
+    if (s_auto != UINT64_MAX && (s_host == UINT64_MAX || s_auto * 100 < s_host * 98)) chosen = auto_h;
+    tex.decode_tile_h = (int)chosen;
+    static std::atomic<int> told{0};
+    if (told.fetch_add(1) < 64)
+        logf("vk: BC1 layout #%u %ux%u: tileH %u%s (seam %llu vs %llu)", tex.id, tex.d.width, tex.d.height,
+             chosen, chosen != base.tile_h ? " (automatic, from tileH 2)" : " (host rule)",
+             (unsigned long long)(chosen == base.tile_h ? s_host : s_auto),
+             (unsigned long long)(chosen == base.tile_h ? s_auto : s_host));
 }
 
 /// The alpha an RGB format widened to RGBA gets: one in the format's own encoding (by component size alone, SNORM8 read
@@ -3902,6 +3971,7 @@ bool upload_never(const Texture& tex) {
 bool upload_inner(Texture& tex, const Ranges* dirty) {
     PROF(PROF_UPLOAD);
     if (upload_never(tex)) return false;
+    choose_bc1_decode_tile_h(tex);
     const uint64_t total = tex.guest_size;
     st_uploads++;
     {   // RX_VK_LOG_UPLOADS=<present>: the uploads from that present on (200 of them; what churns)
