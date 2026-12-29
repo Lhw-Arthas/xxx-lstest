@@ -6436,6 +6436,7 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
         // without recreating an image from that old descriptor at the reusable reservation.
         const bool dropped_output = output_trial_skip_present(t, trial.native_generation);
         Texture* tex = t && !dropped_output ? texture_for_present(t) : nullptr;
+        if (tex) xc3_note_present_texture(tex->gpu);
         static int logged_p;
         if (logged_p++ < 4)
             logf("vk: present texture %#llx %ux%u format %#x: %s", (unsigned long long)(t ? t->gpu : 0),
@@ -6508,6 +6509,7 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
                        framegen_record(r.cmd, texture_view(tex, t, nullptr, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample), sw,
                                        sh, crop, present_native_pq.load(std::memory_order_relaxed), game_at, game_wait);
         tiny_rt_writeback_drain(completed());   // (RX_VK_TINY_RT_WB: copies the GPU has done before the present's frame bookkeeping)
+        if (tex) xc3_present_composite(r.cmd, tex);
         texture_frame(retired ? swept_upto : completed());
         full_barrier(r.cmd);
         presents++;

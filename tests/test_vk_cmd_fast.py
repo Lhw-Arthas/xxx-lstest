@@ -167,6 +167,8 @@ struct Pass {
     uint32_t wm_or = 0, wm_n = 0;
     int clears = 0;
     uint64_t first_prog = 0;
+    uint64_t progs[16]{};
+    int nprogs = 0;
     VkFormat format0 = VK_FORMAT_UNDEFINED;
     std::vector<const Texture*> sampled;
     uint16_t sampled_targets = 0;
@@ -248,6 +250,10 @@ static bool g_fake_depth_write = false;
 static bool target_write_mask(const Program&, const NvnState&, int i) { return (g_fake_color_mask >> i) & 1; }
 static bool depth_writes_enabled(const NvnState&, const Targets& at) { return g_fake_depth_write && at.depth != nullptr; }
 static bool writes_sampled_target(uint16_t writes, uint16_t sampled_targets) { return (writes & sampled_targets) != 0; }
+static uint32_t g_fb_snapshot_mask = 0, g_fb_inplace_mask = 0;
+static uint32_t fb_snapshot_mask() { return g_fb_snapshot_mask; }
+static uint32_t fb_inplace_mask() { return g_fb_inplace_mask; }
+static bool feedback_same_image(const Texture* a, const Texture* b) { return a == b; }
 
 /* BUILD_DESC_TEMPLATE_ENTRIES */
 /* PACK_TEMPLATE_DATA */
@@ -463,6 +469,20 @@ static void test_rt_serial_and_hazards() {
     g_pass.sampled_targets = 0x1;
     writes = draw_hazards(cmd, p, s, at, samples);
     CHECK(writes == 0x1 && samples == 0 && !g_pass.open && g_end_calls == ends_before + 1);
+
+    // A self-sample on the hardware feedback loop is not a pass hazard for this draw's own target.
+    g_pass = Pass{};
+    g_gfx_sampled = {&col0};
+    g_fb_snapshot_mask = 0, g_fb_inplace_mask = 0;
+    begin_pass(cmd, at);
+    const int ends_fb = g_end_calls;
+    writes = draw_hazards(cmd, p, s, at, samples);
+    CHECK(writes == 0x1 && samples == 0x1 && g_pass.open && g_end_calls == ends_fb);
+    g_fb_inplace_mask = 0x1;
+    writes = draw_hazards(cmd, p, s, at, samples);
+    CHECK(writes == 0x1 && samples == 0 && g_pass.open && g_end_calls == ends_fb);
+    g_gfx_sampled.clear();
+    g_fb_inplace_mask = 0;
 }
 
 static void test_ab_switch() {

@@ -7,9 +7,11 @@ UBO, so screen-space effects and half-res coordinates stayed sized for the old r
 upscaler's own mode table (read by sub_7100FBB4B0 through the platform object) also fed the lighting
 target sizes and Gfx+0x1914/0x1918, so it has to carry the fixed percentage too.
 
-Cuts the resolution helpers out of host/nvn_native.c with a fake guest memory, and checks that a
-fixed 100% run patches Gfx+6440, computes the mode-1 scale as 1.0, patches the upscaler mode
-ratio to 100/100, and restores the old values afterwards.  Run with:
+Cuts the resolution helpers out of host/nvn_native.c with a fake guest memory, and checks that with a
+2560x1440 output and XC3's 3840x2160 BaseResolution a fixed 100% run patches Gfx+6440, computes the
+mode-1 scale as 2/3 (2560x1440, the output size), patches the upscaler mode ratio to 2/3, checks 50%
+maps to 1/3 (1280x720) without overwriting the saved original, and restores the old values afterwards.
+Run with:
   python -I tests/test_xc3_render_resolution_scale.py --cxx <clang>
 """
 import argparse
@@ -42,6 +44,8 @@ static const char hos_main_build_id[] = "test";
 #define XC3_RES_MODE_DEN_OFF 1333u
 static int setting_row = 1;
 #define HOS_SETTING(name, index) setting_row
+static uint32_t out_w = 2560, out_h = 1440;
+uint32_t hos_output_size(int height) { return height ? out_h : out_w; }
 static int in_guest(uint64_t a, uint64_t n) { return a <= sizeof guest && n <= sizeof guest - a; }
 static int hos_mem_region(uint64_t a, uint64_t n) { return in_guest(a, n); }
 static int xc3_rd(uint64_t va, void *out, size_t n) {
@@ -63,7 +67,10 @@ static void xc3_wr_u8(uint64_t va, uint8_t v) { xc3_wr(va, &v, 1); }
 static void xc3_wr_i32(uint64_t va, int32_t v) { xc3_wr(va, &v, 4); }
 static void xc3_wr_u32(uint64_t va, uint32_t v) { xc3_wr(va, &v, 4); }
 static void xc3_wr_f32(uint64_t va, float v) { xc3_wr(va, &v, 4); }
-static int xc3_res_percent(int row) { return row > 0 ? 100 : 0; }
+static int xc3_res_percent(int row) {
+    static const int p[] = {0, 100, 75, 67, 50, 58, 33, 42, 83, 92};
+    return row > 0 && row < (int)(sizeof p / sizeof p[0]) ? p[row] : 0;
+}
 static float xc3_mode3_solve(float want, int v16) { (void)want; (void)v16; return 0.0f; }
 static void xc3_res_restore(void);
 static void xc3_res_state_log(uint64_t g, uint64_t d, int percent, int quality, int upscale, int mode, float v5) {
@@ -100,6 +107,8 @@ int main(void) {
     put_u32(g + 117872, 14);
     put_u8(g + 19276, 1);               /* G+0x4B4C upscale enabled */
     put_u64(g + 2880, cfg);
+    put_u32(cfg + 40, 3840);            /* BaseResolution: 1.5x the 2560x1440 output in quality mode */
+    put_u32(cfg + 44, 2160);
     put_u64(g + 424, robj);
     put_f32(d + 0x1C, 0.94f);
     put_f32(d + 0x24, 0.6f);
@@ -123,18 +132,19 @@ int main(void) {
     const float l2 = get_f32(XC3_RES_LADDER2_VA);
     const float maxs = get_f32(d + 0x1C), mins = get_f32(d + 0x24);
     const float scale = (v5 * 0.75f) * l1;   /* sub_7100FCC850 mode 1 result */
+    const float want = 2560.0f / 3840.0f;    /* 100% of the output_res (2560x1440), not of the 4K base */
     int ok = 1;
-    if (v5 < 0.9999f || v5 > 1.0001f) { printf("FAIL: Gfx+6440 is %.6f, want 1\n", v5); ok = 0; }
-    if (scale < 0.9999f || scale > 1.0001f) { printf("FAIL: mode1 result %.6f, want 1\n", scale); ok = 0; }
-    if (l2 < 0.9999f || l2 > 1.0001f) { printf("FAIL: ladder2[0] %.6f, want 1\n", l2); ok = 0; }
-    if (maxs < 0.9999f || maxs > 1.0001f || mins < 0.9999f || mins > 1.0001f) {
-        printf("FAIL: D max/min %.6f %.6f, want 1 1\n", maxs, mins); ok = 0;
+    if (v5 < want - 0.0001f || v5 > want + 0.0001f) { printf("FAIL: Gfx+6440 is %.6f, want %.6f\n", v5, want); ok = 0; }
+    if (scale < want - 0.0001f || scale > want + 0.0001f) { printf("FAIL: mode1 result %.6f, want %.6f\n", scale, want); ok = 0; }
+    if (l2 < want - 0.0001f || l2 > want + 0.0001f) { printf("FAIL: ladder2[0] %.6f, want %.6f\n", l2, want); ok = 0; }
+    if (maxs < want - 0.0001f || maxs > want + 0.0001f || mins < want - 0.0001f || mins > want + 0.0001f) {
+        printf("FAIL: D max/min %.6f %.6f, want %.6f\n", maxs, mins, want); ok = 0;
     }
     if (xc3_res.orig_v5 < 0.3330f || xc3_res.orig_v5 > 0.3335f) {
         printf("FAIL: saved original v5 %.6f, want 0.3333\n", xc3_res.orig_v5); ok = 0;
     }
-    if (get_u8(rec + XC3_RES_MODE_NUM_OFF) != 100 || get_u8(rec + XC3_RES_MODE_DEN_OFF) != 100) {
-        printf("FAIL: upscaler mode 7 ratio %u/%u, want 100/100\n",
+    if (get_u8(rec + XC3_RES_MODE_NUM_OFF) != 2 || get_u8(rec + XC3_RES_MODE_DEN_OFF) != 3) {
+        printf("FAIL: upscaler mode 7 ratio %u/%u, want 2/3\n",
                get_u8(rec + XC3_RES_MODE_NUM_OFF), get_u8(rec + XC3_RES_MODE_DEN_OFF)); ok = 0;
     }
 
@@ -183,6 +193,34 @@ int main(void) {
         printf("FAIL: Gfx+6432 outside the 1..3 size branch was nudged\n"); ok = 0;
     }
     put_u32(qobj + 28, 1);
+
+    /* 50%: half of the output (1280x720) = 1/3 of the 4K base; the original v5 stays the saved original. */
+    setting_row = 4;
+    put_u32(cfg + 24, 1280);
+    put_u32(cfg + 28, 720);
+    put_u32(gfx + 6420, 1280);
+    put_u32(gfx + 6424, 720);
+    put_u32(qobj + 48, 1280);
+    put_u32(qobj + 52, 720);
+    put_u32(qobj + 56, 1280);
+    put_u32(qobj + 60, 720);
+    xc3_render_resolution_tick();
+    {
+        const float h5 = get_f32(gfx + 6440);
+        const float hl2 = get_f32(XC3_RES_LADDER2_VA);
+        const float hmax = get_f32(d + 0x1C);
+        if (h5 < 0.3332f || h5 > 0.3335f || hl2 < 0.3332f || hl2 > 0.3335f || hmax < 0.3332f || hmax > 0.3335f) {
+            printf("FAIL: 50%% fixed v5 %.6f ladder2 %.6f max %.6f, want 1/3\n", h5, hl2, hmax); ok = 0;
+        }
+        if (get_u8(rec + XC3_RES_MODE_NUM_OFF) != 1 || get_u8(rec + XC3_RES_MODE_DEN_OFF) != 3) {
+            printf("FAIL: 50%% upscaler mode 7 ratio %u/%u, want 1/3\n",
+                   get_u8(rec + XC3_RES_MODE_NUM_OFF), get_u8(rec + XC3_RES_MODE_DEN_OFF)); ok = 0;
+        }
+        if (xc3_res.orig_v5 < 0.3330f || xc3_res.orig_v5 > 0.3335f) {
+            printf("FAIL: changing the row overwrote saved v5 with %.6f\n", xc3_res.orig_v5); ok = 0;
+        }
+    }
+    setting_row = 1;
 
     xc3_res_restore();
     const float rv5 = get_f32(gfx + 6440);

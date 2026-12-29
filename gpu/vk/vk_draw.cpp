@@ -156,6 +156,70 @@ static uint64_t g_xc3_cand_frame = ~0ull;      // (the frame the scene-target ca
 static int g_xc3_cand_n = 0;                   // (scene targets drawn into this frame, the main one has the most draws)
 static struct Xc3SceneCand { Texture* tex; uint32_t draws; } g_xc3_cand[16];
 static bool xc3_dlss_recent_now() { return g_xc3_dlss_ever && texture_frame_no() <= g_xc3_dlss_frame + 2; }
+// (longshot) The window's textures are the ones presented; remember them so the DLSS output can be composited under
+// the final UI pass when the game's own upscaler path leaves it in an offscreen target smaller than the window.
+static std::atomic<uint64_t> g_xc3_window_gpu[4];
+static std::atomic<uint32_t> g_xc3_window_gpu_next{0};
+static uint64_t g_xc3_out_blit_frame = ~0ull;
+static uint64_t g_xc3_window_draw_frame = ~0ull;
+void xc3_note_present_texture(uint64_t gpu) {
+    if (!gpu) return;
+    for (int i = 0; i < 4; i++)
+        if (g_xc3_window_gpu[i].load(std::memory_order_relaxed) == gpu) return;
+    const uint32_t slot = g_xc3_window_gpu_next.fetch_add(1, std::memory_order_relaxed) & 3u;
+    g_xc3_window_gpu[slot].store(gpu, std::memory_order_relaxed);
+}
+static bool xc3_is_window_texture(const Texture* t) {
+    if (!t || !t->gpu) return false;
+    for (int i = 0; i < 4; i++)
+        if (g_xc3_window_gpu[i].load(std::memory_order_relaxed) == t->gpu) return true;
+    return false;
+}
+static bool xc3_window_composite_needed(const Texture* src, uint64_t dst_gpu, uint32_t dst_w, uint32_t dst_h,
+                                        bool window_target, bool dlss_recent, uint64_t blit_frame, uint64_t frame) {
+    if (!src || !window_target || !dlss_recent) return false;
+    if (src->gpu == dst_gpu) return false;
+    if (src->width == dst_w && src->height == dst_h) return false;
+    if (dst_w < src->width || dst_h < src->height) return false;
+    if (blit_frame == frame) return false;
+    return true;
+}
+// (longshot) Frames with no UI/window draw (title logo change, real-time cutscene frames) only clear the presented
+// window target and leave the DLSS output offscreen: composite it before the present, unless the game drew into the
+// window or the draw-time hook already composited it this frame.
+static bool xc3_present_composite_needed(const Texture* src, uint64_t dst_gpu, uint32_t dst_w, uint32_t dst_h,
+                                         bool window_target, bool dlss_recent, uint64_t blit_frame,
+                                         uint64_t draw_frame, uint64_t frame) {
+    if (blit_frame == frame || draw_frame == frame) return false;
+    return xc3_window_composite_needed(src, dst_gpu, dst_w, dst_h, window_target, dlss_recent, blit_frame, frame);
+}
+void xc3_present_composite(VkCommandBuffer cmd, Texture* dst) {
+    if (!dst || !dst->image || dst->format != VK_FORMAT_R8G8B8A8_UNORM || !xc3_is_window_texture(dst)) return;
+    Texture* src = g_xc3_dlss_out_tex;
+    if (!src || !src->image || src->format != VK_FORMAT_R8G8B8A8_UNORM) return;
+    const uint64_t frame = texture_frame_no();
+    if (!xc3_present_composite_needed(src, dst->gpu, dst->width, dst->height, true, xc3_dlss_recent_now(),
+                                      g_xc3_out_blit_frame, g_xc3_window_draw_frame, frame))
+        return;
+    g_xc3_out_blit_frame = frame;
+    end_pass(cmd);
+    full_barrier(cmd, "xc3_out_pre");
+    VkImageBlit reg{};
+    reg.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    reg.srcOffsets[1] = {(int32_t)src->width, (int32_t)src->height, 1};
+    reg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    reg.dstOffsets[1] = {(int32_t)dst->width, (int32_t)dst->height, 1};
+    vkCmdBlitImage(cmd, src->image, VK_IMAGE_LAYOUT_GENERAL, dst->image, VK_IMAGE_LAYOUT_GENERAL, 1, &reg,
+                   VK_FILTER_LINEAR);
+    full_barrier(cmd, "xc3_out_post");
+    texture_written(dst, "XC3 DLSS output present composite");
+    static std::atomic<uint64_t> logged_n{0};
+    const uint64_t n = logged_n.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 3 || n % 600 == 0)
+        logf("vk: XC3 DLSS output at present: frame %llu #%llu src %#llx %ux%u -> dst %#llx %ux%u",
+             (unsigned long long)frame, (unsigned long long)n, (unsigned long long)src->gpu, src->width, src->height,
+             (unsigned long long)dst->gpu, dst->width, dst->height);
+}
 // (EvilOOT, RX_VK_DRAW_STATS: the pointer table's regions, vk_bank.cpp)
 struct PointerEntry { uint64_t addr, size; };
 const PointerEntry* pointer_table(const NvnState& s, int stage);
@@ -5566,6 +5630,7 @@ TLS_OBJECT(fb_target_n, uint32_t)
 TLS_OBJECT(fb_writes, uint16_t)
 TLS_OBJECT(fb_blend_mask, uint32_t)
 TLS_OBJECT(fb_snapshot_mask, uint32_t)
+TLS_OBJECT(fb_inplace_mask, uint32_t)
 TLS_OBJECT(fb_prog, uint64_t)
 thread_local bool fb_last_used = false;
 
@@ -5591,6 +5656,7 @@ static void feedback_scope_begin(const Targets& at, uint16_t writes, uint32_t bl
     fb_prog() = prog_key;
     fb_requested().clear();
     fb_snapshot_mask() = 0;
+    fb_inplace_mask() = 0;
 }
 static void feedback_scope_end() {
     fb_last_used = fb_snapshot_mask() != 0;
@@ -5599,6 +5665,7 @@ static void feedback_scope_end() {
     fb_blend_mask() = 0;
     fb_requested().clear();
     fb_snapshot_mask() = 0;
+    fb_inplace_mask() = 0;
 }
 static VkImageView feedback_snapshot_view(Texture* t, VkImageViewType vt) {
     const int ti = feedback_target_index(t);
@@ -5607,16 +5674,18 @@ static VkImageView feedback_snapshot_view(Texture* t, VkImageViewType vt) {
     if (!att) return VK_NULL_HANDLE;
     // (reference feedback_prepare: opaque self-sampling stays on the zero-copy hardware feedback loop when the device
     // and image have it; blended self-writes use the FbClone snapshot on NVIDIA too, as do all reads without the loop)
-    // (round92) Every self-sampled colour target now takes the FeedbackSnap copy. The game's opaque feedback passes
-    // (programs bfdddc0caceaa503, d1bde4d468f52277, aab089fbfefab2de, f1773cb25d22f3a2 sampling colour targets #4, #5, #6
-    // and #8) ran through the hardware feedback loop and the tile boundary showed sharp rectangles and grid lines. The
-    // snapshot reads the frame's attachment while the draw writes the live one. RX_VK_FEEDBACK_INPLACE=1 keeps the old
-    // zero-copy path for opaque self-samples.
-    static const bool feedback_inplace = env_on("RX_VK_FEEDBACK_INPLACE");
+    // (round117) Default to the zero-copy path again. The round92 snapshot copy ran full-image vkCmdCopyImage for every
+    // opaque self-sampling draw (XC3's four G-buffer programs bfdddc0caceaa503, d1bde4d468f52277, aab089fbfefab2de,
+    // f1773cb25d22f3a2, colour targets #128/#129/#130/#132 at 2560x1440: 61 batches a frame) and ended the pass each
+    // time; the gameplay pass timing put 24.3 ms of the 31.7 ms GPU frame in that untimed glue. The hardware loop binds
+    // the live target (Vulkan G-buffer feedback, as the reference does for Torna's terrain/prop draws). RX_VK_FEEDBACK_INPLACE=0
+    // forces the snapshot copy for every self-sample.
+    static const bool feedback_inplace = env_on_or("RX_VK_FEEDBACK_INPLACE", 1);
     const bool hw_feedback = dev.attachment_feedback_loop &&
                              (att->usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) != 0;
     const bool blended = (fb_blend_mask() & (1u << ti)) != 0;
     if (feedback_inplace && hw_feedback && !blended) {
+        fb_inplace_mask() |= 1u << ti;   // (sampled in place: not a copy, and not a pass hazard for later draws writing it)
         static std::atomic<int> told_hw{0};
         if (told_hw.fetch_add(1) < 16)
             logf("vk: feedback in place: program %016llx samples colour target #%u (sampled #%u%s) (%ux%u format %d)",
@@ -8729,8 +8798,9 @@ uint16_t draw_hazards(VkCommandBuffer cmd, const Program& p, const NvnState& s, 
     if (!cmd_fast_on() || !gfx_sampled().empty() || !gfx_depth_sampled().empty()) {
         for (const Texture* t : gfx_sampled()) {
             if (!t) continue;
+            const uint32_t fb_handled = fb_snapshot_mask() | fb_inplace_mask();   // (self-samples copied or on the hardware loop)
             for (int i = 0; i < at.n; ++i)
-                if (feedback_same_image(at.color[i], t) && !(fb_snapshot_mask() & (1u << i))) samples |= (uint16_t)(1u << i);
+                if (feedback_same_image(at.color[i], t) && !(fb_handled & (1u << i))) samples |= (uint16_t)(1u << i);
             if (feedback_same_image(at.depth, t)) samples |= 1u << 8;
         }
         if (at.depth && !(samples & (1u << 8)))
@@ -13758,6 +13828,36 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
             ps.open && (!at.depth || ps.depth_layout == at.depth_layout) &&
             draw_overhead_lean::pass_targets_eq(ps.color, ps.n, ps.depth, ps.width, ps.height,
                                                 at.color_view, at.n, at.depth_view, at.width, at.height);
+        if (!pass_hit) {
+            Texture* const out_dst = at.n == 1 ? at.color[0] : nullptr;
+            const bool out_window =
+                out_dst && out_dst->format == VK_FORMAT_R8G8B8A8_UNORM && xc3_is_window_texture(out_dst) &&
+                g_xc3_dlss_out_tex && g_xc3_dlss_out_tex->format == VK_FORMAT_R8G8B8A8_UNORM;
+            if (xc3_window_composite_needed(g_xc3_dlss_out_tex, out_dst ? out_dst->gpu : 0, at.width, at.height,
+                                            out_window, xc3_dlss_recent_now(), g_xc3_out_blit_frame,
+                                            texture_frame_no())) {
+                Texture* src = g_xc3_dlss_out_tex;
+                Texture* dst = out_dst;
+                g_xc3_out_blit_frame = texture_frame_no();
+                end_pass(cmd);
+                full_barrier(cmd, "xc3_out_pre");
+                VkImageBlit reg{};
+                reg.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                reg.srcOffsets[1] = {(int32_t)src->width, (int32_t)src->height, 1};
+                reg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                reg.dstOffsets[1] = {(int32_t)dst->width, (int32_t)dst->height, 1};
+                vkCmdBlitImage(cmd, src->image, VK_IMAGE_LAYOUT_GENERAL, dst->image, VK_IMAGE_LAYOUT_GENERAL, 1, &reg,
+                               VK_FILTER_LINEAR);
+                full_barrier(cmd, "xc3_out_post");
+                texture_written(dst, "XC3 DLSS output window upscale");
+                static std::atomic<uint64_t> logged_n{0};
+                const uint64_t n = logged_n.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 3 || n % 600 == 0)
+                    logf("vk: XC3 DLSS output to window: frame %llu #%llu src %#llx %ux%u -> dst %#llx %ux%u",
+                         (unsigned long long)texture_frame_no(), (unsigned long long)n, (unsigned long long)src->gpu,
+                         src->width, src->height, (unsigned long long)dst->gpu, dst->width, dst->height);
+            }
+        }
         if (lean_mode == 1) {
             if (!pass_hit) [[unlikely]] begin_pass(cmd, at);
         } else {
@@ -13770,6 +13870,9 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
             begin_pass(cmd, at);
         }
     }
+    if (at.n == 1 && at.color[0] && at.color[0]->format == VK_FORMAT_R8G8B8A8_UNORM &&
+        xc3_is_window_texture(at.color[0]))
+        g_xc3_window_draw_frame = texture_frame_no();
     probe_draw(s, p, ps.draws);   // (longshot: RX_VK_PROBE)
     xc3_ubo_trace(s, p);          // (longshot: RX_VK_PASS_TRACE, cloud pipeline constants)
     gprof_run(cmd, p.key);   // (RX_VK_PASS_TIMING=2)

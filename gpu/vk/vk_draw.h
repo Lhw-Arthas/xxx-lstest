@@ -46,6 +46,8 @@ struct Item;   // (mesh_conv.h)
 
 namespace mkwvk {
 
+struct Texture;
+
 struct DrawArgs {
     int prim = 0;
     bool indexed = false;
@@ -109,6 +111,10 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
               const TurfActorSnapshot& turf_actor);
 /// (longshot) one NVN2 DLSS evaluation: temporal upscale of the game's colour into its output texture (vk_draw.cpp)
 void eval_dlss(VkCommandBuffer cmd, NvnState& s, const nvn_p_eval_dlss& p);
+/// (longshot) remember a presented texture's GPU address so the XC3 DLSS output can be composited to the window
+void xc3_note_present_texture(uint64_t gpu);
+/// (longshot) before presenting, composite the DLSS output into a presented window target no draw wrote this frame
+void xc3_present_composite(VkCommandBuffer cmd, Texture* dst);
 void draw_stats(int64_t* draws, int64_t* skipped, int64_t* dispatches, int64_t* pipelines);
 int turf_stats(MkwVkTurfStats* out);
 void draw_stats2(int64_t* passes, int64_t* mesh, double* pipeline_ms);

@@ -1,16 +1,18 @@
-"""A self-sampled colour attachment must take the FeedbackSnap copy by default.
+"""An opaque self-sampled colour attachment takes the hardware feedback loop by default.
 
-gpu/vk/vk_draw.cpp feedback_snapshot_view short-circuited to the zero-copy hardware
-feedback loop for opaque self-samples (`hw_feedback && !blended`). XC3's opaque feedback
-passes (programs bfdddc0caceaa503, d1bde4d468f52277, aab089fbfefab2de, f1773cb25d22f3a2,
-colour targets #4, #5, #6, #8) therefore read and wrote one image, cutting sharp
-rectangles and grid lines at the tile boundaries. The gate now takes the snapshot for
-every self-sampled colour target unless RX_VK_FEEDBACK_INPLACE=1 is set (the old
-zero-copy path).
+The reference fefw-recomp runtime (Aionios-Native nvn_replay.cpp feedback_prepare) keeps
+opaque self-sampling on the zero-copy VK_EXT_attachment_feedback_loop_layout path when
+the device and image have it, and only copies a FeedbackSnap for blended self-writes or
+when the loop is unavailable. Longshot's round92 gate forced a full-image FeedbackSnap
+copy (and a pass break) for every opaque self-sample; the gameplay pass timing showed
+that glue (24.3 ms of a 31.7 ms GPU frame, 61 snapshot batches a frame) was the low-fps
+cause. The gate now defaults to the zero-copy path; RX_VK_FEEDBACK_INPLACE=0 forces the
+snapshot copy for every self-sample, and blended self-samples / images or devices without
+the loop always snapshot.
 
 Cuts the gating statements from vk_draw.cpp and compiles them with stand-ins; the test
-runs the binary twice, with the switch unset and with RX_VK_FEEDBACK_INPLACE=1, and
-checks both ways plus the blended case (always a snapshot).
+runs the binary three times (switch unset, 0, 1) and checks each way plus the blended
+and no-hardware-loop cases (always a snapshot).
 
 How: python -I -B tests/test_feedback_inplace.py --cxx <clang++>
 """
@@ -22,7 +24,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-START = "static const bool feedback_inplace = env_on(\"RX_VK_FEEDBACK_INPLACE\");"
+START = "static const bool feedback_inplace = "
 END = "if (vt != VK_IMAGE_VIEW_TYPE_2D || att->type != VK_IMAGE_TYPE_2D"
 
 HARNESS = r'''
@@ -38,12 +40,19 @@ static bool env_on(const char* n) {
     const char* e = std::getenv(n);
     return e && *e && std::strcmp(e, "0") != 0;
 }
+static bool env_on_or(const char* n, int def) {
+    const char* e = std::getenv(n);
+    if (!e) return def != 0;
+    return *e && std::strcmp(e, "0") != 0;
+}
 static void logf(const char*, ...) {}
 struct Texture { uint32_t id, width, height; int format; uint32_t usage; };
 struct Dev { bool attachment_feedback_loop; } dev;
 static Texture g_att{5, 3840, 2160, 37, VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT};
 static uint32_t fb_mask = 0;
 static uint32_t fb_blend_mask() { return fb_mask; }
+static uint32_t fb_inplace = 0;
+static uint32_t& fb_inplace_mask() { return fb_inplace; }
 static uint64_t fb_prog() { return 0xbfdddc0caceaa503ull; }
 // 99 stands for the snapshot view the rest of feedback_snapshot_view returns.
 static VkImageView gate(bool hw_ok, bool blended_in) {
@@ -57,17 +66,20 @@ static VkImageView gate(bool hw_ok, bool blended_in) {
     return 99;
 }
 int main() {
-    const bool inplace = env_on("RX_VK_FEEDBACK_INPLACE");
-    // Opaque self-sample on a device with the feedback loop: snapshot by default, in place only with the switch.
+    const bool want_inplace = env_on_or("RX_VK_FEEDBACK_INPLACE", 1);
+    // Opaque self-sample on a device with the feedback loop: in place by default, snapshot only when forced off.
     VkImageView opaque = gate(true, false);
-    if (inplace) {
-        if (opaque != VK_NULL_HANDLE) { std::puts("FAIL: RX_VK_FEEDBACK_INPLACE=1 did not keep the zero-copy path"); return 1; }
+    if (want_inplace) {
+        if (opaque != VK_NULL_HANDLE) { std::puts("FAIL: opaque self-sample did not take the zero-copy path"); return 1; }
+        if (fb_inplace != 1u) { std::puts("FAIL: in-place self-sample did not mark its hazard mask"); return 1; }
     } else {
-        if (opaque != 99) { std::puts("FAIL: opaque self-sample did not take the FeedbackSnap copy"); return 1; }
+        if (opaque != 99) { std::puts("FAIL: RX_VK_FEEDBACK_INPLACE=0 did not force the FeedbackSnap copy"); return 1; }
+        if (fb_inplace != 0u) { std::puts("FAIL: snapshot copy still marked the hazard mask"); return 1; }
     }
-    if (gate(true, true) != 99) { std::puts("FAIL: blended self-sample lost its snapshot"); return 1; }
-    if (gate(false, false) != 99) { std::puts("FAIL: self-sample without the hardware loop lost its snapshot"); return 1; }
-    std::printf("PASS: feedback gate (%s)\n", inplace ? "RX_VK_FEEDBACK_INPLACE=1" : "default");
+    fb_inplace = 0;
+    if (gate(true, true) != 99 || fb_inplace != 0u) { std::puts("FAIL: blended self-sample lost its snapshot"); return 1; }
+    if (gate(false, false) != 99 || fb_inplace != 0u) { std::puts("FAIL: self-sample without the hardware loop lost its snapshot"); return 1; }
+    std::printf("PASS: feedback gate (%s)\n", want_inplace ? "zero-copy" : "RX_VK_FEEDBACK_INPLACE=0 snapshot");
     return 0;
 }
 '''
@@ -98,7 +110,7 @@ def main():
         if r.returncode:
             print(r.stdout + r.stderr)
             raise SystemExit("FAIL: fixture compile failed")
-        for env_inplace in (None, "1"):
+        for env_inplace in (None, "0", "1"):
             env = dict(os.environ)
             if env_inplace is None:
                 env.pop("RX_VK_FEEDBACK_INPLACE", None)

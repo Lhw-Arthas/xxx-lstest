@@ -3570,10 +3570,15 @@ typedef struct {
     int v5_saved;         /* Gfx+6440: the quality render-scale ratio (0.333..1.0) */
     uint64_t v5_gfx;
     float orig_v5;
+    float v5_written;     /* the value our last tick wrote (a game write differs when cur is neither this nor orig) */
+    int v5_written_valid;
     int mode_n;           /* platform upscaler mode records whose ratio was overridden */
     uint64_t mode_addr[8];
     uint8_t mode_orig_num[8];
     uint8_t mode_orig_den[8];
+    uint8_t mode_wr_num[8];       /* the ratio our last tick wrote to each record */
+    uint8_t mode_wr_den[8];
+    uint8_t mode_wr_valid[8];
 } xc3_res_patch;
 static xc3_res_patch xc3_res;
 
@@ -3664,11 +3669,13 @@ static void xc3_res_restore(void) {
     }
     if (xc3_res.v5_saved && hos_mem_region(xc3_res.v5_gfx, 6444))
         xc3_wr_f32(xc3_res.v5_gfx + 6440, xc3_res.orig_v5);
+    xc3_res.v5_written_valid = 0;
     for (int i = 0; i < xc3_res.mode_n; i++) {
         if (!hos_mem_region(xc3_res.mode_addr[i], 2)) continue;
         xc3_wr_u8(xc3_res.mode_addr[i], xc3_res.mode_orig_num[i]);
         xc3_wr_u8(xc3_res.mode_addr[i] + 1, xc3_res.mode_orig_den[i]);
     }
+    memset(xc3_res.mode_wr_valid, 0, sizeof xc3_res.mode_wr_valid);
     xc3_res.mode_n = 0;
     xc3_res.saved = 0;
     xc3_res.tables_saved = 0;
@@ -3823,6 +3830,7 @@ static void xc3_res_state_log(uint64_t g, uint64_t d, int percent, int quality, 
             mode_res, mnum, mden, mode_count);
 }
 static void xc3_render_resolution_tick(void) {
+    extern uint32_t hos_output_size(int height);
     if (strncmp(hos_main_build_id, XC3_BUILD_PREFIX, sizeof XC3_BUILD_PREFIX - 1)) return;
     const int row = HOS_SETTING(resolution, 0);
     const int percent = xc3_res_percent(row);
@@ -3859,7 +3867,9 @@ static void xc3_render_resolution_tick(void) {
         xc3_res.d = d;
         xc3_res.saved = 1;
     }
-    const float want = (float)percent / 100.0f;
+    const float pct_want = (float)percent / 100.0f;
+    float want = pct_want;
+    uint8_t rnum = (uint8_t)percent, rden = 100;
     uint64_t gfx = 0;
     if (!xc3_rd_u64(g + 120, &gfx) || !gfx || !hos_mem_region(gfx, 6444)) gfx = 0;
     uint8_t quality = 0;
@@ -3879,6 +3889,37 @@ static void xc3_render_resolution_tick(void) {
     if (gfx && xc3_rd_u8(g + 19276, &u16) && u16 == 1 && xc3_rd_u64(gfx + 6288, &up) && up &&
         hos_mem_region(up, 633) && xc3_rd_u8(up + 632, &upb) && (upb & 1)) upscale = 1;
 
+    /* The fixed percentage is of the output_res size (the window's output resolution), not of XC3's
+       BaseResolution: in quality mode the 3D base (cfg+40/44) is 1.5x the output (3840x2160 at a
+       2560x1440 output), so a 100% scale of 1.0 rendered 3840x2160 instead of 2560x1440. Scale relative
+       to the base so 100% is the output size (2560x1440: want 2560/3840 = 2/3) and every lower
+       percentage keeps that proportion. */
+    if (quality == 1) {
+        uint64_t rcfg = 0;
+        int base_w = 0, base_h = 0;
+        if (xc3_rd_u64(g + 2880, &rcfg) && rcfg && hos_mem_region(rcfg, 0x48) &&
+            xc3_rd_i32(rcfg + 40, &base_w) && xc3_rd_i32(rcfg + 44, &base_h) && base_w > 0 && base_h > 0) {
+            const uint32_t out_w = hos_output_size(0), out_h = hos_output_size(1);
+            if (out_w && out_h) {
+                const float rx = (float)out_w / (float)base_w;
+                const float ry = (float)out_h / (float)base_h;
+                const float fit = rx < ry ? rx : ry;
+                if (fit > 0.0f) want = pct_want * fit;
+            }
+        }
+        /* The upscaler mode record's num/den bytes: the smallest fraction close to want. */
+        float best_err = 1e9f;
+        int bn = 0, bd = 0;
+        for (int d2 = 1; d2 <= 200; d2++) {
+            const int n2 = (int)(want * (float)d2 + 0.5f);
+            if (n2 < 1 || n2 > 255) continue;
+            const float v = (float)n2 / (float)d2;
+            const float e = v > want ? v - want : want - v;
+            if (e < best_err - 1e-7f) { best_err = e; bn = n2; bd = d2; }
+        }
+        if (bn && bd) { rnum = (uint8_t)bn; rden = (uint8_t)bd; }
+    }
+
     /* Gfx+0x1928 is the quality render-scale ratio (0.333 in quality mode 1 here). sub_7100FCC850 uses it for
        modes 1/2, sub_7100FEB640 derives its s50/s52 view scales from it, and sub_71012345A0 copies it into a
        post-process UBO. Patching only the ladders/D moves the render targets; leaving this ratio at the old
@@ -3890,10 +3931,13 @@ static void xc3_render_resolution_tick(void) {
                 xc3_res.v5_gfx = gfx;
                 xc3_res.orig_v5 = cur;
                 xc3_res.v5_saved = 1;
-            } else if (cur != want && cur != xc3_res.orig_v5) {
+            } else if (cur != want && !(xc3_res.v5_written_valid && cur == xc3_res.v5_written) &&
+                       cur != xc3_res.orig_v5) {
                 xc3_res.orig_v5 = cur;   /* the game changed quality mode while fixed */
             }
             if (cur != want) xc3_wr_f32(gfx + 6440, want);
+            xc3_res.v5_written = want;
+            xc3_res.v5_written_valid = 1;
             v5 = want;
         }
     }
@@ -3926,12 +3970,18 @@ static void xc3_render_resolution_tick(void) {
                 xc3_res.mode_addr[idx] = addr;
                 xc3_res.mode_orig_num[idx] = num;
                 xc3_res.mode_orig_den[idx] = den;
-            } else if (num != (uint8_t)percent && num != xc3_res.mode_orig_num[idx]) {
+                xc3_res.mode_wr_valid[idx] = 0;
+            } else if ((num != rnum || den != rden) &&
+                       !(xc3_res.mode_wr_valid[idx] && num == xc3_res.mode_wr_num[idx] && den == xc3_res.mode_wr_den[idx]) &&
+                       (num != xc3_res.mode_orig_num[idx] || den != xc3_res.mode_orig_den[idx])) {
                 xc3_res.mode_orig_num[idx] = num;   /* the game changed modes while fixed */
                 xc3_res.mode_orig_den[idx] = den;
             }
-            if (num != (uint8_t)percent) xc3_wr_u8(addr, (uint8_t)percent);
-            if (den != 100) xc3_wr_u8(addr + 1, 100);
+            if (num != rnum) xc3_wr_u8(addr, rnum);
+            if (den != rden) xc3_wr_u8(addr + 1, rden);
+            xc3_res.mode_wr_num[idx] = rnum;
+            xc3_res.mode_wr_den[idx] = rden;
+            xc3_res.mode_wr_valid[idx] = 1;
         }
     }
 
