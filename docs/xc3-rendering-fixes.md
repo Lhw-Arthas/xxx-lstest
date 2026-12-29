@@ -1,7 +1,7 @@
 # XC3 Rendering Fixes / XC3 渲染修复记录
 
 > Scope / 范围：Xenoblade Chronicles 3 – Switch 2 Edition on Longshot (local build, Windows, NVIDIA RTX 4070 Laptop GPU, driver 621.40).
-> Last updated / 最后更新：2026-12-20.
+> Last updated / 最后更新：2026-12-30.
 
 This page records the rendering problems found and fixed while bringing up XC3, with the evidence chain for each so future
 debugging starts from known facts. / 本页记录 XC3 适配过程中已定位并修复的渲染问题，每个问题保留证据链，后续排查可直接从这些已知事实出发。
@@ -17,6 +17,12 @@ Status at a glance / 状态一览：
 | 5 | Blurry image / sharpness not applied 画面模糊、锐度无效 | Fixed 已修复 | RGBA8 sharpen + DLSS/TAAU upscale |
 | 6 | ASTC all-zero blocks classified opaque ASTC 全零块误判不透明 | Fixed (conservative) 已修复（保守） | `astc_opaque.h` |
 | 7 | D/S image / GOB order inconsistencies 深度模板图与 GOB 顺序不一致 | Fixed 已修复 | `vk_texture.cpp` |
+| 8 | Main-menu / sky blocks 主菜单天空方块 | Fixed 已修复 | BC1 single-level decode tile height (`decode_tile_h` / `bc1_seam_score`) |
+| 9 | Fixed Render resolution ignored, 3D black after switching 固定渲染分辨率被放大 / 切换黑屏 | Fixed 已修复 | `host/nvn_native.c::xc3_render_resolution_tick` relative to `output_res` |
+| 10 | Title logo / cutscene black flashes 标题 logo 与实机过场闪黑 | Fixed 已修复 | Window-pass blit + present-time composite (`xc3_window_composite` / `xc3_present_composite`) |
+| 11 | Low FPS in 2K scene 2K 场景低帧率 | Fixed & verified 已修复并验证 | Opaque self-sampling hardware feedback loop (`RX_VK_FEEDBACK_INPLACE`, default on) |
+| 12 | Blue fog / particle layer alternating flashes 蓝雾/粒子层奇偶闪 | Fixed & verified 已修复并验证 | XFB slot deadlock fix + GS `InvocationInfo` topology rewrite (`spirv_xfb.h`) |
+| 13 | Debug counter shows `Resolution: not in gameplay` 调试计数不显示分辨率 | Implemented & tested 已实现（测试 PASS） | `route_xc3_dlss` publishes the game's built-in network route (not the optional DLSS engine) |
 
 ---
 
@@ -234,6 +240,197 @@ they now pass `true` explicitly, consistent with the regular CPU upload path. Co
 `gpu/vk/vk_texture.cpp` 中 GPU write-back / `RX_VK_UNSWIZZLE_CHECK` 路径之前调用
 `texdecode::swizzle/deswizzle` 时未显式传入顺序参数（默认取 Switch 2 native），现统一显式传 `true`，与普通 CPU
 上传路径一致。对应测试：`tests/test_texture_gob_order.py`。
+
+## 8. Main-menu and sky blocks / 主菜单天空方块
+
+**English.** A set of BC1 single-level textures (`fmt 0x42`) used by the 65-draw sky/cloud passes on 256² and 2048²
+images were decoded with the fixed-pack UI tile height (`tileH=2`, set by `host/nvn_layout.c`'s
+`is_fixed_pack_ui` for `fmt 0x42/0x4d/0x4e` single-level images). Block-seam energy testing on the dumped raw guest
+bytes showed those sky textures actually use `tileH=3` (256²) and `tileH=4` (2048²); decoding them as `tileH=2` produced
+the sharp square blocks in the main menu and sky. The DLC UI atlas still needs `tileH=2`, so the host pool layout was
+left unchanged. The renderer now stores `Texture::decode_tile_h` (`gpu/vk/vk_texture.h`) and chooses the level-0 decode
+tile height per texture with `bc1_seam_score()` in `gpu/vk/vk_texture.cpp` (lowest block-seam energy among candidate
+heights, falling back to the reported `tileH` when unsupported). Verified by user: main-menu sky blocks disappeared.
+
+**中文.** 65 个天空/云 pass 采样的一批单级 BC1 纹理（`fmt 0x42`，256² 和 2048²）之前按固定 UI 打包的 `tileH=2`
+解码（`host/nvn_layout.c` 的 `is_fixed_pack_ui` 对所有单级 `fmt 0x42/0x4d/0x4e` 强制 `tileH=2`）。对 dump 出的
+guest 原始字节做 BC1 block 接缝能量测试后，确认这些天空纹理实际是 256² `tileH=3`、2048² `tileH=4`；按 `tileH=2`
+解码就是主菜单/天空的锐利方块。DLC 的 UI 图集仍需 `tileH=2`，因此保持 host pool 布局不变，改为渲染端按纹理
+选择解码高度：`gpu/vk/vk_texture.h` 增加 `Texture::decode_tile_h`，`gpu/vk/vk_texture.cpp` 新增
+`bc1_seam_score()` 在候选高度中取 block 接缝能量最低者（不支持时回退 host 报告的 `tileH`）。用户已确认：
+主菜单天空方块消失。
+
+## 9. Fixed Render resolution ignored / 固定渲染分辨率失效
+
+**English.** There were two linked problems. (a) With the XC3 quality-1 preset the game's `BaseResolution` is 1.5× the
+output resolution (3840×2160 at 2560×1440 output), so treating the Render-resolution percentage as a share of
+`BaseResolution` made **100% render at 3840×2160** instead of 2560×1440. (b) When switching from a lower percentage,
+the object at `Gfx+0x6432` kept a stale 8×8 size cache and the 3D rendered black (Round99). `host/nvn_native.c`'s
+`xc3_render_resolution_tick()` now computes `fit = min(out_w/base_w, out_h/base_h)` from the configured `output_res` and
+sets `want = percent/100 × fit`: at 2560×1440 output, 100% is 2/3 of the 1.5× base (= 2560×1440), 50% is 1280×720,
+with exact small-fraction num/den when needed. It tracks the `v5` / upscaler-mode writes so later game writes do not
+overwrite the original values, and keeps the Round99 stale-size refresh. Covered by
+`tests/test_xc3_render_resolution_scale.py`. Latest 4K-output run confirms the state line
+`XC3 res state: 100% ... dims 3840x2160 base 3840x2160`.
+
+**中文.** 这里有两个相连的问题：①XC3 quality-1 预设下游戏自己的 `BaseResolution` 是输出分辨率的 1.5 倍
+（2560×1440 输出时是 3840×2160），之前把 Render resolution 的百分比套在 `BaseResolution` 上，导致 **100% 内部
+渲染成 3840×2160** 而非 2560×1440；②从较低百分比切回时 `Gfx+0x6432` 对象残留 8×8 尺寸缓存，3D 直接全黑
+（Round99）。修复在 `host/nvn_native.c` 的 `xc3_render_resolution_tick()`：按配置的 `output_res` 计算
+`fit = min(out_w/base_w, out_h/base_h)`，令 `want = percent/100 × fit`——2560×1440 输出下 100% 为 1.5× base 的
+2/3（即 2560×1440），50% 为 1280×720；需要精确小分数时写入 num/den。同时跟踪 `v5` 与 upscaler mode 的写入，
+避免游戏后续覆盖原始值，并保留 Round99 的旧尺寸刷新修复。测试：`tests/test_xc3_render_resolution_scale.py`。
+最新 4K 输出运行日志确认 `XC3 res state: 100% ... dims 3840x2160 base 3840x2160`。
+
+## 10. Title logo and cutscene black flashes / 标题 logo 与实机过场闪黑
+
+**English.** With the 2560×1440 fixed render resolution, XC3's 3D scene goes to `574154ff`/`#778` and the custom DLSS
+evaluation writes `#779` (both 2560×1440), while the presented window texture `#2`/`#1` is 3840×2160 and is cleared to
+black first. The game itself never submitted a pass that composites the DLSS output onto the window; on frames with a
+UI window draw the window pass only wrote UI over the clear, and on clear-only frames (title logo `dump_929`, real-time
+cutscene `dump_5926`) there was no window draw at all.
+
+Two fixes:
+- Round115b: `gpu/vk/vk_replay.cpp::do_present` registers the presented window texture
+  (`xc3_note_present_texture`); `gpu/vk/vk_draw.cpp::draw()` blits the DLSS output onto the window before the first
+  draw of a window-target pass when source and destination sizes differ (native 4K same-size is skipped), logging
+  `vk: XC3 DLSS output to window: ...`.
+- Round116: clear-only frames had no window draw, so a present-time fallback was added:
+  `xc3_present_composite_needed()` / `xc3_present_composite()` blit the recent DLSS output into the presented RGBA8
+  window texture in `do_present` before `texture_frame()`, guarded against double-compositing (`blit_frame` /
+  `draw_frame`), native same-size, non-window / non-recent textures, and **smaller targets** (`dst_w < src->width ||
+  dst_h < src->height`, protecting direct-present movie textures). Log: `vk: XC3 DLSS output at present: ...`.
+Covered by `tests/test_xc3_window_composite.py`. Verified by user: title logo and cutscene black flashes gone.
+
+**中文.** 2560×1440 固定渲染分辨率下，XC3 的 3D 场景输出到 `574154ff`/`#778`，自定义 DLSS 输出 `#779`（均 2560×1440），
+而 present 的窗口纹理 `#2`/`#1` 是 3840×2160 且先被清成黑；游戏自身没有提交任何把 DLSS 输出合成到窗口的 pass。
+有 UI 的帧窗口 pass 只在清屏上画 UI，纯 clear 的帧（标题 logo `dump_929`、实机过场 `dump_5926`）甚至没有任何
+窗口 draw。修复分两步：
+- Round115b：`gpu/vk/vk_replay.cpp::do_present` 登记 presented 窗口纹理（`xc3_note_present_texture`）；
+  `gpu/vk/vk_draw.cpp::draw()` 在窗口目标 pass 首个 draw 前，若 DLSS 输出与窗口尺寸不同则 blit 过去（原生 4K
+  同尺寸跳过），日志 `vk: XC3 DLSS output to window: ...`。
+- Round116：纯 clear 帧没有窗口 draw，增加 present 阶段兜底：
+  `xc3_present_composite_needed()` / `xc3_present_composite()` 在 `do_present` 调 `texture_frame()` 前把最近的
+  DLSS 输出 blit 到 presented 的 RGBA8 窗口纹理；通过 `blit_frame`/`draw_frame` 防止重复合成，并跳过原生同尺寸、
+  非窗口/非 recent、以及更小的目标（`dst_w < src->width || dst_h < src->height`，避免误覆盖直接 present 的电影纹理）。
+  日志：`vk: XC3 DLSS output at present: ...`。测试：`tests/test_xc3_window_composite.py`。用户已确认：标题 logo
+  与过场黑闪消失。
+
+## 11. Low FPS in the 2K scene / 2K 场景低帧率
+
+**English.** Gameplay ran at 31–40 fps with `GPU time 31.7 ms`, while an offscreen Vulkan timing probe showed the
+custom DLSS compute shader itself costs only **0.451 ms** per frame on the RTX 4070 Laptop. A temporary
+`RX_VK_PASS_TIMING=1` run explained the rest: `recordings 31.78 ms = 7.47 ms in spans + 24.32 ms untimed glue`, with
+**61 feedback-snapshot batches per frame** (`122 barrier (feedback snapshot) spans/frame`). Four opaque G-buffer programs
+(`bfdddc0caceaa503`, `d1bde4d468f52277`, `aab089fbfefab2de`, `f1773cb25d22f3a2`) sample their own colour targets
+(#128/#129/#130/#132 at 2560×1440). The round92 fallback forced every self-sample through `FeedbackSnap`: each batch did
+`end_pass + 2 full barriers + 4 full-image vkCmdCopyImage` (≈244 copies of 2560×1440 per frame, ~7 GB read/write), which
+was the 24 ms glue.
+
+Fix (round117, `gpu/vk/vk_draw.cpp`), aligned with the reference
+`D:\xc3-ns2-ref\Aionios-Native\...\nvn_replay.cpp::feedback_prepare`:
+- Opaque self-sampling now defaults to the zero-copy hardware feedback loop (`VK_EXT_attachment_feedback_loop_layout`,
+  pipeline `COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT` + image usage bit, already wired in Longshot); only blended
+  self-writes or devices/images without the loop take the `FeedbackSnap` copy. `RX_VK_FEEDBACK_INPLACE=0` forces the
+  snapshot copy for A/B.
+- Added TLS `fb_inplace_mask`; `draw_hazards()` excludes `fb_snapshot_mask() | fb_inplace_mask()` from its sampled-target
+  mask, so an in-place self-sampled target is not recorded in `ps.sampled_targets` and doesn't split later draws writing
+  the same target into separate passes.
+- Tests: `tests/test_feedback_inplace.py` (default zero-copy, `=0` snapshot, blended/no-loop snapshot, hazard mask),
+  `tests/test_vk_cmd_fast.py` (new in-place hazard case).
+
+Verified (log 2026-12-30 02:04, DLL 01:56): sustained **60.0 fps**, GPU time **11–14 ms** in gameplay, exactly 16
+`vk: feedback in place` lines (4 programs × 4 targets) and **zero** `feedback snapshot bound` / `barrier (feedback
+snapshot)` lines. User reported “掉帧基本解决”. The same run used 3840×2160 output and still held 60 fps.
+
+**中文.** 原先进游戏只有 31–40 fps、`GPU time 31.7 ms`，而离屏 Vulkan 探针实测自定义 DLSS compute 自身在 RTX 4070
+Laptop 上仅 **0.451 ms**/帧。临时打开 `RX_VK_PASS_TIMING=1` 后拿到分解：`recordings 31.78 ms = spans 7.47 ms +
+未计名 glue 24.32 ms`，其中每帧 **61 批 feedback snapshot**（`barrier (feedback snapshot)` 122 span/帧）。4 个不透明
+G-buffer 程序（`bfdddc0caceaa503`、`d1bde4d468f52277`、`aab089fbfefab2de`、`f1773cb25d22f3a2`）采样自身颜色目标
+（#128/#129/#130/#132，2560×1440）。Round92 的保守实现让所有自采样都走 `FeedbackSnap`：每批
+`end_pass + 2 个 full barrier + 4 次全图 vkCmdCopyImage`（约 244 张 2560×1440/帧，~7GB 读写），正是 24 ms glue 的来源。
+
+修复（Round117，`gpu/vk/vk_draw.cpp`，对齐参考工程 `nvn_replay.cpp::feedback_prepare`）：
+- 不透明自采样默认改回零拷贝硬件 feedback loop（`VK_EXT_attachment_feedback_loop_layout`，pipeline
+  `COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT` 与图像 usage bit 已在 Longshot 接好）；只有 blended self-write 或设备/图像
+  不支持时才走 `FeedbackSnap` 拷贝。`RX_VK_FEEDBACK_INPLACE=0` 可强制全部走快照做 A/B。
+- 新增 TLS `fb_inplace_mask`，`draw_hazards()` 计算自采样 mask 时排除
+  `fb_snapshot_mask() | fb_inplace_mask()`，避免 in-place 自采样目标被记进 `ps.sampled_targets`，导致后续写同一
+  目标的 draw 被误判成 “writes a target an earlier draw sampled” 而频繁拆 pass。
+- 测试：`tests/test_feedback_inplace.py`（默认零拷贝、`=0` 快照、blended/无 loop 仍快照、hazard mask）与
+  `tests/test_vk_cmd_fast.py`（新增 in-place 非 hazard 断言）。
+
+实测验证（2026-12-30 02:04 日志，DLL 01:56）：游戏稳定 **60.0 fps**，gameplay GPU 时间 **11–14 ms**，日志恰好 16 条
+`vk: feedback in place`（4 程序 × 4 目标），`feedback snapshot bound` / `barrier (feedback snapshot)` 为 **0** 条。
+用户确认“掉帧基本解决”。同一次运行使用 3840×2160 输出，仍保持 60 fps。
+
+## 12. Blue fog / particle layer alternating flashes (#13) / 蓝色雾层/粒子层奇偶闪烁
+
+**English.** Two separate causes were found and fixed:
+- **XFB slot deadlock (round93):** `gpu/vk/vk_draw.cpp` cleared `slot_written` when a transform-feedback slot was armed
+  again; an occasional missed `Begin` then made `DrawTransformFeedback` skip forever and froze the ping-pong particle
+  buffers, which alternated as frozen buffers. Fix: keep `slot_written` on arm (`xfb_slot.h`'s
+  `keep_on_arm`/`after_arm`/`after_end` logic) and do not skip a draw inside an active XFB section. Verified: no more
+  `draw-skip` / `nobegin`, active particle systems updated.
+- **GS `InvocationInfo` topology (round113c):** the #13 blue fog/particle programs (e.g. `01b7a2a125fe3214`,
+  `ad2ad1e5ac615d84`) are GS shaders whose guards read the input-topology vertex count from `InvocationInfo`. Longshot's
+  `spirv_xfb.h::gs_input_topology` rewrote the GS execution mode and the `gl_in[]` array length from Points (1) to
+  Triangles (3), but left `OpShiftLeftLogical(const 1, 16)` (the emitted `InputTopologyVertices::vertices(...) << 16`)
+  at 1. This made the shader's `ULE(N, k)` guards choose the sentinel `0x80000000` for vertex indices 1/2 →
+  `OpAccessChain in_attrN[0x80000000]` is SPIR-V undefined behaviour; the NVIDIA driver resolved it to `attr[0]`
+  vertex-buffer residue. Ring-slot residues differ between even/odd frames, so #13 alternated between zero and bright
+  blue fog. Fix in `gpu/vk/spirv_xfb.h`: rewrite the `InvocationInfo` shift base to the target topology's vertex count
+  (type-aware constant), with `tests/test_spirv_xfb.py` red→green; the real `01b7` SPIR-V was patched and validated with
+  `spirv-val`. Verified by user: full-screen flashes dropped from 24–29 to 3 (remaining ones other transient programs),
+  and the `01b7`/`ad2a` alternating-zero case disappeared.
+
+**中文.** 有两个独立原因：
+- **XFB 槽死锁（Round93）：**`gpu/vk/vk_draw.cpp` 在重新 arm transform-feedback 槽时把 `slot_written` 清零；偶发漏
+  `Begin` 后 `DrawTransformFeedback` 被永久跳过，乒乓粒子缓冲冻结并交替显示旧缓冲。修复：arm 时保留 `slot_written`
+  （`xfb_slot.h` 的 `keep_on_arm`/`after_arm`/`after_end` 逻辑），活动 XFB 段内不跳过 draw。日志不再有 `draw-skip` /
+  `nobegin`，活跃粒子系统恢复正常更新。
+- **GS `InvocationInfo` 拓扑（Round113c）：**#13 蓝色雾/粒子程序（如 `01b7a2a125fe3214`、`ad2ad1e5ac615d84`）是 GS
+  shader，其守卫从 `InvocationInfo` 读取输入图元顶点数。Longshot 的 `spirv_xfb.h::gs_input_topology` 把 GS 执行模式和
+  `gl_in[]` 数组长度从 Points(1) 改成 Triangles(3)，却漏改 `OpShiftLeftLogical(const 1, 16)`
+  （即 `InputTopologyVertices::vertices(...) << 16`，仍为 1）。于是 shader 的 `ULE(N, k)` 守卫对顶点索引 1/2 取
+  sentinel `0x80000000` → `OpAccessChain in_attrN[0x80000000]` 属 SPIR-V UB；桌面 NVIDIA 驱动把它解析成 `attr[0]`
+  的 VB 残留。环形槽残留奇偶帧不同，导致 #13 在“全零”和“蓝色雾”之间交替。修复在 `gpu/vk/spirv_xfb.h`：按目标拓扑
+  顶点数改写 `InvocationInfo` 的 shift 常量（类型感知常量复用），`tests/test_spirv_xfb.py` 先红后绿；真实 `01b7`
+  SPIR-V 已打补丁并通过 `spirv-val`。用户确认：整屏闪烁由 24–29 次降到 3 次（其余为其他瞬态程序），
+  `01b7`/`ad2a` 的奇偶归零问题消失。
+
+## 13. Debug counter Resolution line / 调试计数界面分辨率显示
+
+**English.** The FPS/debug counter's footer read `upscale_route::latest()` and, when no recent record existed, printed
+`Resolution: not in gameplay` (`gpu/vk/upscale_route.h::footer_lines(nullptr, ...)`). Other Longshot gameplay upscale
+paths (`route_publish`, `route_drawn`, FSR 3.1) published a `Sample`, but XC3's own NVN2 DLSS evaluation lives in
+`gpu/vk/vk_draw.cpp::eval_dlss()` and never published, so the footer always said "not in gameplay" in XC3.
+
+Fix (round118): added `route_xc3_dlss(in_w, in_h, out_w, out_h)` in `gpu/vk/vk_draw.cpp`, called from `eval_dlss()`
+after `texture_written(out, ...)`. While the footer wants data (`upscale_route::wanted()`), it publishes a
+`Sample { Route::Network, engine = GAME, in = input region, out = output region }`. The game's NNVN DLSS call is XC3's
+own built-in network path (drawn by Longshot's `xc3_dlss_upscale` compute shader), not the optional NVIDIA DLSS engine
+(which is off and has no `nvngx_dlss.dll`); `Route::Network` makes the footer's method line read `Built-in` instead of
+`DLSS`. The footer now shows the actual sizes, e.g. `Resolution 3840x2160 (100%)` + `AA: Built-in` at 4K native, or
+`Resolution 1280x720 to 2560x1440 (50%)` + `Upscaling: Built-in` at 50%. On menus/movies where no evaluation runs it can
+still say "not in gameplay". Covered by `tests/test_xc3_upscale_footer.py` (links the real `upscale_route.cpp`, checks
+native 4K/2K and 50% footer lines). The fix is implemented, test PASS, builder clang syntax rc0; in-game footer
+verification is pending the next rebuilt run.
+
+**中文.** FPS/调试计数界面底部两行从 `upscale_route::latest()` 取最近的记录，取不到时输出
+`Resolution: not in gameplay`（`gpu/vk/upscale_route.h::footer_lines(nullptr, ...)`）。Longshot 的其他游戏上采样路径
+（`route_publish`、`route_drawn`、FSR 3.1）都会 publish `Sample`，但 XC3 自己的 NVN2 DLSS 评估走
+`gpu/vk/vk_draw.cpp::eval_dlss()`，从未 publish，所以 XC3 里始终显示 “not in gameplay”。
+
+修复（Round118）：在 `gpu/vk/vk_draw.cpp` 新增 `route_xc3_dlss(in_w, in_h, out_w, out_h)`，在 `eval_dlss()` 的
+`texture_written(out, ...)` 之后调用；只在底部界面读取期间（`upscale_route::wanted()`）发布
+`Sample { Route::Network, engine = GAME, in = 输入区域, out = 输出区域 }`。XC3 的 NNVN DLSS 调用是游戏自带的
+内置网络路径（由 Longshot 自己的 `xc3_dlss_upscale` compute shader 执行），并非可选的 NVIDIA DLSS 引擎（该选项
+未开启，也不需要 `nvngx_dlss.dll`）；因此使用 `Route::Network` 让底部方法行显示 `Built-in` 而不是 `DLSS`。
+现在底部会显示实际尺寸，例如 4K 原生时 `Resolution 3840x2160 (100%)` + `AA: Built-in`，50% 时
+`Resolution 1280x720 to 2560x1440 (50%)` + `Upscaling: Built-in`；菜单/电影等没有评估时仍可显示 “not in gameplay”。
+测试：`tests/test_xc3_upscale_footer.py`（链接真实 `upscale_route.cpp`，检查 4K/2K 原生与 50% 输出行）PASS；
+Builder clang 语法检查 rc0；游戏内底部显示待下次重编运行确认。
 
 ---
 

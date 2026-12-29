@@ -25,8 +25,9 @@
 //! A file or container this cannot read is said and skipped; the programs found before it in the same file stay.
 //!
 //! XC3's archives pair the stages their containers put together, but the game also combines stages across containers.
-//! The repository's `assets/pipeline_states/xc3_program_seed.bin.xz` (converted from xc3-ns2-recomp's
-//! `config/pipeline_keys.seed`, hashes only) names the combinations its play used, by the SHA-1 of each stage's code:
+//! The repository's `assets/pipeline_states/xc3_program_seed.bin.xz` (converted from Aionios-Native's
+//! `tools/setup/pipelines.seed` and xc3-ns2-recomp's `config/pipeline_keys.seed`, hashes only) names the combinations
+//! their play used, by the SHA-1 of each stage's code:
 //! [`census_with_seed`] adds the ones the archives did not pair. [`XC3_PIPELINE_SEED_ENV`] optionally names another file
 //! (an `X3PROG01` or `NXPKEYS2` list) in place of it.
 
@@ -45,7 +46,7 @@ pub const FILE: &str = "longshot_shaders.bin";
 pub const XC3_PROGRAM_SEED: &str = "assets/pipeline_states/xc3_program_seed.bin.xz";
 /// The environment variable optionally naming another XC3 program pairing seed in place of [`XC3_PROGRAM_SEED`].
 pub const XC3_PIPELINE_SEED_ENV: &str = "LONGSHOT_XC3_PIPELINE_SEED";
-/// The most bytes a program pairing seed may unpack to (the repository's is ~377 KB).
+/// The most bytes a program pairing seed may unpack to (the repository's is ~507 KB).
 pub const XC3_SEED_MAX: usize = 32 << 20;
 /// The romfs folders the census walks.
 pub const FOLDERS: [&str; 5] = ["Shader", "Layout2Shader", "Lib", "Movie", "Effect"];
@@ -1567,10 +1568,10 @@ mod tests {
         let packed = include_bytes!("../../../../assets/pipeline_states/xc3_program_seed.bin.xz");
         let seed = crate::pipelines::unpack(packed, XC3_PROGRAM_SEED, Some(XC3_SEED_MAX)).unwrap();
         let triples = pipeline_seed_triples(&seed).unwrap();
-        assert_eq!(triples.len(), 15_723);
+        assert_eq!(triples.len(), 21_645);
         assert!(triples.iter().all(|h| h[0] != 0));
-        assert_eq!(triples.iter().filter(|h| h[1] != 0).count(), 15_012);
-        assert_eq!(triples.iter().filter(|h| h[2] != 0).count(), 3_454);
+        assert_eq!(triples.iter().filter(|h| h[1] != 0).count(), 20_505);
+        assert_eq!(triples.iter().filter(|h| h[2] != 0).count(), 4_699);
     }
 
     #[test]

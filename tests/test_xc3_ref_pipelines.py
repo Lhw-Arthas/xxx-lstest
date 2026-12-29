@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,6 +73,12 @@ def ref_record(h, *, colors, color_count, depth=0, samples=1, attrs=(), binding_
 
 def ref_seed(path, records):
     Path(path).write_bytes(b"NXPKEYS2" + struct.pack("<II", 280, 0) + b"".join(records))
+
+
+def ref_seed_xc3(path, records):
+    body = b"".join(records)
+    head = struct.pack("<8sIIII", b"XC3PSEED", 1, 280, len(records), zlib.crc32(body))
+    Path(path).write_bytes(head + zlib.compress(body, 9))
 
 
 class Convert(unittest.TestCase):
@@ -146,6 +153,68 @@ class Convert(unittest.TestCase):
         self.assertEqual(len(new_recs), 1)
         self.assertEqual(new_recs[0][0:4], (0x1111, 0x2222, 0, 0))
         self.assertEqual(new_recs[0][35], 0x14)                 # RG16UI at location 0 (UnsignedInt)
+
+    def test_xc3pseed_input(self):
+        recs = [
+            ref_record((h_of(V.encode()), h_of(F.encode()), 0), colors=[37], color_count=1),
+            ref_record((h_of(V.encode()), h_of(F.encode()), h_of(G.encode())), colors=[97], color_count=1, topology=5),
+        ]
+        ref_seed(self.seed, recs)
+        from_nx = self.run_tool()
+        ref_seed_xc3(self.seed, recs)
+        from_xc3 = self.run_tool()
+        self.assertEqual(from_xc3, from_nx)
+        self.assertEqual(len(from_xc3), 2)
+        # a damaged seed is refused, not converted
+        bad = bytearray(self.seed.read_bytes())
+        bad[-1] ^= 0xFF
+        self.seed.write_bytes(bad)
+        r = subprocess.run([sys.executable, "-I", "-B", str(TOOL), "--seed", str(self.seed), "--shaders",
+                            str(self.shaders), "--out", str(self.out)], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("damaged", r.stdout + r.stderr)
+
+    def test_program_seed_out(self):
+        ref_seed_xc3(self.seed, [
+            ref_record((h_of(V.encode()), h_of(F.encode()), 0), colors=[37], color_count=1),
+            ref_record((h_of(V.encode()), h_of(F.encode()), h_of(G.encode())), colors=[37], color_count=1),
+            ref_record((h_of(V.encode()), 0, h_of(G.encode())), colors=[37], color_count=1),
+            ref_record((h_of(V.encode()), h_of(F.encode()), 0), colors=[97], color_count=1),
+        ])
+        ps = self.dir / "programs.bin.xz"
+        r = subprocess.run([sys.executable, "-I", "-B", str(TOOL), "--seed", str(self.seed), "--shaders",
+                            str(self.shaders), "--out", str(self.out), "--program-seed-out", str(ps)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = xrp.lzma.decompress(ps.read_bytes())
+        self.assertEqual(data[:8], b"X3PROG01")
+        count, reserved = struct.unpack_from("<II", data, 8)
+        self.assertEqual((count, reserved), (3, 0))
+        triples = [struct.unpack_from("<QQQ", data, 16 + i * 24) for i in range(count)]
+        self.assertEqual(triples, [
+            (h_of(V.encode()), h_of(F.encode()), 0),
+            (h_of(V.encode()), h_of(F.encode()), h_of(G.encode())),
+            (h_of(V.encode()), 0, h_of(G.encode())),
+        ])
+        # adding a second seed keeps the existing triples and appends the new ones
+        v2 = "second vertex code bytes"
+        ref_seed_xc3(self.seed, [
+            ref_record((h_of(V.encode()), 0, h_of(G.encode())), colors=[37], color_count=1),
+            ref_record((h_of(v2.encode()), h_of(F.encode()), h_of(G.encode())), colors=[37], color_count=1),
+        ])
+        r = subprocess.run([sys.executable, "-I", "-B", str(TOOL), "--seed", str(self.seed), "--shaders",
+                            str(self.shaders), "--out", str(self.out), "--program-seed-out", str(ps)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        data = xrp.lzma.decompress(ps.read_bytes())
+        count = struct.unpack_from("<I", data, 8)[0]
+        triples = [struct.unpack_from("<QQQ", data, 16 + i * 24) for i in range(count)]
+        self.assertEqual(triples, [
+            (h_of(V.encode()), h_of(F.encode()), 0),
+            (h_of(V.encode()), h_of(F.encode()), h_of(G.encode())),
+            (h_of(V.encode()), 0, h_of(G.encode())),
+            (h_of(v2.encode()), h_of(F.encode()), h_of(G.encode())),
+        ])
 
 
 if __name__ == "__main__":

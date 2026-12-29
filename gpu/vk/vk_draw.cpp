@@ -14830,6 +14830,20 @@ static VkImageView xc3_dlss_depth_view(Texture* t) {
     return v;
 }
 
+/// (the FPS counter's footer, upscale_route.h) XC3's own NNVN DLSS evaluation draws the gameplay picture: the 3D scene's
+/// render size (its input region) into the output. It is the game's built-in network path (Longshot's own
+/// xc3_dlss_upscale compute shader), not the optional NVIDIA DLSS engine, so the footer says "Built-in" (Route::Network).
+/// Published only while the footer reads it (the generic gameplay upscale paths publish their own; XC3's evaluation
+/// did not, so the footer said "not in gameplay").
+static void route_xc3_dlss(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h) {
+    if (!upscale_route::wanted()) return;
+    upscale_route::Sample r;
+    r.route = upscale_route::Route::Network;
+    r.engine = upscaler_rows::GAME;
+    r.in_w = in_w, r.in_h = in_h, r.out_w = out_w, r.out_h = out_h;
+    upscale_route::publish(r);
+}
+
 void eval_dlss(VkCommandBuffer cmd, NvnState& s, const nvn_p_eval_dlss& p) {
     (void)s;
     Texture* color = p.color ? texture_get(p.color, true) : nullptr;
@@ -14998,6 +15012,7 @@ void eval_dlss(VkCommandBuffer cmd, NvnState& s, const nvn_p_eval_dlss& p) {
         dump_image(cmd, &hist_tex, 0, 0, "XC3 DLSS history c2af664cf280cafa");
     }
     texture_written(out, "XC3 DLSS temporal upscale");
+    route_xc3_dlss((uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
     const bool was_valid = h.valid;
     h.cur ^= 1;
     h.valid = true;

@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""Convert xc3-ns2-recomp's NXPKEYS2 pipeline seed into Longshot HKSTATE2 graphics pipeline records.
+"""Convert a reference XC3 pipeline seed (NXPKEYS2 or XC3PSEED) into Longshot HKSTATE2 graphics pipeline records.
 
 The reference seed holds one record per pipeline its runtime drew: the three stage code hashes (SHA-1(code)'s first
 eight bytes, big-endian: vertex, fragment, geometry), a uint-sampler mask and the raw `GraphicsKey` bytes after its
 shader pointers. It holds no shader code and no shader texture answers. Longshot's own shader seed
 (`longshot_shaders.bin`, HKSEED01) holds the game's stages and their program pairings; each stage code's SHA-1 matches
 a reference hash, and Longshot keys a stage by FNV-1a(control) + FNV-1a(code).
+
+Aionios-Native's tools/setup/pipelines.seed is the XC3PSEED form of the same records: an 8-byte magic, version, state
+size, record count and CRC-32, then the zlib-compressed records. Both forms read the same.
+
+`--program-seed-out` writes the seed's distinct (vertex, fragment, geometry) stage-hash triples as an X3PROG01 program
+pairing seed (Longshot's assets/pipeline_states/xc3_program_seed.bin.xz), so the builder pairs stages whose `.ard`
+program list does not name all of them. Triples an existing output file already holds are kept and new ones added.
 
 This tool matches each reference record by its stage hashes to the Longshot programs that use those stages, converts
 the formats and draw state back to Longshot's NVN form (attribute formats, colour/depth targets, blend, polygon mode),
@@ -16,7 +23,8 @@ before the first draw.
 
 Only hashes, formats and draw state are converted: no shader code or game data. Inputs are read only.
 
-    python -I scripts/xc3_ref_pipelines.py --seed <pipeline_keys.seed> --shaders <longshot_shaders.bin> --out <list> [--stats]
+    python -I scripts/xc3_ref_pipelines.py --seed <pipelines.seed> --shaders <longshot_shaders.bin> --out <list>
+        [--program-seed-out <xc3_program_seed.bin.xz>] [--stats]
 """
 import argparse
 import collections
@@ -24,6 +32,7 @@ import hashlib
 import lzma
 import os
 import struct
+import zlib
 
 MAGIC2 = b"HKSTATE2"
 SIZE2 = 552
@@ -215,11 +224,29 @@ def read_shader_seed(path):
     return by_kind_hash, programs
 
 
+REF_SEED_HEAD = struct.Struct("<8sIIII")   # XC3PSEED: magic, version, state bytes, records, crc32 of the records
+
+
 def read_ref_seed(path):
     with open(path, "rb") as f:
         data = f.read()
+    if data[:8] == b"XC3PSEED":
+        if len(data) < REF_SEED_HEAD.size:
+            raise SystemExit(f"{path}: the pipeline seed is damaged")
+        magic, version, state, count, crc = REF_SEED_HEAD.unpack_from(data, 0)
+        if magic != b"XC3PSEED" or version != 1 or state != 280:
+            raise SystemExit(f"{path}: not a pipeline seed of this layout")
+        rec_size = 32 + state
+        try:
+            d = zlib.decompressobj()
+            body = d.decompress(data[REF_SEED_HEAD.size:], count * rec_size + 1)
+        except zlib.error:
+            raise SystemExit(f"{path}: the pipeline seed is damaged")
+        if len(body) != count * rec_size or zlib.crc32(body) != crc:
+            raise SystemExit(f"{path}: the pipeline seed is damaged")
+        data = b"NXPKEYS2" + struct.pack("<II", state, 0) + body
     if data[:8] != b"NXPKEYS2":
-        raise SystemExit(f"{path}: not an NXPKEYS2 pipeline key list")
+        raise SystemExit(f"{path}: not an NXPKEYS2 pipeline key list or XC3PSEED pipeline seed")
     rest_size = struct.unpack_from("<I", data, 8)[0]
     if rest_size != 280:
         raise SystemExit(f"{path}: GraphicsKey layout is {rest_size} bytes, expected 280")
@@ -353,9 +380,12 @@ def pack_record(triple, mesh, state):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--seed", required=True, help="xc3-ns2-recomp NXPKEYS2 pipeline_keys.seed")
+    ap.add_argument("--seed", required=True,
+                    help="reference pipeline seed (Aionios-Native pipelines.seed, XC3PSEED, or an NXPKEYS2 key list)")
     ap.add_argument("--shaders", required=True, help="longshot_shaders.bin (HKSEED01) built from the game")
     ap.add_argument("--out", required=True, help="HKSTATE2 list to write (xz-compressed when the name ends .xz)")
+    ap.add_argument("--program-seed-out",
+                    help="X3PROG01 program pairing seed to write (or add to; xz-compressed when the name ends .xz)")
     ap.add_argument("--only-new-variants", action="store_true",
                     help="keep only records whose (attribute, colour) types are not among Longshot's own warm patterns")
     ap.add_argument("--stats", action="store_true", help="print matching and conversion counts")
@@ -366,6 +396,40 @@ def main():
     if args.stats:
         print(f"shader seed: {sum(len(v) for v in by_kind_hash.values())} stage keys, {len(programs)} graphics programs; "
               f"reference: {len(refs)} records")
+
+    if args.program_seed_out:
+        triples = []
+        seen_triples = set()
+        def add_triple(t):
+            if t[0] and t not in seen_triples:
+                seen_triples.add(t)
+                triples.append(t)
+        if os.path.isfile(args.program_seed_out):
+            with open(args.program_seed_out, "rb") as f:
+                old = f.read()
+            if old[:6] == b"\xfd7zXZ\x00":
+                old = lzma.decompress(old)
+            if old[:8] != b"X3PROG01" or len(old) < 16:
+                raise SystemExit(f"{args.program_seed_out}: not an X3PROG01 program seed to add to")
+            n, reserved = struct.unpack_from("<II", old, 8)
+            if reserved or len(old) != 16 + n * 24:
+                raise SystemExit(f"{args.program_seed_out}: not an X3PROG01 program seed to add to")
+            for i in range(n):
+                add_triple(struct.unpack_from("<QQQ", old, 16 + i * 24))
+            if args.stats:
+                print(f"program seed: kept {len(triples)} existing triples")
+        for r in refs:
+            add_triple(r['h'])
+        blob = b"X3PROG01" + struct.pack("<II", len(triples), 0) + b"".join(struct.pack("<QQQ", *t) for t in triples)
+        if args.program_seed_out.endswith(".xz"):
+            blob = lzma.compress(blob, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC64,
+                                 preset=6 | lzma.PRESET_EXTREME)
+        with open(args.program_seed_out, "wb") as f:
+            f.write(blob)
+        if args.stats:
+            print(f"program seed: {len(triples)} distinct stage triples "
+                  f"({sum(1 for t in triples if t[1])} with fragment, {sum(1 for t in triples if t[2])} with geometry)"
+                  f" -> {args.program_seed_out}")
 
     # Reference stage hashes -> Longshot program code triples (more than one where a code has more than one control).
     hashes_of = {}
