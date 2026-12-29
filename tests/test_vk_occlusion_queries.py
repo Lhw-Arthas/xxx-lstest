@@ -100,6 +100,15 @@ typedef struct VmaAllocation_T* VmaAllocation;
 #define VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS 5
 #define VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU 2
 void logf(const char*, ...) {}
+// (vk_draw.cpp / vk_replay.cpp RX_VK_OCC_GPU_REPORT helpers: declared in vk_draw.h, stubbed for the cut fixtures)
+static std::atomic<uint8_t> occ_begun_flag_test[1u << 16];
+void occ_query_begun_set(uint32_t q) { occ_begun_flag_test[q % (1u << 16)].store(1, std::memory_order_release); }
+void occ_query_begun_clear(uint32_t q) { occ_begun_flag_test[q % (1u << 16)].store(0, std::memory_order_release); }
+bool occ_queries_begun(uint64_t first, uint64_t n) {
+    for (uint64_t i = 0; i < n; i++)
+        if (!occ_begun_flag_test[(first + i) % (1u << 16)].load(std::memory_order_acquire)) return false;
+    return true;
+}
 '''
 
 FIXTURE = COMMON + r'''

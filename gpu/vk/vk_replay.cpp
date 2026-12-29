@@ -70,6 +70,8 @@
 
 #include "vk_internal.h"
 #include "ubo_ssbo_fast.h"
+#include "occ_placeholder.h"
+#include "occ_gpu_report.h"
 #ifndef LONGSHOT_ENV_H   // (env_on: the switches' one rule)
 #include "longshot_env.h"
 #endif
@@ -790,6 +792,8 @@ uint64_t occ_next_all = 0;           // (the next query's number, for every queu
 // it, and the evicted slot's waiting count is then not written (its report stays "visible": the safe side)
 struct OccSlot {
     uint64_t addr = 0, seq = 0;
+    uint64_t last = 0;   // (the count occ_collect last wrote here: the placeholder's previous count, RX_VK_OCC_LAST)
+    bool has = false;
 };
 constexpr size_t kOccSlots = 1 << 14;
 std::vector<OccSlot> occ_slots(kOccSlots);
@@ -802,6 +806,15 @@ struct {
 bool occ_log_on() {
     static const bool on = env_on("RX_VK_OCC_LOG");
     return on;
+}
+/// (longshot, RX_VK_OCC_LOG) the game's counter page 0x7206940000 (XC3 exposure 492a799e): each report (run size,
+/// counted, colour), each collect outcome and each front-of-queue wait. Traces only the first slot of each of the two
+/// 11-slot banks (0x7206940600 and 0x7206941100): one report + one collect a bank per frame batch, so the 600 lines
+/// cover the whole session (the earlier 400 lines of every slot were used up in the title screen's first 19 batches).
+bool occ_trace_on(uint64_t addr) {
+    static const bool on = env_on("RX_VK_OCC_LOG");
+    static int logged;
+    return on && (addr == 0x7206940600ull || addr == 0x7206941100ull) && logged++ < 20000;
 }
 void occ_list_log();
 /// (longshot) occlusion_copy: the queries' results copied by the GPU at the end of the recording that ran them
@@ -949,6 +962,7 @@ OccRun occ_close(NvnState& s, bool samples_passed) {
 /// A slot's report sequence moved on: a count still waiting for an older report there is not written
 uint64_t occ_slot_next(uint64_t addr) {
     OccSlot& e = occ_slot(addr);
+    if (e.addr != addr) e.last = 0, e.has = false;   // (another slot evicted this entry: no previous count)
     e.addr = addr;
     return e.seq = ++occ_seq;
 }
@@ -1037,6 +1051,14 @@ void occ_collect() {
     occ_st.polls++;
     if (!ready) {
         const OccReport& o = occ_pending.front();
+        if (occ_trace_on(o.addr ? o.addr : 0x7206940000ull)) {
+            bool favail = o.n > 0;
+            for (uint64_t i = 0; i < o.n && favail; i++) favail = got[2 * i + 1] != 0;
+            logf("vk: occ trace wait %#llx first %llu n %llu avail %d value %llu done %llu pending %zu part %llu/%llu span %zu",
+                 (unsigned long long)o.addr, (unsigned long long)o.first, (unsigned long long)o.n, (int)favail,
+                 (unsigned long long)o.value, (unsigned long long)done, occ_pending.size(), (unsigned long long)o.part,
+                 (unsigned long long)rec_part_next, span);
+        }
         static int logged;
         if (rec_part_next - o.part > 200 && logged++ < 4)
             logf("vk: occlusion queries: a report has waited %llu recordings (value %llu, done %llu, %zu waiting)",
@@ -1056,13 +1078,26 @@ void occ_collect() {
             if (!got[2 * i + 1]) all = false;   // (its draw did not draw: its query never begun, unknown)
             else sum += got[2 * i];
         }
-        if (o.addr && all) {
+        const bool traced = o.addr && occ_trace_on(o.addr);
+        if (traced) {
             uint64_t ts = 0;
             host->gpu_read(o.addr + 8, &ts, 8);
             const OccSlot& e = occ_slot(o.addr);
+            logf("vk: occ trace collect %#llx n %llu all %d sum %llu color %d ts %llu/%llu seq %llu/%llu value %llu done %llu pending %zu",
+                 (unsigned long long)o.addr, (unsigned long long)o.n, (int)all, (unsigned long long)sum, (int)o.color,
+                 (unsigned long long)ts, (unsigned long long)o.ts, (unsigned long long)e.seq, (unsigned long long)o.seq,
+                 (unsigned long long)o.value, (unsigned long long)done, occ_pending.size());
+        }
+        if (o.addr && all) {
+            uint64_t ts = 0;
+            host->gpu_read(o.addr + 8, &ts, 8);
+            OccSlot& e = occ_slot(o.addr);
             static const bool dry = env_on("RX_VK_OCC_DRY");   // (a test: the queries made and read, the reports left at 4096)
             if (ts == o.ts && e.addr == o.addr && e.seq == o.seq) {
-                if (!dry) guest_cpu_write(o.addr, &sum, 8);
+                if (!dry) {
+                    guest_cpu_write(o.addr, &sum, 8);
+                    e.last = sum, e.has = true;   // (the next report's placeholder until its own count: RX_VK_OCC_LAST)
+                }
                 (sum ? occ_st.real : occ_st.zero)++;
                 occ_st.sum += sum, occ_st.small += sum && sum < 64;
                 if (o.color) (sum ? occ_st.creal : occ_st.czero)++;
@@ -1132,6 +1167,19 @@ bool occ_all() {
     static const bool on = getenv("RX_VK_OCC_QUERIES") && atoi(getenv("RX_VK_OCC_QUERIES")) == 2;
     return on;
 }
+/// (longshot, RX_VK_OCC_LAST) a samples-passed report writes the slot's last collected count instead of 4096
+/// (occ_placeholder.h: XC3's ping-ponged exposure counter banks read by 492a799e every frame)
+bool occ_prev_on() {
+    static const bool on = env_on("RX_VK_OCC_LAST");
+    return on;
+}
+/// (longshot, RX_VK_OCC_GPU_REPORT) a single-query samples-passed report copies its query result into the report's
+/// mirror buffer on the GPU at the report (occ_gpu_report.h): the game's next draw reads the real count in the same
+/// frame, as the console writes it on the GPU timeline
+bool occ_gpu_report_on() {
+    static const bool on = env_on("RX_VK_OCC_GPU_REPORT");
+    return on;
+}
 /// A draw's query while a run counts
 void occ_take(NvnState& s, DrawArgs& da) {
     if (!s.occ_on || !s.render_enabled || s.raster_discard) return;
@@ -1147,12 +1195,14 @@ void occ_take(NvnState& s, DrawArgs& da) {
     }
     const uint64_t q = s.occ_next++;
     da.occ_pool = occ_pool, da.occ_query = (uint32_t)(q % kOccPool);
+    occ_query_begun_clear(da.occ_query);   // (RX_VK_OCC_GPU_REPORT: cleared until this draw's OccGuard::issue really begins it)
     if (occ_host) occ_part_lo = std::min(occ_part_lo, q), occ_part_hi = std::max(occ_part_hi, q + 1);
 }
 
 /// The next recording slot, begun, for the submission that will signal value
 Recording& begin_recording(uint64_t value) {
     occ_collect();
+    tiny_rt_writeback_drain(completed());   // (RX_VK_TINY_RT_WB: completed 1x1 render targets into their guest memory)
     Recording& r = recordings[recording_index];
     recording_index = (recording_index + 1) % kRecordings;
     if (r.value) {
@@ -2175,7 +2225,14 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
             // ground and the haze brightened over the whole picture (one-frame flicker, most of it at load-in; 30-52 per 2,700
             // frames in Kokiri, 4-6 with this, RX 7900 GRE). RX_VK_OCC_FIXED=<n>: that value; -1: the per-draw count as before
             static const int64_t occ_fixed = getenv("RX_VK_OCC_FIXED") ? atoll(getenv("RX_VK_OCC_FIXED")) : 4096;
-            const uint64_t rec[2] = {samples ? (occ_fixed >= 0 ? (uint64_t)occ_fixed : s.samples_passed) : 0, ns * 12 / 625};
+            static const bool occ_fixed_set = getenv("RX_VK_OCC_FIXED") != nullptr;
+            // (RX_VK_OCC_LAST: the slot's last collected count instead of 4096 while the new one is not in yet: the
+            // game's ping-ponged counter banks read by 492a799e every frame; occ_placeholder.h)
+            const OccSlot& prev = occ_slot(c.addr);
+            const uint64_t rec[2] = {occ_placeholder::sample_count_placeholder(samples, s.samples_passed, occ_fixed,
+                                                                              occ_fixed_set, occ_prev_on(),
+                                                                              prev.addr == c.addr && prev.has, prev.last),
+                                     ns * 12 / 625};
             if (dump_on())
                 logf("vk: dump-op %03d REPORT_COUNTER type %d at %#llx: %llu", dump_seq(), (int)c.type,
                      (unsigned long long)c.addr, (unsigned long long)rec[0]);
@@ -2186,10 +2243,47 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
             // and its late write could undo the game's next request. No pass ends for it either.)
             if (flag_written) guest_cpu_write(c.addr + 8, rec + 1, 8);
             else guest_cpu_write(c.addr, rec, sizeof rec);
-            memory_cpu_owned(host->gpu_guest(c.addr), sizeof rec);   // (vk_memory.cpp: kept out of the mirrors' write-backs)
+            // (RX_VK_OCC_GPU_REPORT: the count word comes from the GPU's query copy and is written back to guest memory,
+            // so only the timestamp word stays the replay's CPU word; otherwise the whole report is kept out of write-backs)
+            const bool ts_only = occ_gpu_report::cpu_owns_timestamp_only(samples, occ_gpu_report_on());
+            memory_cpu_owned(host->gpu_guest(c.addr + (ts_only ? 8 : 0)), ts_only ? 8 : sizeof rec);
+            // (RX_VK_OCC_GPU_REPORT: the console's report is written on the GPU timeline. XC3's 492a799e reads this slot
+            // from its vertex-shader UBO in the same frame: copy the single query's result into the mirror buffer here, so
+            // that draw reads the real count, not the placeholder; the write-back carries it to guest memory)
+            const bool begun = occ_run.n == 1 && occ_pool && occ_queries_begun(occ_run.first, occ_run.n);
+            const bool gpu_copy = occ_gpu_report::gpu_copy_wanted(samples, occ_gpu_report_on(), occ_run.n, occ_run.counted, occ_run.color,
+                                                                  flag_written, c.addr, begun);
+            if (gpu_copy) {
+                const BufferRef dst = gpu_buffer_bind(c.addr, 8, true);
+                if (dst.buffer != VK_NULL_HANDLE) {
+                    vkCmdCopyQueryPoolResults(cmd, occ_pool, (uint32_t)(occ_run.first % kOccPool), 1, dst.buffer, dst.offset, 8,
+                                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+                    VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                    mb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+                    mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                    mb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                      VK_PIPELINE_STAGE_2_HOST_BIT;
+                    mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_HOST_READ_BIT;
+                    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                    di.memoryBarrierCount = 1, di.pMemoryBarriers = &mb;
+                    vkCmdPipelineBarrier2(cmd, &di);
+                }
+            }
+            {   // (round97) the report written to guest memory, kept with the frame's probe lines (probe_<flash>.txt: frames a/b/c)
+                char rb[240];
+                snprintf(rb, sizeof rb, "report type=%llu addr=%#llx count=%llu ts=%llu samples=%d flag=%d n=%llu gpu_copy=%d",
+                         (unsigned long long)c.type, (unsigned long long)c.addr, (unsigned long long)rec[0],
+                         (unsigned long long)rec[1], (int)samples, (int)flag_written, (unsigned long long)occ_run.n, (int)gpu_copy);
+                probe_note_tag("R", rb);
+            }
             // (longshot) the GPU's count over it once its queries are done (occ_collect); a run whose count is not known is only
             // freed. The slot's report sequence moves on with every report
             occ_reported(occ_run, c.addr, rec[1], flag_written, rec_cur_value);
+            if (samples && occ_trace_on(c.addr))
+                logf("vk: occ trace report %#llx n %llu counted %d color %d flag %d pending %zu value %llu seq %llu",
+                     (unsigned long long)c.addr, (unsigned long long)occ_run.n, (int)occ_run.counted, (int)occ_run.color,
+                     (int)flag_written, occ_pending.size(), (unsigned long long)rec_cur_value,
+                     (unsigned long long)occ_slot(c.addr).seq);
             break;
         }
         case NOP_RESET_COUNTER: {
@@ -4038,6 +4132,12 @@ struct GpuWaiter {
     }
 };
 int wait_inner(uint64_t f, uint64_t timeout_ns);
+// (RX_VK_TINY_RT_WB) the textures' entries belong to the replay's list: take its lock here, after a wait the game made
+void tiny_writeback_after_wait() {
+    if (!tiny_rt_writeback_pending()) return;
+    std::lock_guard lk(replay_mu);
+    tiny_rt_writeback_drain(completed());
+}
 // (RX_VK_GPU_TIMELINE: W, a wait of the game's for a fence that had not passed: begun, done, the fence's timeline value)
 int wait(uint64_t f, uint64_t timeout_ns) {
     if (!gtl_on() || !timeout_ns || completed() >= f) return wait_inner(f, timeout_ns);
@@ -4048,7 +4148,10 @@ int wait(uint64_t f, uint64_t timeout_ns) {
 }
 int wait_inner(uint64_t f, uint64_t timeout_ns) {
     gf_waited_ns = gf_now();   // (RX_VK_LOG_READBACK_RANGES: this thread waited for the GPU, or asked whether it was done)
-    if (completed() >= f) return 1;
+    if (completed() >= f) {
+        tiny_writeback_after_wait();
+        return 1;
+    }
     // (the FPS counter's Breakdown: this wait's kind, by whether its work was recorded when it began: the renderer behind, or
     // the GPU)
     bool recorded = true;
@@ -4076,7 +4179,10 @@ int wait_inner(uint64_t f, uint64_t timeout_ns) {
         int ok = 0;
         if (mine) {
             GpuWaiter waiting(timeout_ns > 1000000);   // (a wait for the GPU, not a poll: sync_watch holds the stopped queues meanwhile)
-            if (wait_recorded(f, timeout_ns, &ok)) return ok;
+            if (wait_recorded(f, timeout_ns, &ok)) {
+                if (ok) tiny_writeback_after_wait();
+                return ok;
+            }
         }
     }
     // (a wait that needs stopped work: another queue's submit usually lets that on in a moment. Forced at once, as the main thread
@@ -4087,7 +4193,10 @@ int wait_inner(uint64_t f, uint64_t timeout_ns) {
         const auto t0 = std::chrono::steady_clock::now();
         for (;;) {
             queue_flush_for(FR_WAIT, 0);
-            if (completed() >= f) return 1;
+            if (completed() >= f) {
+                tiny_writeback_after_wait();
+                return 1;
+            }
             bool needs;
             {
                 std::lock_guard lk(sync_order_mu);
@@ -4119,6 +4228,7 @@ int wait_inner(uint64_t f, uint64_t timeout_ns) {
         logf("vk: wait for fence %llu (done %llu, pushed %llu): %d", (unsigned long long)f,
              (unsigned long long)completed(), (unsigned long long)pushed.load(), (int)res);
     if (res == VK_ERROR_DEVICE_LOST) device_lost();
+    if (res == VK_SUCCESS) tiny_writeback_after_wait();
     return res == VK_SUCCESS;
 }
 void wait_queue_empty();
@@ -4128,6 +4238,7 @@ void finish() {
     FpsWait fw(fps_stats::kGpuWait);   // (the FPS counter's Breakdown)
     wait_queue_empty();
     wait_value(pushed.load());
+    tiny_writeback_after_wait();
 }
 void wait_writebacks_reading(const void*, uint64_t) {}   // (nothing to write back: the GPU writes guest memory)
 /// (host: the CPU is about to read [gpu, gpu + size), nvnMemoryPoolInvalidateMappedRange / nvnBufferInvalidateMappedRange)
@@ -5030,6 +5141,7 @@ void invalidate(uint64_t gpu, uint64_t size) {
                  (unsigned long long)gpu, (unsigned long long)size, ns.exchange(0) / 300.0 / 1e6);
     }
     std::lock_guard lk(replay_mu);
+    tiny_rt_writeback_drain(completed());   // (RX_VK_TINY_RT_WB: the 1x1 targets' copies the GPU has done, before the CPU reads them below)
     texture_flush_to_guest(gpu, size);
 }
 /// (longshot) invalidate with the game's virtual core kept (host/rx_backend.c rx_nvn_invalidate, nvn_invalidate_quick): 1 when
@@ -6395,6 +6507,7 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
         interpolated = !preview && framegen_on() && tex && fg_inline &&
                        framegen_record(r.cmd, texture_view(tex, t, nullptr, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Sample), sw,
                                        sh, crop, present_native_pq.load(std::memory_order_relaxed), game_at, game_wait);
+        tiny_rt_writeback_drain(completed());   // (RX_VK_TINY_RT_WB: copies the GPU has done before the present's frame bookkeeping)
         texture_frame(retired ? swept_upto : completed());
         full_barrier(r.cmd);
         presents++;
@@ -6703,6 +6816,10 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
                         if (dumps_left > 0) dumps_left--, dump_request(presents + 1);
                         static int records_left = 12;   // (RX_VK_FLASH_RECORD: the draws around it)
                         const uint64_t tf = (uint64_t)(present_b + (int64_t)texture_frame_no() - presents);
+                        // (the shot a present shows was drawn with texture_frame_no == that present's number: the
+                        //  flashed frame is tf - 1 (= present_b); probe_log(tf - 1) compares it with its neighbours
+                        //  tf - 2 and tf; probe_log(tf) is kept too in case the two frame numbers are off by one)
+                        if (tf >= 2) probe_log(tf - 1);
                         probe_log(tf);
                         if (records_left > 0) records_left--, draw_records_log(tf - 1, tf + 1), pass_traces_log(tf - 1, tf + 1);
                     }

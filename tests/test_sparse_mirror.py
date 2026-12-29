@@ -119,7 +119,7 @@ def check_source():
     # (the whole copy from guest memory: only the blocks with memory when the mirror is sparse)
     if make.index("if (p->sparse) {   // (the blocks with memory)") > make.index("vkCmdCopyBuffer(upload_command_buffer(), p->buffer, p->mirror, 1, &all)"):
         raise SystemExit("vk_memory.cpp: mirror_make() copies the whole pool before it looks whether the mirror is sparse")
-    bind = block(mem, "BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {")
+    bind = block(mem, "BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written, bool no_writeback) {")
     fast = bind[:bind.index("std::lock_guard lk(pools_mu);")]
     need(fast, ["sparse_has(*p, off, size)", "sparse_touch(*p, off, size);"], "gpu_buffer_bind()'s path without the lock")
     slow = bind[bind.index("std::lock_guard lk(pools_mu);"):]

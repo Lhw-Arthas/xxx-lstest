@@ -61,6 +61,7 @@
 #include <span>
 
 #include "texdecode/texdecode.h"
+#include "texture_decode_bc7.h"
 
 #include "vk_builtin_spv.h"   // (RX_VK_SHADER_DIR)
 #include "host_shaders/astc_decoder_comp_spv.h"
@@ -75,6 +76,7 @@
 #include "astc_reuse.h"
 #include "texture_pack.h"   // (longshot: texture packs replaced at upload)
 #include "drawn_writeback.h"
+#include "tiny_rt_writeback.h"
 #include "vram_compact.h"
 #include "commit_room.h"
 #include "linux_pressure.h"
@@ -1534,9 +1536,49 @@ uint64_t bc1_seam_score(std::span<const uint8_t> raw, uint32_t tw, uint32_t th, 
     return sum;
 }
 
-/// (longshot) host/nvn_layout.c forces single-level BC1 2D textures to tileH=2 for the upgrade pack's UI atlases,
-/// but the base game's pre-tiled BC1 textures follow the automatic height*1.5 rule (the sky clouds' 256^2/2048^2
-/// textures are tileH 3/4). Where the automatic choice differs, pick the one whose decoded block seams are smoother.
+/// The seam energy of a BC7 block-linear level decoded with tile_h: the sum of neighbouring blocks' mean RGBA
+/// differences across the whole image. A pre-tiled layout decoded with the wrong block height scrambles GOB groups and
+/// raises this; the real layout is the lower one.
+uint64_t bc7_seam_score(std::span<const uint8_t> raw, uint32_t tw, uint32_t th, unsigned tile_h) {
+    const size_t n = (size_t)tw * th;
+    if (!n || n > (size_t)-1 / 16) return UINT64_MAX;
+    std::vector<uint8_t> lin(n * 16);
+    if (!texdecode::deswizzle(std::span<uint8_t>(lin.data(), lin.size()), raw, 16, tw, th, 1, tile_h, 0, true))
+        return UINT64_MAX;
+    struct C { uint16_t r, g, b, a; };
+    std::vector<C> col(n);
+    for (size_t i = 0; i < n; i++) {
+        uint8_t px[64];
+        mkwvk::bc7_block_rgba(&lin[i * 16], px);
+        unsigned s[4] = {};
+        for (int k = 0; k < 16; k++)
+            for (int c = 0; c < 4; c++) s[c] += px[k * 4 + c];
+        col[i].r = (uint16_t)((s[0] + 8) / 16);
+        col[i].g = (uint16_t)((s[1] + 8) / 16);
+        col[i].b = (uint16_t)((s[2] + 8) / 16);
+        col[i].a = (uint16_t)((s[3] + 8) / 16);
+    }
+    auto diff = [](const C& a, const C& b) -> uint64_t {
+        const unsigned dr = a.r > b.r ? a.r - b.r : b.r - a.r;
+        const unsigned dg = a.g > b.g ? a.g - b.g : b.g - a.g;
+        const unsigned db = a.b > b.b ? a.b - b.b : b.b - a.b;
+        const unsigned da = a.a > b.a ? a.a - b.a : b.a - a.a;
+        return (uint64_t)dr + dg + db + da;
+    };
+    uint64_t sum = 0;
+    for (uint32_t y = 0; y < th; y++)
+        for (uint32_t x = 0; x < tw; x++) {
+            const size_t i = (size_t)y * tw + x;
+            if (x + 1 < tw) sum += diff(col[i], col[i + 1]);
+            if (y + 1 < th) sum += diff(col[i], col[i + tw]);
+        }
+    return sum;
+}
+
+/// (longshot) host/nvn_layout.c forces single-level BC1/BC7 2D textures to tileH=2 for the upgrade pack's UI atlases,
+/// but the base game's pre-tiled BC textures may follow the automatic height*1.5 rule (the sky clouds' 256^2/2048^2
+/// textures are tileH 3/4, and a 64x64 BC7 sprite's automatic height is 0). Where the automatic choice differs, pick
+/// the one whose decoded block seams are smoother.
 void choose_bc1_decode_tile_h(Texture& tex) {
     if (tex.decode_tile_h >= 0) return;
     const LevelGeo base = level_geo(tex, 0);
@@ -1546,24 +1588,30 @@ void choose_bc1_decode_tile_h(Texture& tex) {
         const uint64_t gobs = (rows + rows / 2) / 8;
         auto_h = gobs >= 16 ? 4 : gobs >= 8 ? 3 : gobs >= 4 ? 2 : gobs >= 2 ? 1 : 0;
     }
+    const bool bc1 = tex.d.format == NVN_FORMAT_RGBA_DXT1;
+    const bool bc7 = tex.d.format == NVN_FORMAT_BPTC_UNORM || tex.d.format == NVN_FORMAT_BPTC_UNORM_SRGB;
+    const uint32_t bpb = bc1 ? 8 : bc7 ? 16 : 0;
     if (tex.skip || tex.levels != 1 || tex.layers != 1 || tex.type != VK_IMAGE_TYPE_2D ||
-        tex.d.target != NVN_TEXTURE_TARGET_2D || tex.d.format != NVN_FORMAT_RGBA_DXT1 || (tex.d.samples > 1) ||
-        tex.block_w != 4 || tex.block_h != 4 || tex.bpb != 8 || base.td != 1 || base.tile_d != 0 ||
+        tex.d.target != NVN_TEXTURE_TARGET_2D || !bpb || (tex.d.samples > 1) ||
+        tex.block_w != 4 || tex.block_h != 4 || tex.bpb != bpb || base.td != 1 || base.tile_d != 0 ||
         base.tile_h != 2 || auto_h == 2 || base.offset >= tex.guest_size || base.swizzled > tex.guest_size - base.offset) {
         tex.decode_tile_h = (int)base.tile_h;
         return;
     }
     std::vector<uint8_t> scratch;
     const uint8_t* raw = guest_bytes(tex.gpu + base.offset, base.swizzled, scratch);
-    const uint64_t s_host = bc1_seam_score(std::span<const uint8_t>(raw, base.swizzled), base.tw, base.th, base.tile_h);
-    const uint64_t s_auto = bc1_seam_score(std::span<const uint8_t>(raw, base.swizzled), base.tw, base.th, auto_h);
+    const std::span<const uint8_t> raw_span(raw, base.swizzled);
+    const uint64_t s_host = bc7 ? bc7_seam_score(raw_span, base.tw, base.th, base.tile_h)
+                                : bc1_seam_score(raw_span, base.tw, base.th, base.tile_h);
+    const uint64_t s_auto = bc7 ? bc7_seam_score(raw_span, base.tw, base.th, auto_h)
+                                : bc1_seam_score(raw_span, base.tw, base.th, auto_h);
     unsigned chosen = base.tile_h;
     if (s_auto != UINT64_MAX && (s_host == UINT64_MAX || s_auto * 100 < s_host * 98)) chosen = auto_h;
     tex.decode_tile_h = (int)chosen;
     static std::atomic<int> told{0};
     if (told.fetch_add(1) < 64)
-        logf("vk: BC1 layout #%u %ux%u: tileH %u%s (seam %llu vs %llu)", tex.id, tex.d.width, tex.d.height,
-             chosen, chosen != base.tile_h ? " (automatic, from tileH 2)" : " (host rule)",
+        logf("vk: BC layout #%u %ux%u %s: tileH %u%s (seam %llu vs %llu)", tex.id, tex.d.width, tex.d.height,
+             bc7 ? "BC7" : "BC1", chosen, chosen != base.tile_h ? " (automatic, from tileH 2)" : " (host rule)",
              (unsigned long long)(chosen == base.tile_h ? s_host : s_auto),
              (unsigned long long)(chosen == base.tile_h ? s_auto : s_host));
 }
@@ -6398,6 +6446,28 @@ bool readback_submit_wait() {
     rb_pending = r == VK_TIMEOUT, rb_lost = r != VK_SUCCESS && r != VK_TIMEOUT;
     return r == VK_SUCCESS;
 }
+/// A half float (IEEE binary16) as a float (for the tiny write-back log: NVN 0x5 = R16F, 2 bytes a texel)
+static float fp16_to_f32(uint16_t h) {
+    const uint32_t s = (uint32_t)(h & 0x8000u) << 16;
+    const uint32_t e = (h >> 10) & 0x1fu, m = h & 0x3ffu;
+    uint32_t bits;
+    if (e == 0) {
+        if (!m) {
+            bits = s;
+        } else {
+            uint32_t k = 0, mm = m;
+            while (!(mm & 0x400u)) mm <<= 1, k++;
+            bits = s | ((113u - k) << 23) | ((mm & 0x3ffu) << 13);
+        }
+    } else if (e == 31) {
+        bits = s | 0x7f800000u | (m << 13);
+    } else {
+        bits = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
 /// A texture's write-back: its image's levels and layers read back, swizzled as the storage lays them out, and written into
 /// its memory within [clip_lo, clip_hi). The GPU half (flush_record) goes into rb_cmd, the CPU half (flush_finish) runs once
 /// the read-back completed: flush_textures does a batch of them with one submission and one wait. Each wait drains the
@@ -6414,6 +6484,7 @@ struct Flush {
     bool ok = false;
     bool busy = false;             // (not written back: a read-back is still on the GPU (rb_pending), to be tried again later)
     bool only_untouched = false;   // (drawn_writeback.h: only into memory still all zero, or holding its own last write-back)
+    bool whole = false;            // (RX_VK_TINY_RT_WB: the GPU's texels are the texture's content: no CPU-written runs kept)
     bool touched = false;          // (and it was neither, or a guest thread wrote it during the write: the CPU's, nothing written)
     uint64_t written_hash = 0;     // (and when written: the hash of its memory as the write left it)
 };
@@ -6495,10 +6566,23 @@ bool flush_finish(Flush& f, bool gpu_ok) {
         static const bool log_tiny = env_on("RX_VK_LOG_TINY_FLUSH");
         static int logged;
         if (log_tiny && logged++ < 400) {
-            const float* f = (const float*)map;
-            const uint32_t* u = (const uint32_t*)map;
-            logf("vk: tiny write-back #%u %#llx NVN %#x: %g %g %g %g (%08x %08x %08x %08x)", t.id, (unsigned long long)t.gpu,
-                 t.nvn_format, f[0], f[1], f[2], f[3], u[0], u[1], u[2], u[3]);
+            // (round98) The texel's bytes the copy made, not the 16-byte padded staging buffer: a 1x1 R16F (NVN 0x5 ->
+            // VK_FORMAT_R16_SFLOAT 76, bpb 2) copies 2 bytes, and the other 14 are stale host memory of the recycled
+            // buffer. Read as four floats they printed 1.0017 (stale 0x3f80 over the half) and later 2.15e30 (a recycled
+            // buffer's old contents), which was a misread width in this log line only: flush_finish writes t.bpb bytes
+            const uint8_t* raw = (const uint8_t*)map;
+            const uint32_t nb = t.bpb > 0 ? (uint32_t)std::min<uint64_t>((uint64_t)t.bpb, total) : 4u;
+            unsigned long long hx = 0;
+            for (uint32_t k = 0; k < nb && k < 8; k++) hx |= (unsigned long long)raw[k] << (8 * k);
+            if (nb == 2)
+                logf("vk: tiny write-back #%u %#llx NVN %#x: half %g (%04llx)", t.id, (unsigned long long)t.gpu, t.nvn_format,
+                     (double)fp16_to_f32((uint16_t)hx), hx);
+            else if (nb == 4)
+                logf("vk: tiny write-back #%u %#llx NVN %#x: texel %08llx (bpb 4 %ux%u)", t.id, (unsigned long long)t.gpu,
+                     t.nvn_format, hx, t.width, t.height);
+            else
+                logf("vk: tiny write-back #%u %#llx NVN %#x: texel %llx (bpb %d %ux%u)", t.id, (unsigned long long)t.gpu,
+                     t.nvn_format, hx, t.bpb, t.width, t.height);
         }
     }
     // (longshot) pages the CPU wrote after the GPU last wrote the texture keep the CPU's bytes: on the console the GPU's
@@ -6506,7 +6590,7 @@ bool flush_finish(Flush& f, bool gpu_ok) {
     // for scene data and then invalidates a range of it: this wrote the whole texture back over that data, and its
     // SceneLowPriority thread read texels as pointers (an access violation at 0xffffffffffffffff)
     std::vector<std::pair<uint64_t, uint64_t>> cpu_runs;   // (offsets from t.gpu)
-    if (ok && t.gpu < (1ull << 40)) memory_written_runs(t.gpu, t.guest_size, t.gpu_gen, cpu_runs);
+    if (ok && !f.whole && t.gpu < (1ull << 40)) memory_written_runs(t.gpu, t.guest_size, t.gpu_gen, cpu_runs);
     uint64_t kept_cpu = 0;
     // (and only into the pages being remapped: those are what the texture's content would be lost from. The rest of it stays where
     // the game may have put other things since. The watch above does not catch all of those: the game's SceneLowPriority crash, walking
@@ -6797,6 +6881,110 @@ void drawn_writeback_frame() {
 }
 } // namespace
 
+// ---- (longshot, RX_VK_TINY_RT_WB) 1x1 render targets the game's CPU reads from their storage (tiny_rt_writeback.h) ----
+// XC3's ping-pong 1x1 R16F auto-exposure luminance targets are read from the texture's guest storage straight on the
+// CPU, without nvnTextureReadTexels / nvnTextureInvalidateTexels: the invalidate path's texture_flush_to_guest never
+// runs for them, and drawn_writeback's rule leaves frame render targets out. Each recording's end copies the targets
+// written in it into a staging buffer; once the submission's value completes on the recordings' timeline their texels
+// are written into the texture's memory (flush_finish, the same write-back texture_flush_to_guest uses).
+namespace {
+struct TinyNote {
+    Texture* t;
+    uint32_t id;
+};
+struct TinyPending {
+    Flush f;
+    uint64_t value = 0;   // (the recording its copy is in: applied once the timeline completes it)
+    uint32_t id = 0;
+    uint64_t gpu = 0, guest_size = 0;
+};
+std::mutex tiny_mu;
+std::vector<TinyNote> tiny_noted;      // (tiny_mu: noted in the recording being made)
+std::deque<TinyPending> tiny_pending;  // (tiny_mu: copies recorded, by their submissions' values)
+std::atomic<int> tiny_pending_n{0};
+bool tiny_wanted(const Texture& t) {
+    return tiny_rt_writeback::wanted(tiny_rt_writeback_on(), t.width, t.height, t.depth, t.layers, t.levels, (uint32_t)t.samples,
+                                     t.aspect == VK_IMAGE_ASPECT_COLOR_BIT, t.astc || t.bc || t.sparse || t.skip || !t.image,
+                                     t.type == VK_IMAGE_TYPE_3D, t.bpb, t.skip, t.gpu, t.guest_size) &&
+           flushable(t);
+}
+} // namespace
+bool tiny_rt_writeback_on() {
+    static const bool on = env_on("RX_VK_TINY_RT_WB");
+    return on;
+}
+void tiny_rt_writeback_note(Texture* t) {
+    if (!tiny_rt_writeback_on() || !t || t->width != 1 || t->height != 1 || !tiny_wanted(*t)) return;
+    std::lock_guard lk(tiny_mu);
+    for (const TinyNote& n : tiny_noted)
+        if (n.t == t && n.id == t->id) return;
+    tiny_noted.push_back({t, t->id});
+}
+bool tiny_rt_writeback_pending() { return tiny_pending_n.load(std::memory_order_relaxed) != 0; }
+void tiny_rt_writeback_record(VkCommandBuffer cmd) {
+    if (!tiny_rt_writeback_on()) return;
+    std::vector<TinyNote> notes;
+    {
+        std::lock_guard lk(tiny_mu);
+        notes.swap(tiny_noted);
+    }
+    if (notes.empty()) return;
+    std::vector<TinyPending> made;
+    bool barrier = false;
+    for (const TinyNote& n : notes) {
+        Texture* t = n.t;
+        if (!t || !drawn_alive(t->gpu, t) || t->id != n.id || !t->gpu_written || !tiny_wanted(*t)) continue;
+        if (!barrier) full_barrier(cmd, "barrier (tiny rt write-back)"), barrier = true;
+        TinyPending p;
+        p.f = Flush{t, t->gpu, t->gpu + t->guest_size};
+        p.f.only_untouched = false;
+        p.f.whole = true;   // (the copy was made from the GPU's texels: the previous write-back's bytes must not keep them out)
+        if (!flush_record(p.f, cmd)) continue;
+        p.value = rec_value, p.id = t->id, p.gpu = t->gpu, p.guest_size = t->guest_size;
+        made.push_back(std::move(p));
+    }
+    if (made.empty()) return;
+    VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    b.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    b.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    b.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    d.memoryBarrierCount = 1, d.pMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cmd, &d);
+    const int k = (int)made.size();
+    {
+        std::lock_guard lk(tiny_mu);
+        for (TinyPending& p : made) tiny_pending.push_back(std::move(p));
+    }
+    tiny_pending_n.fetch_add(k, std::memory_order_relaxed);
+}
+void tiny_rt_writeback_drain(uint64_t completed_value) {
+    if (!tiny_pending_n.load(std::memory_order_relaxed)) return;
+    std::vector<TinyPending> due;
+    {
+        std::lock_guard lk(tiny_mu);
+        for (auto it = tiny_pending.begin(); it != tiny_pending.end();) {
+            if (tiny_rt_writeback::due(it->value, completed_value)) {
+                due.push_back(std::move(*it));
+                it = tiny_pending.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (due.empty()) return;
+    tiny_pending_n.fetch_sub((int)due.size(), std::memory_order_relaxed);
+    for (TinyPending& p : due) {
+        Texture* t = p.f.t;
+        if (t && drawn_alive(p.gpu, t) && t->id == p.id && t->gpu == p.gpu) {
+            flush_finish(p.f, true);
+        } else {
+            if (p.f.buf) destroy_buffer(p.f.buf, p.f.alloc);
+        }
+    }
+}
+
 void texture_describe_written(uint64_t lo, uint64_t size, std::string& out) {
     const uint64_t hi = lo + size;
     int n = 0;
@@ -6910,6 +7098,7 @@ void texture_written(Texture* tex, const char* why) {
     tex->gpu_gen = memory_generation();
     tex->released = false;
     tex->uploaded = true;
+    tiny_rt_writeback_note(tex);   // (RX_VK_TINY_RT_WB: a 1x1 colour target the game's CPU reads from its storage)
 }
 
 

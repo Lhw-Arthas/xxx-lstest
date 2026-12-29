@@ -43,6 +43,7 @@
 #include "mirror_budget.h"   // (mirror_budget's rule, by the card)
 #include "mirror_trim.h"
 #include "wb_learn.h"
+#include "gfx_kept.h"   // (RX_VK_GFX_STORAGE_WB=0: GPU-written storage ranges kept in the mirror over CPU page syncs)
 #include "wb_cpu_words_fast.h"
 #include "mem_check.h"   // (RX_VK_MEM_CHECK: the memory sync's rules, counted)
 #include "late_replay.h"   // (a capture's late pages, completed at its take)
@@ -1072,6 +1073,9 @@ mem_check::Check& mem_checker() {
     static mem_check::Check check([](const char* line) { logf("%s", line); });
     return check;
 }
+bool mem_check_live_writer(uint64_t page, uint8_t* writer, uint64_t* key, uint64_t* value) {
+    return mem_check_on() && mem_checker().page_writer(page, writer, key, value);
+}
 bool mem_check_recording_open();   // (below, beside mirror_upload: a submission is being recorded)
 // (a capture and its take are paired by their place in a queue alone. The check gives each capture a number: the
 // submitting thread's last one is kept here, the submission's job carries it to the replay's thread, and the replay
@@ -1260,6 +1264,104 @@ void memory_protect_gpu(uint64_t guest, uint64_t size) {
     std::lock_guard lk(prot_mu);
     for (uint64_t p = p0; p <= p1; p++) prot_pages[(uint32_t)p] = gen_now;
     if (prot_pages.size() > 4000000) prot_pages.clear();
+}
+
+// (longshot, RX_VK_GFX_STORAGE_WB=0) The ranges a graphics program writes through a storage binding that is left in its
+// pool's mirror without write-back (gfx_storage_wb.h, gpu_buffer_bind's no_writeback branch), as gfx_kept.h's table.
+// The pool's page is stamped for the GPU write and the CPU also writes other bytes of that page (XC3's report slots at
+// +0x600.. beside 492a799e's 64 B exposure output at +0x400/+0x500): mirror_sync leaves the GPU's range out of its CPU
+// page copy while the GPU's bytes are the newest there, so later shaders reading it (9673250a / 135372d3's c4 exposure
+// range) see the GPU's output instead of the CPU page's stale zeros.
+// (round88 diagnostics) the VB arena pages of the #13 effect's 01b7/ad2ad1e5 draws (0x740c200000..0x740c700000): their
+// kept ranges and sync decisions, to tell whether GPU storage writes into them are lost when the CPU also writes the page.
+static bool gfx_kept_vb_watch(uint64_t lo, uint64_t hi) { return hi > 0x740c200000ull && lo < 0x740c700000ull; }
+std::mutex gfx_kept_mu;
+gfx_kept::Table gfx_kept_table;
+uint64_t gfx_kept_notes = 0;
+void gfx_kept_note(uint64_t lo, uint64_t hi, uint64_t value) {
+    std::lock_guard lk(gfx_kept_mu);
+    gfx_kept::note(gfx_kept_table, lo, hi, value);
+    if (++gfx_kept_notes % 256 == 0) gfx_kept::prune(gfx_kept_table, mem_rec_value);
+    {   // (round75 diagnostics: the exposure page's kept ranges and when they are noted, the first 40 and every 200th)
+        static uint64_t seen;
+        if ((lo & ~0xfffull) == 0x7206940000ull && (seen++ < 40 || seen % 200 == 0)) {
+            logf("vk: gfx kept note #%llu %#llx+%#llx value %llu (recording %llu)", (unsigned long long)seen,
+                 (unsigned long long)lo, (unsigned long long)(hi - lo), (unsigned long long)value,
+                 (unsigned long long)mem_rec_value);
+        }
+    }
+    {   // (round88 diagnostics: a no-writeback storage write into the #13 VB arenas)
+        static uint64_t seen;
+        if (gfx_kept_vb_watch(lo, hi) && (seen++ < 200 || seen % 100 == 0)) {
+            logf("vk: gfx kept vb note #%llu %#llx+%#llx value %llu (recording %llu)", (unsigned long long)seen,
+                 (unsigned long long)lo, (unsigned long long)(hi - lo), (unsigned long long)value,
+                 (unsigned long long)mem_rec_value);
+        }
+    }
+}
+void gfx_kept_pieces(uint64_t page, uint64_t ga, uint64_t gb, bool from_capture, uint64_t cap_value,
+                     std::vector<std::pair<uint64_t, uint64_t>>& out, const uint8_t* src = nullptr) {
+    std::lock_guard lk(gfx_kept_mu);
+    gfx_kept::copy_pieces(gfx_kept_table, page << kPageShift, ga, gb, from_capture, cap_value, mem_rec_value, out, src);
+    {   // (round75 diagnostics: the exposure page's sync decision, the first 40 and every 100th)
+        static uint64_t seen;
+        const uint64_t pg = page << kPageShift;
+        if ((pg & ~0xfffull) == 0x7206940000ull && (seen++ < 40 || seen % 100 == 0)) {
+            char rng[400];
+            int k = 0;
+            const auto it = gfx_kept_table.pages.find((uint32_t)page);
+            if (it != gfx_kept_table.pages.end()) {
+                for (const gfx_kept::Range& r : it->second) {
+                    if (k + 96 >= (int)sizeof rng) break;
+                    const uint32_t off = (uint32_t)(r.lo - pg);
+                    const size_t len = (size_t)(r.hi - r.lo);
+                    const bool eq = src && r.last_len == len && r.last_hash == gfx_kept::hash_bytes(src + off, len);
+                    k += snprintf(rng + k, sizeof rng - (size_t)k, " [%#x..%#x v%llu last%u e%d h%08x]", off, (uint32_t)(r.hi - pg),
+                                  (unsigned long long)r.value, r.last_len, (int)eq, (unsigned)(r.last_hash & 0xffffffffu));
+                }
+            }
+            char pcs[200];
+            int j = 0;
+            for (size_t i = 0; i < out.size() && i < 4 && j + 40 < (int)sizeof pcs; i++)
+                j += snprintf(pcs + j, sizeof pcs - (size_t)j, " %#llx..%#llx", (unsigned long long)(out[i].first - pg),
+                              (unsigned long long)(out[i].second - pg));
+            if (out.size() > 4) j += snprintf(pcs + j, sizeof pcs - (size_t)j, " +%zu", out.size() - 4);
+            const auto w = [src](uint32_t off) {
+                return src ? (uint32_t)src[off] | (uint32_t)src[off + 1] << 8 | (uint32_t)src[off + 2] << 16 | (uint32_t)src[off + 3] << 24 : 0;
+            };
+            logf("vk: gfx kept sync #%llu f%016llx from_capture %d cap %llu cur %llu src400 %08x src500 %08x ranges:%s pieces:%s",
+                 (unsigned long long)seen, (unsigned long long)pg, (int)from_capture, (unsigned long long)cap_value,
+                 (unsigned long long)mem_rec_value, w(0x400), w(0x500), k ? rng : " none", out.empty() ? " none" : pcs);
+        }
+        // (round88 diagnostics: a #13 VB arena page whose kept ranges change the sync's pieces)
+        if (gfx_kept_vb_watch(pg, pg + 4096)) {
+            const auto it = gfx_kept_table.pages.find((uint32_t)page);
+            if (it != gfx_kept_table.pages.end()) {
+                static uint64_t vb_seen;
+                if (vb_seen++ < 400 || vb_seen % 100 == 0) {
+                    char rng[400];
+                    int k = 0;
+                    for (const gfx_kept::Range& r : it->second) {
+                        if (k + 96 >= (int)sizeof rng) break;
+                        const uint32_t off = (uint32_t)(r.lo - pg);
+                        const size_t len = (size_t)(r.hi - r.lo);
+                        const bool eq = src && r.last_len == len && r.last_hash == gfx_kept::hash_bytes(src + off, len);
+                        k += snprintf(rng + k, sizeof rng - (size_t)k, " [%#x..%#x v%llu last%u e%d h%08x]", off, (uint32_t)(r.hi - pg),
+                                      (unsigned long long)r.value, r.last_len, (int)eq, (unsigned)(r.last_hash & 0xffffffffu));
+                    }
+                    char pcs[200];
+                    int j = 0;
+                    for (size_t i = 0; i < out.size() && i < 4 && j + 40 < (int)sizeof pcs; i++)
+                        j += snprintf(pcs + j, sizeof pcs - (size_t)j, " %#llx..%#llx", (unsigned long long)(out[i].first - pg),
+                                      (unsigned long long)(out[i].second - pg));
+                    if (out.size() > 4) j += snprintf(pcs + j, sizeof pcs - (size_t)j, " +%zu", out.size() - 4);
+                    logf("vk: gfx kept vb sync #%llu f%016llx from_capture %d cap %llu cur %llu ranges:%s pieces:%s",
+                         (unsigned long long)vb_seen, (unsigned long long)pg, (int)from_capture, (unsigned long long)cap_value,
+                         (unsigned long long)mem_rec_value, k ? rng : " none", out.empty() ? " none" : pcs);
+                }
+            }
+        }
+    }
 }
 
 void memory_stamp(uint64_t guest, uint64_t size) {
@@ -2210,6 +2312,44 @@ bool memory_read_as_submitted(uint64_t gpu, void* dst, uint64_t n) {
     if (!from && live) std::memcpy(dst, live, n);
     submitted_read_counted(1, from);
     return true;
+}
+// (round72, diagnostics) whether a capture currently holds the page: the same test the replay's reads and the mirror
+// sync make, so a diagnostic can tell which of the two byte sources a read of this page will use.
+bool memory_page_captured(uint64_t guest) {
+    if (!capture_on() || !captures_seen.load(std::memory_order_relaxed)) return false;
+    const uint64_t limit = std::min<uint64_t>(host->guest_size(), kPages << kPageShift);
+    if (!guest || guest >= limit) return false;
+    const uint64_t page = guest >> kPageShift;
+    std::lock_guard lk(pools_mu);
+    const CapEntry e = cap_entry(page);
+    if (!e.gen || e.gen != page_gen(page)) return false;
+    const auto b = cap_bufs.find(e.gen);
+    return b != cap_bufs.end() && b->second.map;
+}
+// (round72, diagnostics) the ranges of the #13 programs' vertex buffers seen at their draws: the mirror sync logs the
+// pages it copies for them, and whether each came from a capture or from guest memory as it is now (RX_VK_LOG_LIVE)
+namespace {
+std::mutex vb_note_mu;
+struct VbNote { uint64_t lo, hi, prog; };
+VbNote vb_notes[16];
+int vb_note_next;
+std::atomic<bool> vb_note_any{false};
+}  // namespace
+void memory_note_vb_range(uint64_t guest, uint64_t n, uint64_t prog) {
+    if (!guest || !n || guest + n < guest) return;
+    std::lock_guard lk(vb_note_mu);
+    vb_notes[vb_note_next++ & 15] = {guest, guest + n, prog};
+    vb_note_any.store(true, std::memory_order_relaxed);
+}
+static bool vb_note_overlap(uint64_t lo, uint64_t hi, uint64_t* prog) {   // (the mirror sync, below)
+    if (!vb_note_any.load(std::memory_order_relaxed)) return false;
+    std::lock_guard lk(vb_note_mu);
+    for (const VbNote& v : vb_notes)
+        if (v.lo < hi && v.hi > lo) {
+            *prog = v.prog;
+            return true;
+        }
+    return false;
 }
 /// Several replay reads at once (a draw's uniform ranges, uniform_range): each as memory_read_as_submitted, with pools_mu
 /// taken once for all of them that need the captures, not once for each. The lock and its release were two thirds of a
@@ -5638,9 +5778,21 @@ void mirror_sync(Pool& p) {
     mirror_synced.push_back(&p);
     std::vector<VkBufferCopy> runs;   // (from guest memory)
     std::map<VkBuffer, std::vector<VkBufferCopy>> cap_runs;   // (from the captures' copies)
+    std::vector<std::pair<uint64_t, uint64_t>> kept_pieces;   // (the parts of a page a sync copies: gfx_kept.h)
     uint64_t run_lo = 0, run_hi = 0;
     const uint64_t end_page = (p.hi + 4095) >> kPageShift;
     const bool note_writes = memory_wb_followed(p.lo, p.hi);   // (wb_learn.h: once a pool, not a page)
+    const bool vb_pool = p.lo >= 0x7400000000ull && p.lo < 0x7410000000ull;
+    auto vb_log = [&](uint64_t guest, uint64_t prog, const char* how, uint64_t egen, bool kept, uint64_t pg) {
+        static const bool log_vb = env_on("RX_VK_LOG_LIVE");
+        static int n;
+        if (!log_vb || !vb_pool || n >= 4000) return;
+        n++;
+        logf("vk: %s page %#llx prog %016llx: gen %llu, entry gen %llu (buffer %s), current capture %llu, pool synced at %llu, gen now %llu",
+             how, (unsigned long long)guest, (unsigned long long)prog, (unsigned long long)pg, (unsigned long long)egen,
+             egen ? (kept ? "kept" : "gone") : "-", (unsigned long long)cur_cap_gen, (unsigned long long)p.synced_gen,
+             (unsigned long long)gen_now);
+    };
     for (uint64_t page = p.lo >> kPageShift; page < end_page;) {
         if (region_gen[page / kRegionPages] <= p.synced_gen) {   // (a clean 2 MB region, or its rest when the pool starts in it)
             page = std::min(end_page, (page / kRegionPages + 1) * kRegionPages);
@@ -5654,7 +5806,9 @@ void mirror_sync(Pool& p) {
             const bool live = !(e0.gen && e0.gen == pg && cap_bufs.count(e0.gen));
             st_sync_gpu_live += live;
             static int logged;
-            if (logged++ < 40)
+            const bool vb_watch = page >= (0x740c000000ull >> kPageShift) && page < (0x740c800000ull >> kPageShift);
+            static int vb_logged;
+            if (logged++ < 300 || (vb_watch && vb_logged++ < 400))
                 logf("vk: a mirror sync copies the CPU's version of page %#llx over the GPU's (pool %#llx, %s, page gen %llu, "
                      "pool synced at %llu, gen now %llu)", (unsigned long long)(page << kPageShift), (unsigned long long)p.lo,
                      live ? "live" : "from a capture", (unsigned long long)pg, (unsigned long long)p.synced_gen,
@@ -5674,12 +5828,21 @@ void mirror_sync(Pool& p) {
                 auto b = cap_bufs.find(e.gen);
                 if (b != cap_bufs.end()) {
                     const uint64_t ga = std::max(page << kPageShift, p.lo), gb = std::min((page + 1) << kPageShift, p.hi);
-                    append_capture_copy(cap_runs[b->second.buffer],
-                        {(uint64_t)e.slot * 4096 + (ga - (page << kPageShift)), ga - p.lo, gb - ga});
+                    gfx_kept_pieces(page, ga, gb, true, b->second.value, kept_pieces, (const uint8_t*)b->second.map + (uint64_t)e.slot * 4096);
+                    for (const auto& pc : kept_pieces)
+                        append_capture_copy(cap_runs[b->second.buffer],
+                            {(uint64_t)e.slot * 4096 + (pc.first - (page << kPageShift)), pc.first - p.lo, pc.second - pc.first});
                     b->second.last_use = std::max(b->second.last_use, cur_cap_value);
                     (e.gen == cur_cap_gen ? st_sync_cap_pages : st_sync_old_pages)++;
                     if (mem_check_on())   // (RX_VK_MEM_CHECK: over a newer GPU write?)
                         mem_check_sync(p, page, true, (const uint8_t*)b->second.map + (uint64_t)e.slot * 4096, pg);
+                    {
+                        uint64_t vbprog = 0;
+                        if (vb_pool && vb_note_overlap(page << kPageShift, (page + 1) << kPageShift, &vbprog))
+                            vb_log(page << kPageShift, vbprog,
+                                   e.gen == cur_cap_gen ? "vb page from the current capture" : "vb page from an old capture",
+                                   e.gen, true, pg);
+                    }
                     page++;
                     continue;
                 }
@@ -5688,6 +5851,14 @@ void mirror_sync(Pool& p) {
         if (dirty) {
             st_sync_live_pages++;   // (dirty, not in this submit's capture: guest memory as it is now)
             live_by_pool[p.lo]++;
+            {
+                uint64_t vbprog = 0;
+                if (vb_pool && vb_note_overlap(page << kPageShift, (page + 1) << kPageShift, &vbprog)) {
+                    const CapEntry e = cap_entry(page);
+                    vb_log(page << kPageShift, vbprog, "vb page LIVE from guest memory", e.gen, e.gen && cap_bufs.count(e.gen) != 0,
+                           pg);
+                }
+            }
             if (mem_check_on()) {   // (RX_VK_MEM_CHECK: a live read, by why no capture had the page)
                 const CapEntry e = cap_entry(page);
                 mem_check_sync(p, page, false, (const uint8_t*)host->guest_base() + (page << kPageShift), pg);
@@ -5704,12 +5875,35 @@ void mirror_sync(Pool& p) {
                          e.gen ? (cap_bufs.count(e.gen) ? "kept" : "gone") : "-", (unsigned long long)cur_cap_gen,
                          (unsigned long long)p.synced_gen, (unsigned long long)gen_now);
                 }
+                if (log_live) {   // (and up to 150 live pages the GPU wrote before, with what wrote them)
+                    static int logged_gpu;
+                    uint8_t gw = 0;
+                    uint64_t gk = 0, gv = 0;
+                    if (logged_gpu < 150 && mem_check_live_writer(page, &gw, &gk, &gv)) {
+                        logged_gpu++;
+                        const CapEntry e = cap_entry(page);
+                        logf("vk: live page the GPU wrote %#llx: gen %llu, entry gen %llu (buffer %s), current capture %llu, pool synced "
+                             "at %llu, gen now %llu; GPU wrote it by %s (%016llx) in submission %llu",
+                             (unsigned long long)(page << kPageShift), (unsigned long long)pg, (unsigned long long)e.gen,
+                             e.gen ? (cap_bufs.count(e.gen) ? "kept" : "gone") : "-", (unsigned long long)cur_cap_gen,
+                             (unsigned long long)p.synced_gen, (unsigned long long)gen_now, mem_check::writer_name(gw),
+                             (unsigned long long)gk, (unsigned long long)gv);
+                    }
+                }
             }
-            const uint64_t a = std::max(page << kPageShift, p.lo) - p.lo, b = std::min((page + 1) << kPageShift, p.hi) - p.lo;
-            if (run_hi == a && run_hi) run_hi = b;
-            else {
-                if (run_hi) runs.push_back({run_lo, run_lo, run_hi - run_lo});
-                run_lo = a, run_hi = b;
+            const uint64_t ga = std::max(page << kPageShift, p.lo), gb = std::min((page + 1) << kPageShift, p.hi);
+            gfx_kept_pieces(page, ga, gb, false, 0, kept_pieces);
+            if (kept_pieces.size() == 1 && kept_pieces[0].first == ga && kept_pieces[0].second == gb) {
+                const uint64_t a = ga - p.lo, b = gb - p.lo;
+                if (run_hi == a && run_hi) run_hi = b;
+                else {
+                    if (run_hi) runs.push_back({run_lo, run_lo, run_hi - run_lo});
+                    run_lo = a, run_hi = b;
+                }
+            } else {   // (the page has a GPU-written range kept over this CPU sync: copy its other parts only)
+                if (run_hi) runs.push_back({run_lo, run_lo, run_hi - run_lo}), run_hi = 0;
+                for (const auto& pc : kept_pieces)
+                    append_capture_copy(runs, {pc.first - p.lo, pc.first - p.lo, pc.second - pc.first});
             }
         }
         page++;
@@ -5756,6 +5950,7 @@ void mirror_sync(Pool& p) {
 std::mutex wb_learn_mu;
 wb_learn::Table wb_table;
 int64_t st_wb_left, st_wb_left_bytes, st_wb_stale;
+int64_t st_gfx_wb_left, st_gfx_wb_left_bytes;
 uint64_t wb_cap() {
     static const uint64_t v = [] {
         // (hookshot) Default to 1024 KB cap to prevent ~68 MB/frame of unread culling write-backs over PCIe
@@ -6419,7 +6614,7 @@ void note_direct_write(Pool& p, uint64_t off, uint64_t size) {   // (pools_mu he
         wb_pages_note(p.lo + off, p.lo + std::min(off + size, p.hi - p.lo), mem_rec_value, 0);
 }
 
-BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
+BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written, bool no_writeback) {
     if (written) texture_gpu_wrote(gpu, size);
     // (below 1 TB a GPU address is the guest address itself, and a pool holds the whole range or nothing: the host's
     // two translations are for the virtual pools above)
@@ -6561,11 +6756,17 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
         // back a frame). Learned, not a plain size cap: the CPU does read
         // some large ones (wb_learn.h)
         const uint64_t wlo = p->lo + off, whi = p->lo + std::min(off + size, p->hi - p->lo);
-        static thread_local std::vector<std::pair<uint64_t, uint64_t>> keep;
-        if (!wb_leave_out(wlo, whi, keep)) writebacks.push_back({p, off, whi - p->lo});
-        else {
-            for (const auto& [klo, khi] : keep) writebacks.push_back({p, klo - p->lo, khi - p->lo});
-            if (wb_skips_log()) wb_skip_note(wlo, whi);
+        if (no_writeback) {   // (longshot: a graphics program's storage write, gfx_storage_wb.h / RX_VK_GFX_STORAGE_WB=0)
+            st_gfx_wb_left++;
+            st_gfx_wb_left_bytes += (int64_t)(whi - wlo);
+            gfx_kept_note(wlo, whi, mem_rec_value);   // (kept in the mirror over the page's CPU syncs: gfx_kept.h)
+        } else {
+            static thread_local std::vector<std::pair<uint64_t, uint64_t>> keep;
+            if (!wb_leave_out(wlo, whi, keep)) writebacks.push_back({p, off, whi - p->lo});
+            else {
+                for (const auto& [klo, khi] : keep) writebacks.push_back({p, klo - p->lo, khi - p->lo});
+                if (wb_skips_log()) wb_skip_note(wlo, whi);
+            }
         }
     }
     if (!written) maybe_populate_read_span(*p, gpu, off, size, p->mirror, true);
@@ -8514,6 +8715,9 @@ VkDeviceAddress wbd_observe_begin(WbdTable& t, uint64_t count) {
 }
 
 void memory_end_submission(VkCommandBuffer cmd, uint64_t part) {
+    // (longshot, RX_VK_TINY_RT_WB) a 1x1 colour target written in this recording: its texel copied to a staging buffer
+    // here, for the CPU's direct read of the texture's storage once this submission has completed (vk_texture.cpp)
+    tiny_rt_writeback_record(cmd);
     std::lock_guard lk(pools_mu);
     span_memo_flush(true);
     late_fix_shadows_freed();
@@ -8524,6 +8728,11 @@ void memory_end_submission(VkCommandBuffer cmd, uint64_t part) {
         if (++n % 600 == 0) {
             wb_learn_report();
             if (wb_skips_log()) wb_skips_report();
+            if (st_gfx_wb_left || st_gfx_wb_left_bytes) {
+                logf("vk: graphics storage write-backs left out (RX_VK_GFX_STORAGE_WB, 600 submits): %lld, %.1f MB",
+                     (long long)st_gfx_wb_left, (double)st_gfx_wb_left_bytes / 1048576.0);
+                st_gfx_wb_left = 0, st_gfx_wb_left_bytes = 0;
+            }
             static int64_t l_old;
             logf("vk: mirror syncs (600 submits): %lld dirty pages from their submits' captures, %lld from earlier ones', "
                  "%lld from guest memory as it was at the replay; %zu captures kept; %lld pages the GPU wrote copied over "

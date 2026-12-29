@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "vk_api.h"
+#include "texture_decode_bc7.h"
 #include "texdecode/texdecode.h"
 
 namespace {
@@ -234,6 +235,10 @@ void bc7_block(const uint8_t* b, uint8_t out[64]) {
 }
 
 }  // namespace
+
+namespace mkwvk {
+void bc7_block_rgba(const uint8_t block[16], uint8_t out[64]) { bc7_block(block, out); }
+}   // namespace mkwvk
 
 extern "C"
 #ifdef _WIN32

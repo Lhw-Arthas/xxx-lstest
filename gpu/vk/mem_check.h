@@ -46,6 +46,7 @@
 // taken last and never held over a call out: any thread may call in. Pure: no Vulkan, no renderer headers.
 // Tests: tests/test_mem_check.py drives it with made-up events, one sequence per rule.
 #pragma once
+#include <algorithm>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -321,6 +322,10 @@ public:
                 std::memcpy(&had, mirror + first, 4), std::memcpy(&got, cur + first, 4);
                 if (c.gpu_stamp) certain_[k]++;
                 if (!k && c.path == kPathByPart) by_part_replaced_++;
+                if (!k) {   // (diagnostic: who writes the pages whose words a sync over a capture replaces, by 600 submits)
+                    RepSum& r = rep_[c.writer_key];
+                    r.n++, r.writer = c.writer, r.words = lost, r.page = page << 12, r.first = (uint32_t)first, r.had = had, r.got = got;
+                }
                 const char* const which = c.gpu_stamp
                     ? "the page was dirty by the GPU's own stamp alone, no CPU write made it so: a loss"
                     : "a loss if the CPU did not write those words, its own write of the same value as before if it did (a counter "
@@ -371,7 +376,10 @@ public:
                           "pool's sync", (unsigned long long)last_gen_, (unsigned long long)gen_now);
             last_gen_ = gen_now;
             if (!submits_) sum_gen_ = gen_now, sum_ns_ = now_ns;
-            if (++submits_ % kSummaryEvery == 0) pending_.push_back(summary_locked(gen_now, now_ns));
+            if (++submits_ % kSummaryEvery == 0) {
+                pending_.push_back(summary_locked(gen_now, now_ns));
+                if (!summary_extra_.empty()) pending_.push_back(summary_extra_);
+            }
         });
     }
 
@@ -432,6 +440,19 @@ public:
         std::lock_guard lk(mu_);
         return unpaired_;
     }
+    /// (diagnostic: the last GPU write noted for a page: Writer, its program key, the submission value; false: none noted)
+    bool page_writer(uint64_t page, uint8_t* writer, uint64_t* key, uint64_t* value) {
+        std::lock_guard lk(mu_);
+        PageRec r;
+        if (const auto it = pages_.find((uint32_t)page); it != pages_.end()) r = it->second;
+        for (const Big& b : big_)
+            if (page >= b.page0 && page <= b.page1 && b.gpu_value > r.gpu_value)
+                r.gpu_value = b.gpu_value, r.writer = b.writer, r.writer_key = b.writer_key;
+        if (writer) *writer = r.writer;
+        if (key) *key = r.writer_key;
+        if (value) *value = r.gpu_value;
+        return r.gpu_value != 0;
+    }
     size_t tracked() {
         std::lock_guard lk(mu_);
         return pages_.size();
@@ -452,6 +473,11 @@ private:
         uint32_t flags = 0;
         uint8_t writer = 0;       // (Writer)
         uint64_t gpu_gen = 0;     // (the generation of the renderer's newest stamp of the page for a GPU write)
+    };
+    struct RepSum {   // (a writer whose pages' words a sync replaced since the last summary)
+        uint64_t n = 0, page = 0;
+        uint32_t words = 0, first = 0, had = 0, got = 0;
+        uint8_t writer = 0;
     };
 
     PageRec& rec(uint32_t page) {
@@ -500,6 +526,22 @@ private:
             (unsigned long long)lives_[kLiveNotCopied], (unsigned long long)gen_now, (unsigned long long)dgen, rate,
             (unsigned long long)pages_.size(), (unsigned long long)last_.size(), (unsigned long long)big_.size(),
             (unsigned long long)table_resets_, (unsigned long long)ranges_skipped_);
+        summary_extra_.clear();
+        if (!rep_.empty()) {   // (diagnostic: the writers whose pages' words syncs replaced since the last summary, the most first)
+            std::vector<std::pair<const RepSum*, uint64_t>> top;
+            for (const auto& kv : rep_) top.push_back({&kv.second, kv.first});
+            std::sort(top.begin(), top.end(), [](const std::pair<const RepSum*, uint64_t>& a,
+                                                 const std::pair<const RepSum*, uint64_t>& b) { return a.first->n > b.first->n; });
+            summary_extra_ = "vk: mem check: replaced words by writer since the last summary:";
+            for (size_t i = 0; i < top.size() && i < 10; i++) {
+                const RepSum& r = *top[i].first;
+                const uint64_t key = top[i].second;
+                summary_extra_ += format(" [%s%016llx x%llu: %u words of page %#llx at +%#x, mirror %08x copy %08x]", key ? writer_name(r.writer) : "no program ",
+                                         (unsigned long long)key, (unsigned long long)r.n, (unsigned)r.words,
+                                         (unsigned long long)r.page, (unsigned)r.first, (unsigned)r.had, (unsigned)r.got);
+            }
+            rep_.clear();
+        }
         sum_gen_ = gen_now, sum_ns_ = now_ns;
         return text;
     }
@@ -554,6 +596,8 @@ private:
     std::mutex mu_;
     LogFn log_;
     std::unordered_map<uint32_t, PageRec> pages_;
+    std::unordered_map<uint64_t, RepSum> rep_;   // (writers of pages whose words a sync replaced since the last summary)
+    std::string summary_extra_;                  // (the line summary_locked made for those writers)
     std::unordered_map<uint32_t, std::vector<uint8_t>> last_;   // (a followed page: the bytes its last sync copied)
     std::vector<std::string> pending_;
     uint64_t counts_[kKinds] = {};

@@ -322,8 +322,9 @@ extern std::atomic<int64_t> memsync_lock_wait_ns;     // (longshot, diagnostics:
 extern std::atomic<int64_t> memsync_part_ns[3];       // (longshot, diagnostics: submit_memory_work's memory_sync, memory_take_capture, memory_collect_written)
 BufferRef gpu_buffer(uint64_t gpu, uint64_t size);   // (empty when no pool holds the range)
 /// A range as a binding of the replay sees it: the pool's VRAM mirror when it has one (vk_memory.cpp), else the
-/// imported pool. written: the GPU may write it (copied back to guest memory at the submission's end).
-BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written);
+/// imported pool. written: the GPU may write it (copied back to guest memory at the submission's end). no_writeback:
+/// a graphics program's storage buffer leaves out that write-back (gfx_storage_wb.h, RX_VK_GFX_STORAGE_WB=0).
+BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written, bool no_writeback = false);
 BufferRef stream_copy(const void* src, uint64_t n);   // vk_draw.cpp: bytes in the recording's stream, as a binding
 /// Authored constants in the recording's stream: never recycled until its recording completes.
 /// Fill mapped, then flush memory through binding.offset + binding.size before GPU use.
@@ -343,6 +344,7 @@ void memory_begin_submission();
 bool probe_on();                                // (longshot: vk_draw.cpp, RX_VK_PROBE)
 void probe_dump_all(const char* why);
 void probe_log(uint64_t frame);
+void probe_note_tag(const char* tag, const char* text);   // (round97: a per-frame line in the flash's probe_<frame>.txt, as the XFB X lines)
 void memory_end_submission(VkCommandBuffer cmd, uint64_t part = 0);   // (part: the recording cmd is, for the pages it writes back)
 /// The game made a memory pool (gpu address, bytes): imported in the background, before it is used
 /// RX_VK_CHECKPOINTS: the draws the GPU reached, logged once the device is lost (vk_draw.cpp)
@@ -424,6 +426,11 @@ VkResult memory_sparse_bind(const VkBindSparseInfo& si, bool idle, uint64_t* sig
 void memory_sparse_done(uint64_t value);   // (vk_memory.cpp: the CPU waits until the binds' timeline reaches it)
 uint64_t memory_capture_view();          // (bumped when a capture is published or any page is stamped)
 uint64_t memory_page_stamp(uint64_t gpu); // (that address's page only)
+/// (round72, diagnostics) whether the kept capture currently holds that address's page (the test the replay's reads
+/// and the mirror sync make): tells a captured read from one of guest memory as it is now
+bool memory_page_captured(uint64_t guest);
+/// (round72, diagnostics) notes a vertex buffer range for the mirror sync's log of the pages it copies for it
+void memory_note_vb_range(uint64_t guest, uint64_t n, uint64_t prog);
 uint64_t gpu_pool_end(uint64_t gpu);   // (longshot) where the memory pool holding that address ends, 0: in none (vk_memory.cpp)
 uint64_t gpu_pool_start(uint64_t gpu); // (EvilOOT) and where it begins
 uint64_t gpu_pool_piece(uint64_t gpu, uint64_t n, bool& in_pool);   // (longshot) how much of a range from gpu one import can hold (vk_memory.cpp)

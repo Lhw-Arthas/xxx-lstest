@@ -2331,6 +2331,24 @@ std::string program_textures(const NvnState& s, const Program& p) {
                 out += sb;
             }
         }
+    // (round53) storage images too: the half-res mask/light passes read one at gl_FragCoord; log its size/format.
+    for (const Stage& st : p.stages)
+        for (const auto& d : st.info.image_descriptors) {
+            const uint32_t h = descriptor_handle(s, st, d);
+            nvn_tex t;
+            nvn_view v;
+            bool has_view = false;
+            char b[200];
+            const bool known = h && texture_of(s.trace_tex_pool, (int)(h & 0xFFFFF), &t, &v, &has_view);
+            if (known)
+                snprintf(b, sizeof b, " img %#x %ux%ux%u fmt %#x target %d lv %u th %u td %u",
+                         h, (unsigned)t.d.width, (unsigned)t.d.height, (unsigned)t.d.depth,
+                         (unsigned)t.d.format, (int)t.d.target, (unsigned)t.d.levels,
+                         (unsigned)t.L.tileH, (unsigned)t.L.tileD);
+            else
+                snprintf(b, sizeof b, " img %#x (not registered)", h);
+            out += b;
+        }
     return out;
 }
 

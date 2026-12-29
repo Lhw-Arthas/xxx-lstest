@@ -8,7 +8,8 @@
 // leaves unwritten components undefined).
 //
 // gs_input_topology: the console geometry shader takes its input primitive from the draw call, so the translator's
-// default Triangle input execution mode and gl_in[] array sizes must match the draw's Vulkan topology.
+// default input execution mode, gl_in[] array sizes and InvocationInfo (SR_INVOCATION_INFO: input vertex count << 16,
+// which shaders use to pick the input vertex they read) must match the draw's Vulkan topology.
 #pragma once
 
 #include <algorithm>
@@ -40,7 +41,7 @@ enum : uint32_t {
     OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23, OpTypeArray = 28, OpTypePointer = 32,
     OpConstant = 43, OpConstantNull = 46, OpFunction = 54, OpFunctionEnd = 56, OpVariable = 59,
     OpStore = 62, OpLoad = 61, OpCopyObject = 83, OpAccessChain = 65, OpInBoundsAccessChain = 66,
-    OpDecorate = 71, OpEmitVertex = 218, OpEmitStreamVertex = 220, OpLabel = 248,
+    OpShiftLeftLogical = 196, OpDecorate = 71, OpEmitVertex = 218, OpEmitStreamVertex = 220, OpLabel = 248,
     DecorationLocation = 30, DecOffset = 35, DecXfbBuffer = 36, DecXfbStride = 37,
     CapTransformFeedback = 53, ExecXfb = 11, StorageOutput = 3,
     ModelGeometry = 3, StorageInput = 1,
@@ -263,9 +264,12 @@ inline bool gs_input_topology(const std::vector<uint32_t>& in, uint32_t vk_topol
     if (in.size() < 5) return false;
 
     uint32_t entry_id = 0, cur_mode = 0, cur_len = 0;
-    size_t exec_at = 0, want_const_at = 0;
-    uint32_t u32_id = 0, s32_id = 0, want_const_id = 0;
+    size_t exec_at = 0;
+    uint32_t u32_id = 0, s32_id = 0;
+    std::map<uint32_t, std::pair<uint32_t, size_t>> want_const_by_type;   // type -> (id, at) of want_len constants
     std::map<uint32_t, uint32_t> const_val;
+    std::map<uint32_t, uint32_t> const_type;
+    std::vector<std::pair<size_t, uint32_t>> const_shifts;   // constant << constant instruction: (at, base constant id)
     std::map<uint32_t, uint32_t> arr_len;
     std::map<uint32_t, size_t> arr_at;
     std::map<uint32_t, uint32_t> ptr_sc, ptr_pointee;
@@ -286,7 +290,12 @@ inline bool gs_input_topology(const std::vector<uint32_t>& in, uint32_t vk_topol
             else if (w[3] == 1) s32_id = w[1];
         } else if (op == OpConstant && len == 4 && ((u32_id && w[1] == u32_id) || (s32_id && w[1] == s32_id))) {
             const_val[w[2]] = w[3];
-            if (w[3] == want_len && !want_const_id) { want_const_id = w[2]; want_const_at = i; }
+            const_type[w[2]] = w[1];
+            if (w[3] == want_len && !want_const_by_type.count(w[1]))
+                want_const_by_type.emplace(w[1], std::make_pair(w[2], i));
+        } else if (op == OpShiftLeftLogical && len == 5 && const_val.count(w[3]) && const_val.count(w[4]) &&
+                   const_val[w[4]] == 16 && const_type[w[3]] == w[1] && const_type[w[4]] == w[1]) {
+            const_shifts.emplace_back(i, w[3]);
         } else if (op == OpTypeArray && len == 4) {
             arr_len[w[1]] = w[3];
             arr_at[w[1]] = i;
@@ -308,6 +317,12 @@ inline bool gs_input_topology(const std::vector<uint32_t>& in, uint32_t vk_topol
         case ExecInputTrianglesAdj: cur_len = 6; break;
         default: return false;
     }
+    // EmitInvocationInfo (emit_spirv_context_get_set.cpp) writes the geometry input vertex count as
+    // vertices << 16 with the translator's default topology; shaders read that count to pick the input
+    // vertex their attribute loads use, so it must follow the draw's topology like the gl_in[] length.
+    std::vector<size_t> inv_at;
+    for (const auto& s : const_shifts)
+        if (const_val[s.second] == cur_len) inv_at.push_back(s.first);
 
     uint32_t bound = in[3];
     std::map<uint32_t, uint32_t> ptr_to_old_arr;
@@ -326,9 +341,18 @@ inline bool gs_input_topology(const std::vector<uint32_t>& in, uint32_t vk_topol
         if (!old_to_new_arr.count(arr_ty)) old_to_new_arr[arr_ty] = bound++;
         if (arr_at[arr_ty] < min_arr_at) min_arr_at = arr_at[arr_ty];
     }
+    size_t first_use = min_arr_at;
+    for (size_t at : inv_at) if (at < first_use) first_use = at;
 
     const uint32_t const_ty = u32_id ? u32_id : s32_id;
-    const bool need_const = !old_to_new_arr.empty() && (!want_const_id || want_const_at > min_arr_at);
+    uint32_t want_const_id = 0;
+    size_t want_const_at = 0;
+    if (auto it = want_const_by_type.find(const_ty); it != want_const_by_type.end()) {
+        want_const_id = it->second.first;
+        want_const_at = it->second.second;
+    }
+    const bool need_const =
+        (!old_to_new_arr.empty() || !inv_at.empty()) && (!want_const_id || want_const_at > first_use);
     if (need_const) {
         if (!const_ty) return false;
         want_const_id = bound++;
@@ -337,9 +361,13 @@ inline bool gs_input_topology(const std::vector<uint32_t>& in, uint32_t vk_topol
     out.clear();
     out.reserve(in.size() + old_to_new_arr.size() * 4 + (need_const ? 4 : 0));
     out.insert(out.end(), in.begin(), in.begin() + 5);
+    size_t inv_i = 0;
     for (size_t i = 5; i < in.size();) {
         const uint32_t len = in[i] >> 16, op = in[i] & 0xffff;
-        if (i == exec_at) {
+        if (inv_i < inv_at.size() && i == inv_at[inv_i]) {
+            out.insert(out.end(), {in[i], in[i + 1], in[i + 2], want_const_id, in[i + 4]});
+            ++inv_i;
+        } else if (i == exec_at) {
             out.insert(out.end(), {(3u << 16) | OpExecutionMode, entry_id, want_mode});
         } else if (op == OpTypePointer && len == 4 && ptr_to_old_arr.count(in[i + 1])) {
             out.insert(out.end(), {in[i], in[i + 1], in[i + 2], old_to_new_arr[ptr_to_old_arr[in[i + 1]]]});

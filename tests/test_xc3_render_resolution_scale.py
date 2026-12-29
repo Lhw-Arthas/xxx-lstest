@@ -84,6 +84,7 @@ static void put_u8(uint64_t a, uint8_t v) { memcpy(guest + a, &v, 1); }
 static uint8_t get_u8(uint64_t a) { uint8_t v = 0; memcpy(&v, guest + a, 1); return v; }
 static void put_u32(uint64_t a, uint32_t v) { memcpy(guest + a, &v, 4); }
 static void put_u64(uint64_t a, uint64_t v) { memcpy(guest + a, &v, 8); }
+static uint32_t get_u32(uint64_t a) { uint32_t v = 0; memcpy(&v, guest + a, 4); return v; }
 static void put_f32(uint64_t a, float v) { memcpy(guest + a, &v, 4); }
 static float get_f32(uint64_t a) { float v = 0.0f; memcpy(&v, guest + a, 4); return v; }
 
@@ -142,6 +143,46 @@ int main(void) {
     if (xc3_res.orig_v5 < 0.3330f || xc3_res.orig_v5 > 0.3335f) {
         printf("FAIL: second present changed saved v5 to %.6f\n", xc3_res.orig_v5); ok = 0;
     }
+
+    /* Gfx+6432 (sub_7101074950) only copies Gfx+6420/6424 into its +56/+60 and resizes its RT (sub_710100FAAB00)
+       when its +48/+52 copy of cfg+24/28 changes.  At 50% of 3840x2160 the game's render dims (1920x1080) equal the
+       start-up dims, so the check never fires and the object stays at its initial 8x8: DLSS output and the effect
+       targets sized from it are 8x8 and 3D is black.  The tick must move +48 aside while stale. */
+    const uint64_t qobj = 0x10000;
+    put_u64(gfx + 6432, qobj);
+    put_u32(cfg + 24, 1920);
+    put_u32(cfg + 28, 1080);
+    put_u32(gfx + 6420, 1920);
+    put_u32(gfx + 6424, 1080);
+    put_u32(qobj + 28, 1);              /* a1[7] in 1..3: Gfx+6420/6424 are the object's size */
+    put_u32(qobj + 48, 1920);           /* +48/+52 cache of cfg dims: equal, so the game skips the refresh */
+    put_u32(qobj + 52, 1080);
+    put_u32(qobj + 56, 8);              /* stale 8x8 size */
+    put_u32(qobj + 60, 8);
+    xc3_render_resolution_tick();
+    if (get_u32(qobj + 48) == 1920u) {
+        printf("FAIL: stale Gfx+6432 (+56/+60 8x8, want 1920x1080) was not nudged\n"); ok = 0;
+    }
+    /* Once the game has refreshed +56/+60, the tick leaves +48 alone. */
+    put_u32(qobj + 48, 1920);
+    put_u32(qobj + 52, 1080);
+    put_u32(qobj + 56, 1920);
+    put_u32(qobj + 60, 1080);
+    xc3_render_resolution_tick();
+    if (get_u32(qobj + 48) != 1920u || get_u32(qobj + 52) != 1080u) {
+        printf("FAIL: fresh Gfx+6432 was nudged again (+48 %u +52 %u)\n",
+               get_u32(qobj + 48), get_u32(qobj + 52)); ok = 0;
+    }
+    /* The other branch of sub_7101074950 ignores Gfx+6420/6424 and sets 8x8 itself: do not nudge there. */
+    put_u32(qobj + 28, 0);
+    put_u32(qobj + 48, 1920);
+    put_u32(qobj + 56, 8);
+    put_u32(qobj + 60, 8);
+    xc3_render_resolution_tick();
+    if (get_u32(qobj + 48) != 1920u) {
+        printf("FAIL: Gfx+6432 outside the 1..3 size branch was nudged\n"); ok = 0;
+    }
+    put_u32(qobj + 28, 1);
 
     xc3_res_restore();
     const float rv5 = get_f32(gfx + 6440);

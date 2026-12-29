@@ -273,6 +273,16 @@ bool texture_gpu_written_ever(uint64_t gpu, uint64_t size);   // (longshot) its 
 /// would have left them there: before those virtual pages are unmapped or remapped (the work recorded before is
 /// submitted; the replay's lock held). How many were.
 int texture_flush_to_guest(uint64_t gpu, uint64_t size);
+/// (longshot, RX_VK_TINY_RT_WB; tiny_rt_writeback.h) 1x1 uncompressed colour render targets (XC3's ping-pong R16F
+/// auto-exposure luminance targets): the game's CPU reads their storage directly. A target written in a recording is
+/// copied to a staging buffer at the recording's end; once that submission's value has completed on the timeline its
+/// texels are written into the texture's guest memory (drained from wait/present/recording/invalidate paths).
+bool tiny_rt_writeback_on();
+void tiny_rt_writeback_note(Texture* t);
+bool tiny_rt_writeback_pending();
+void tiny_rt_writeback_record(VkCommandBuffer cmd);
+/// (the replay's lock held) the completed copies' texels into their textures' guest memory
+void tiny_rt_writeback_drain(uint64_t completed_value);
 size_t texture_count();
 uint64_t texture_made();
 /// (and by kind: 0 colour targets, 1 depth, 2 ASTC or BC, 3 other; with their bytes)

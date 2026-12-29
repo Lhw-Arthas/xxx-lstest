@@ -81,6 +81,12 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d);
 /// (longshot) the occlusion queries draw() left unbegun since the last call, by why: the draw returned before drawing, its
 /// vertex input was not all bound, a mesh fallback's task batches (vk_replay.cpp's RX_VK_OCC_LOG line)
 void occ_draw_counts(uint64_t out[3]);
+/// (longshot, RX_VK_OCC_GPU_REPORT) Whether the occlusion query q (ring slot, kOccPool) was really begun by its draw
+/// (OccGuard::issue); cleared when a query is handed out (vk_replay.cpp occ_take). A query never begun has no result and
+/// must not be copied (VK_QUERY_RESULT_WAIT_BIT on it).
+void occ_query_begun_set(uint32_t q);
+void occ_query_begun_clear(uint32_t q);
+bool occ_queries_begun(uint64_t first, uint64_t n);
 /// Clears of the bound targets, inside the open pass (NOP_CLEAR_COLOR, NOP_CLEAR_DS)
 void clear_color_target(VkCommandBuffer cmd, NvnState& s, int index, const float rgba[4], uint32_t mask);
 void clear_depth_stencil(VkCommandBuffer cmd, NvnState& s, float depth, bool depth_mask, uint32_t stencil,

@@ -188,12 +188,37 @@ uint64_t nvn_native_proc(const char *name);
 
 NV(nvnDeviceBuilderSetDefaults) { memset(P(0), 0, sizeof(nvn_dev_builder)); }
 NV(nvnDeviceBuilderSetFlags) { ((nvn_dev_builder *)P(0))->flags = U32(1); }
+void hos_watch_guest_writes(const uint8_t *data, uint64_t size);
+/* (round102) RX_NVN_WATCH_RANGE=<guest lo>:<hi>[,...] (hex, debugging): a CPU page watch over up to 8 guest ranges
+   (1 MB each at most) through hos_watch_guest_writes; the next CPU write into one is logged by wts_handler with the
+   host pc and the guest lr (longshot-game.map names the lifted function). Off unless the variable is set */
+static void nvn_watch_ranges_init(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    const char *e = getenv("RX_NVN_WATCH_RANGE");
+    while (e && *e) {
+        unsigned long long lo = 0, hi = 0;
+        int used = 0;
+        if (sscanf(e, "%llx:%llx%n", &lo, &hi, &used) == 2 && used > 0 && hi > lo && hi - lo <= (1u << 20) &&
+            lo >= HOS_SYSTEM_BASE && hi <= HOS_SPACE_END) {
+            hos_log("nvn: watching CPU writes to guest %#llx..%#llx (RX_NVN_WATCH_RANGE)", lo, hi);
+            hos_watch_guest_writes((const uint8_t *)GP((uint64_t)lo), (uint64_t)(hi - lo));
+        } else {
+            hos_log("nvn: RX_NVN_WATCH_RANGE: ignored a range at '%s'", e);
+        }
+        e += used;
+        while (*e == ',' || *e == ' ' || *e == ';') e++;
+        if (!used) break;
+    }
+}
 NV(nvnDeviceInitialize) {
     nvn_dev *o = (nvn_dev *)P(0);
     memset(o, 0, sizeof *o);
     o->magic = NVN_MAGIC('D', 'E', 'V', 0);
     o->flags = ((const nvn_dev_builder *)P(1))->flags;
     hos_log("nvn: native NVN device (flags %#x): no Switch GPU emulation", o->flags);
+    nvn_watch_ranges_init();
     RET(1);
 }
 NV(nvnDeviceFinalize) { ((nvn_dev *)P(0))->magic = 0; }
@@ -414,6 +439,53 @@ NV(nvnMemoryPoolGetBufferAddress) {
     RET(((const nvn_pool *)P(0))->gpu);
 }
 NV(nvnMemoryPoolFlushMappedRange) {}   /* CPU writes are seen through write watch */
+/* (round97) RX_VK_LOG_INV_RANGE=<lo>:<hi> (guest hex, [lo,hi)): the ranges the game's CPU invalidates to read back
+   (nvnMemoryPoolInvalidateMappedRange / nvnBufferInvalidateMappedRange): each distinct range once, with the caller and
+   the first 16 bytes before and after rx_nvn_invalidate (16 bytes a wait's write-back brought in show changed), then a
+   hit count every 1000. A diagnostic only. */
+static struct { uint64_t lo, hi; } inv_watch;
+static volatile LONG inv_watch_state;
+static volatile LONG inv_seen_n;
+static volatile LONG64 inv_hits;
+static void inv_watch_range(uint64_t *lo, uint64_t *hi) {
+    if (InterlockedCompareExchange(&inv_watch_state, 2, 2) != 2) {
+        if (InterlockedCompareExchange(&inv_watch_state, 1, 0) == 0) {
+            unsigned long long l = 0, h = 0;
+            const char *e = getenv("RX_VK_LOG_INV_RANGE");
+            if (e) sscanf(e, "%llx:%llx", &l, &h);
+            inv_watch.lo = l, inv_watch.hi = h;
+            InterlockedExchange(&inv_watch_state, 2);
+        } else {
+            while (InterlockedCompareExchange(&inv_watch_state, 2, 2) != 2) Sleep(0);
+        }
+    }
+    *lo = inv_watch.lo, *hi = inv_watch.hi;
+}
+static int inv_watch_begin(uint64_t gpu, uint64_t size, uint64_t lr, uint32_t before[4]) {
+    uint64_t lo = 0, hi = 0;
+    inv_watch_range(&lo, &hi);
+    if (!hi || !size || gpu >= hi || gpu + size <= lo || gpu + size < gpu) return 0;
+    const LONG64 hit = InterlockedIncrement64(&inv_hits);
+    if (InterlockedIncrement(&inv_seen_n) <= 256) {
+        memset(before, 0, 16);
+        nvn_gpu_read(gpu, before, size < 16 ? (uint32_t)size : 16);
+        hos_log("nvn: invalidate watch %#llx +%#llx (lr %#llx, hit #%lld): before %08x %08x %08x %08x",
+                (unsigned long long)gpu, (unsigned long long)size, (unsigned long long)lr, (long long)hit,
+                before[0], before[1], before[2], before[3]);
+        return 1;
+    }
+    if (hit % 1000 == 0)
+        hos_log("nvn: invalidate watch: %lld invalidates of watched ranges so far (last %#llx +%#llx, lr %#llx)",
+                (long long)hit, (unsigned long long)gpu, (unsigned long long)size, (unsigned long long)lr);
+    return 0;
+}
+static void inv_watch_end(uint64_t gpu, uint64_t size, const uint32_t before[4]) {
+    uint32_t after[4] = {0, 0, 0, 0};
+    nvn_gpu_read(gpu, after, size < 16 ? (uint32_t)size : 16);
+    hos_log("nvn: invalidate watch %#llx +%#llx: after %08x %08x %08x %08x%s", (unsigned long long)gpu,
+            (unsigned long long)size, after[0], after[1], after[2], after[3],
+            memcmp(before, after, 16) != 0 ? " (changed by the wait)" : " (unchanged)");
+}
 NV(nvnMemoryPoolInvalidateMappedRange) {   /* the CPU is about to read what the GPU wrote */
     if (no_pool(c, "invalidate mapped range")) return;
 #ifdef TRACY_ENABLE
@@ -421,8 +493,13 @@ NV(nvnMemoryPoolInvalidateMappedRange) {   /* the CPU is about to read what the 
     HT_ZONE_TEXTF(tz, "%llu bytes, lr %#llx", (unsigned long long)U64(2), (unsigned long long)c->x[30]);
 #endif
     const nvn_pool *o = (const nvn_pool *)P(0);
-    if (U64(2) && (int64_t)U64(1) >= 0 && !(o->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) && o->mem)
-        rx_nvn_invalidate(o->gpu + U64(1), U64(2));
+    if (U64(2) && (int64_t)U64(1) >= 0 && !(o->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) && o->mem) {
+        const uint64_t gpu = o->gpu + U64(1);
+        uint32_t before[4];
+        const int w = inv_watch_begin(gpu, U64(2), c->x[30], before);
+        rx_nvn_invalidate(gpu, U64(2));
+        if (w) inv_watch_end(gpu, U64(2), before);
+    }
 }
 NV(nvnMemoryPoolSetDebugLabel) {}
 /* NVNmappingRequest (0x28 bytes): physical pool (guest pointer), physical offset, virtual offset, size, storage class */
@@ -569,8 +646,13 @@ NV(nvnBufferInvalidateMappedRange) {
     const nvn_buffer *o = (const nvn_buffer *)P(0);
     if (o->pool && U64(2) && (int64_t)U64(1) >= 0) {
         const nvn_pool *p = POOL(o->pool);
-        if (!(p->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) && p->mem)
-            rx_nvn_invalidate(p->gpu + (uint64_t)o->off + U64(1), U64(2));
+        if (!(p->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) && p->mem) {
+            const uint64_t gpu = p->gpu + (uint64_t)o->off + U64(1);
+            uint32_t before[4];
+            const int w = inv_watch_begin(gpu, U64(2), c->x[30], before);
+            rx_nvn_invalidate(gpu, U64(2));
+            if (w) inv_watch_end(gpu, U64(2), before);
+        }
     }
 }
 NV(nvnBufferSetDebugLabel) {}
@@ -1025,6 +1107,16 @@ NV(nvnTextureGetViewOffset) {
 static uintptr_t wts_lo[16], wts_hi[16];
 static int wts_n;
 static volatile LONG wts_reports;
+/* RX_NVN_WATCH_MAX=<n>: how many watched writes are reported (default 12) */
+static LONG wts_max_reports(void) {
+    static LONG max = -1;
+    if (max < 0) {
+        const char *e = getenv("RX_NVN_WATCH_MAX");
+        max = e ? (LONG)atoi(e) : 12;
+        if (max <= 0) max = 12;
+    }
+    return max;
+}
 void hos_backtrace(void);
 static LONG CALLBACK wts_handler(EXCEPTION_POINTERS *e) {
     if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || e->ExceptionRecord->ExceptionInformation[0] != 1)
@@ -1038,9 +1130,85 @@ static LONG CALLBACK wts_handler(EXCEPTION_POINTERS *e) {
             if (after == ~0ull) after = GetTickCount64() + (getenv("RX_NVN_WATCH_AFTER") ? (ULONGLONG)atoi(getenv("RX_NVN_WATCH_AFTER")) * 1000 : 0);
             static int all_threads = -1;   /* RX_NVN_WATCH_ALL=1: the Resource Memory thread's writes too */
             if (all_threads < 0) all_threads = env_on("RX_NVN_WATCH_ALL");
-            if ((all_threads || strcmp(tn, "Resource Memory")) && GetTickCount64() >= after && InterlockedIncrement(&wts_reports) <= 12) {   /* (not the allocation's zero fill) */
-                hos_log("nvn: write to a WriteTexels source at guest %#llx by %s (host pc exe+%#llx)", (unsigned long long)(a - (uintptr_t)GP(0)), tn,
-                        (unsigned long long)((uintptr_t)e->ExceptionRecord->ExceptionAddress - (uintptr_t)GetModuleHandleA(NULL)));
+            if ((all_threads || strcmp(tn, "Resource Memory")) && GetTickCount64() >= after &&
+                InterlockedIncrement(&wts_reports) <= wts_max_reports()) {   /* (not the allocation's zero fill) */
+                Ctx *gc = hos_ctx();
+                HMODULE exe = GetModuleHandleA(NULL);
+                const uintptr_t rip = (uintptr_t)e->ExceptionRecord->ExceptionAddress;
+                HMODULE pm = NULL;
+                char mp[MAX_PATH] = "?";
+                if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                       (LPCSTR)rip, &pm))
+                    GetModuleFileNameA(pm, mp, MAX_PATH);
+                const char *mb = strrchr(mp, '\\');
+                hos_log("nvn: write to a watched guest range at guest %#llx by %s (%s+%#llx, rip %#llx, guest lr %#llx)",
+                        (unsigned long long)(a - (uintptr_t)GP(0)), tn, mb ? mb + 1 : mp,
+                        (unsigned long long)(rip - (uintptr_t)(pm ? pm : exe)), (unsigned long long)rip,
+                        (unsigned long long)(gc ? gc->x[30] : 0));
+                {   /* (round103) a write inside a DLL (memcpy) hides the lifted caller: scan the faulting stack's
+                       words that point into the exe, as exe+offsets (longshot-game.map names the lifted function) */
+                    const uintptr_t sp = (uintptr_t)e->ContextRecord->Rsp;
+                    const uintptr_t lo = (uintptr_t)exe, hi = lo + 0x30000000;
+                    char sb[640];
+                    int n = 0;
+                    for (int k = 0; k < 96 && sp && n < (int)sizeof sb - 24; k++) {
+                        MEMORY_BASIC_INFORMATION mi;
+                        if (VirtualQuery((void *)(sp + k * 8), &mi, sizeof mi) != sizeof mi || mi.State != MEM_COMMIT ||
+                            (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+                            break;
+                        const uintptr_t v = *(const uintptr_t *)(sp + k * 8);
+                        if (v >= lo && v < hi) n += snprintf(sb + n, sizeof sb - n, " exe+%#llx", (unsigned long long)(v - lo));
+                    }
+                    if (n) hos_log("nvn: watched write host stack:%s", sb);
+                }
+                {   /* (round104) the faulting context's registers and, where readable, the bytes at rdx/rsi (a memcpy's
+                       source buffer: the record the game copies into the watched page) */
+                    const CONTEXT *hc = e->ContextRecord;
+                    hos_log("nvn: watched write regs: rax %#llx rbx %#llx rcx %#llx rdx %#llx rsi %#llx rdi %#llx rbp %#llx r8 %#llx r9 %#llx r10 %#llx r11 %#llx",
+                            (unsigned long long)hc->Rax, (unsigned long long)hc->Rbx, (unsigned long long)hc->Rcx,
+                            (unsigned long long)hc->Rdx, (unsigned long long)hc->Rsi, (unsigned long long)hc->Rdi,
+                            (unsigned long long)hc->Rbp, (unsigned long long)hc->R8, (unsigned long long)hc->R9,
+                            (unsigned long long)hc->R10, (unsigned long long)hc->R11);
+                    if (gc)
+                        hos_log("nvn: watched write guest ctx: x0 %#llx x1 %#llx x2 %#llx x3 %#llx x19 %#llx x20 %#llx x21 %#llx x22 %#llx",
+                                (unsigned long long)gc->x[0], (unsigned long long)gc->x[1], (unsigned long long)gc->x[2],
+                                (unsigned long long)gc->x[3], (unsigned long long)gc->x[19], (unsigned long long)gc->x[20],
+                                (unsigned long long)gc->x[21], (unsigned long long)gc->x[22]);
+                    const uintptr_t cands[2] = {(uintptr_t)hc->Rdx & ~(uintptr_t)15, (uintptr_t)hc->Rsi & ~(uintptr_t)15};
+                    for (int ci = 0; ci < 2; ci++) {
+                        const uintptr_t p = cands[ci];
+                        if (p < 0x10000) continue;
+                        MEMORY_BASIC_INFORMATION mi;
+                        if (VirtualQuery((void *)p, &mi, sizeof mi) != sizeof mi || mi.State != MEM_COMMIT ||
+                            (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) || !(mi.Protect & 0xEE))
+                            continue;
+                        const size_t room = (uintptr_t)mi.BaseAddress + mi.RegionSize - p;
+                        if (room < 64) continue;
+                        char hb[600];
+                        int hn = 0;
+                        for (int off = 0; off < 0x100 && off < (int)room && hn < (int)sizeof hb - 40; off += 16) {
+                            const uint8_t *q = (const uint8_t *)(p + off);
+                            hn += snprintf(hb + hn, sizeof hb - hn,
+                                           "%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x",
+                                           q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11],
+                                           q[12], q[13], q[14], q[15]);
+                        }
+                        hos_log("nvn: watched write %s %#llx: %s", ci ? "rsi bytes" : "rdx bytes", (unsigned long long)p, hb);
+                        {   /* (round104) memcpy's source buffer (a host pointer in guest memory): watch its page too, so
+                               the same run shows who fills the record the game copies into the watched VB page */
+                            const uint64_t guest = (uint64_t)p - (uint64_t)(uintptr_t)GP(0);
+                            if (guest >= 0x10000 && guest < (1ull << 39) && wts_n < 16) {
+                                int seen = 0;
+                                for (int k = 0; k < wts_n; k++) seen |= wts_lo[k] == (p & ~(uintptr_t)4095);
+                                if (!seen) {
+                                    hos_log("nvn: watching the memcpy source page at guest %#llx (from the watched write)",
+                                            (unsigned long long)(guest & ~0xfffull));
+                                    hos_watch_guest_writes((const uint8_t *)p, 16);
+                                }
+                            }
+                        }
+                    }
+                }
                 hos_backtrace();
             }
             DWORD old;
@@ -1051,7 +1219,7 @@ static LONG CALLBACK wts_handler(EXCEPTION_POINTERS *e) {
 }
 static DWORD WINAPI wts_rearm(void *p) {   /* (every 2 ms: the pages a write made writable are watched again) */
     (void)p;
-    for (int k = 0; k < 300000 && wts_reports < 12; k++) {
+    for (int k = 0; k < 300000 && wts_reports < wts_max_reports(); k++) {
         Sleep(2);
         for (int i = 0; i < wts_n; i++) {
             DWORD old;
@@ -2676,6 +2844,12 @@ NV(nvnBlendStateSetAdvancedMode) { if (I(1)) die("advanced blend mode %d", I(1))
 NV(nvnBlendStateSetAdvancedOverlap) {}
 NV(nvnBlendStateSetAdvancedPremultipliedSrc) {}
 NV(nvnBlendStateSetAdvancedNormalizedDst) {}
+NV(nvnBlendStateGetBlendTarget) { RET((uint32_t)ST(const nvn_blend_st, P(0))->target); }
+/* (round92) The advanced blend setters above store nothing (SetAdvancedMode only accepts 0), so the getters answer the defaults. */
+NV(nvnBlendStateGetAdvancedMode) { RET(0u); }
+NV(nvnBlendStateGetAdvancedOverlap) { RET(0u); }
+NV(nvnBlendStateGetAdvancedPremultipliedSrc) { RET(0u); }
+NV(nvnBlendStateGetAdvancedNormalizedDst) { RET(0u); }
 NV(nvnColorStateSetDefaults) {
     nvn_color_st *s = ST(nvn_color_st, P(0));
     memset(s, 0, sizeof *s);
@@ -2690,6 +2864,16 @@ NV(nvnColorStateSetBlendEnable) {
 }
 NV(nvnColorStateSetLogicOp) { ST(nvn_color_st, P(0))->logic_op = U32(1); }
 NV(nvnColorStateSetAlphaTest) { ST(nvn_color_st, P(0))->alpha_func = U32(1); }
+/* (round92) The game reads the colour state back (nvnColorStateGetBlendEnable was logged as unimplemented and answered 0,
+   so the engine's state machine saw blending off: HDR particles added without attenuation). Read the same bit-fields the
+   setters write (nvn_color_st, gpu/render/rx_nvn.h). */
+NV(nvnColorStateGetBlendEnable) {
+    const nvn_color_st *s = ST(const nvn_color_st, P(0));
+    const int i = I(1);
+    RET((i >= 0 && i <= 7) ? ((s->blend_en >> i) & 1u) : 0u);
+}
+NV(nvnColorStateGetLogicOp) { RET(ST(const nvn_color_st, P(0))->logic_op); }
+NV(nvnColorStateGetAlphaTest) { RET(ST(const nvn_color_st, P(0))->alpha_func); }
 NV(nvnChannelMaskStateSetDefaults) { ST(nvn_chmask_st, P(0))->mask = 0xffffffffu; }
 NV(nvnChannelMaskStateSetChannelMask) {
     static int chmask_log = -1;   /* (asked once: getenv on every call was 15% of the render thread) */
@@ -3817,6 +4001,28 @@ static void xc3_render_resolution_tick(void) {
         xc3_wr_f32(p + 0xAB4, want);
         xc3_wr_f32(p + 0xAB8, want);
     }
+    /* sub_7101074950 copies Gfx+6420/6424 into the Gfx+6432 object's +56/+60 and resizes that object's RT
+       (sub_710100FAAB00) only when its +48/+52 cache of cfg+24/28 changes.  When fixed rendering makes cfg's dims
+       equal the ones the game had at start-up (50% of 3840x2160 is 1920x1080, also the start-up size), that check
+       never fires: +56/+60 and the DLSS output / effect targets sized from them stay at their initial 8x8 and the
+       3D picture is black.  Move +48 aside so the game refreshes them on its next frame. */
+    if (quality == 1 && gfx) {
+        uint64_t qobj = 0, cfgd = 0;
+        int q28 = 0, q56 = 0, q60 = 0, gw = 0, gh = 0, cdw = 0;
+        if (xc3_rd_u64(gfx + 6432, &qobj) && qobj && hos_mem_region(qobj, 68) &&
+            xc3_rd_i32(qobj + 28, &q28) && q28 >= 1 && q28 <= 3 &&
+            xc3_rd_i32(qobj + 56, &q56) && xc3_rd_i32(qobj + 60, &q60) &&
+            xc3_rd_i32(gfx + 6420, &gw) && xc3_rd_i32(gfx + 6424, &gh) && gw > 8 && gh > 8 &&
+            (q56 != gw || q60 != gh) &&
+            xc3_rd_u64(g + 2880, &cfgd) && cfgd && hos_mem_region(cfgd, 0x58) &&
+            xc3_rd_i32(cfgd + 24, &cdw) && cdw > 0) {
+            xc3_wr_i32(qobj + 48, cdw + 1);
+            static int logged_stale;
+            if (logged_stale++ < 3)
+                hos_log("nvn: XC3 res: Gfx+6432 size %dx%d is stale (want %dx%d), moved its cache to %d to refresh",
+                        q56, q60, gw, gh, cdw + 1);
+        }
+    }
     if (xc3_res.applied != percent) {
         xc3_res.applied = percent;
         hos_log("nvn: XC3 render resolution: fixed %d%% (scale %.4f, max %.4f, factor %.3f, mode %d, upscale %d, dynamic level 0)",
@@ -4809,10 +5015,18 @@ static const nvn_impl impls[] = {
     {"nvnBlendStateSetAdvancedOverlap", n_nvnBlendStateSetAdvancedOverlap},
     {"nvnBlendStateSetAdvancedPremultipliedSrc", n_nvnBlendStateSetAdvancedPremultipliedSrc},
     {"nvnBlendStateSetAdvancedNormalizedDst", n_nvnBlendStateSetAdvancedNormalizedDst},
+    {"nvnBlendStateGetBlendTarget", n_nvnBlendStateGetBlendTarget},
+    {"nvnBlendStateGetAdvancedMode", n_nvnBlendStateGetAdvancedMode},
+    {"nvnBlendStateGetAdvancedOverlap", n_nvnBlendStateGetAdvancedOverlap},
+    {"nvnBlendStateGetAdvancedPremultipliedSrc", n_nvnBlendStateGetAdvancedPremultipliedSrc},
+    {"nvnBlendStateGetAdvancedNormalizedDst", n_nvnBlendStateGetAdvancedNormalizedDst},
     {"nvnColorStateSetDefaults", n_nvnColorStateSetDefaults},
     {"nvnColorStateSetBlendEnable", n_nvnColorStateSetBlendEnable},
     {"nvnColorStateSetLogicOp", n_nvnColorStateSetLogicOp},
     {"nvnColorStateSetAlphaTest", n_nvnColorStateSetAlphaTest},
+    {"nvnColorStateGetBlendEnable", n_nvnColorStateGetBlendEnable},
+    {"nvnColorStateGetLogicOp", n_nvnColorStateGetLogicOp},
+    {"nvnColorStateGetAlphaTest", n_nvnColorStateGetAlphaTest},
     {"nvnChannelMaskStateSetDefaults", n_nvnChannelMaskStateSetDefaults},
     {"nvnChannelMaskStateSetChannelMask", n_nvnChannelMaskStateSetChannelMask},
     {"nvnMultisampleStateSetDefaults", n_nvnMultisampleStateSetDefaults},
