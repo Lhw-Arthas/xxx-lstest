@@ -6202,6 +6202,30 @@ void build_descriptors(const NvnState& s, const Program& p) {
                     out.bufs.push_back(miss_binding(p.key));
                     continue;
                 }
+                // (round122e) XC3's movie draw-once gate (gfx_storage_wb.h::movie_gate_read): the movie's YUV vertex
+                // program adds this 16 B buffer's xy to its screen position; the gate's writer program (84f5cb) stores
+                // 100000.0f into it in the pool mirror, where it stays (the CPU's same-byte 0.0f reset does not replace
+                // it, and its write-back is left out), pushing the movie quad off screen. Read it from guest memory as
+                // it is now (the console's memory is one), whatever address the movie allocated the gate at.
+                if (gfx_storage_wb::movie_gate_read(p.key, !p.compute, ns, d.cbuf_index, off, d.is_written, d.count)) {
+                    const uint64_t ga = stage_cbuf_word(s, st, d.cbuf_index, off) |
+                                        (uint64_t)stage_cbuf_word(s, st, d.cbuf_index, off + 4) << 32;
+                    const uint64_t gs_size = stage_cbuf_word(s, st, d.cbuf_index, off + 8);
+                    uint64_t avail = 0;
+                    const uint8_t* gs = ga && !(ga & 15) && gs_size && gs_size <= 16 ? host->gpu_ptr(ga, &avail) : nullptr;
+                    if (gs && avail >= 16) {
+                        if (const BufferRef g = stream_copy(gs, 16)) {
+                            static std::atomic<int> gate_logged{0};
+                            if (gate_logged.fetch_add(1, std::memory_order_relaxed) < 8)
+                                logf("vk: movie gate read prog %016llx s%u c0+%#x guest %#llx: 16 bytes from guest memory (w %08x %08x), "
+                                     "not the mirror", (unsigned long long)p.key, (unsigned)ns, off, (unsigned long long)ga,
+                                     (unsigned)gs[0] | (unsigned)gs[1] << 8 | (unsigned)gs[2] << 16 | (unsigned)gs[3] << 24,
+                                     (unsigned)gs[4] | (unsigned)gs[5] << 8 | (unsigned)gs[6] << 16 | (unsigned)gs[7] << 24);
+                            out.bufs.push_back({g.buffer, g.offset, 16});
+                            continue;
+                        }
+                    }
+                }
                 const bool sm_eligible =
                     sm_st && !d.is_written && !Shader::IsSimTurfStorage(d) &&
                     !(d.cbuf_index == 0 && d.cbuf_offset == 0x880 && d.count == 3);
@@ -12676,67 +12700,125 @@ void ensure_game_xfb_procs() {
 }
 } // namespace
 
-VkPipeline game_xfb_pipeline(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo) {
+VkPipeline game_xfb_pipeline(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo,
+                             bool* pending = nullptr) {
     static std::mutex mu; static std::unordered_map<uint64_t, VkPipeline> cache;
+    static std::unordered_set<uint64_t> building;   // (keys whose stream-out pipeline is being built off the recording thread)
     const uint64_t key = pipeline_key(p, s, at, topo) ^ 0x58464247414d45ull;
-    { std::lock_guard lk(mu); if (auto it = cache.find(key); it != cache.end()) {
-        tl_xfb_draw_trace.pipe_why = it->second ? 1 : 3;   // (round93: 1 ok, 2 program modules incomplete, 3 cached failure, 4 no stream-out shader, 5 build failed)
-        return it->second;
-    } }
-    if (!program_cache_complete_graphics(p)) { tl_xfb_draw_trace.pipe_why = 2; return VK_NULL_HANDLE; }
-    const Stage* xfb_stage = nullptr; size_t xfb_index = 0;
-    for (size_t i = 0; i < p.stages.size(); i++) {
-        if (p.stages[i].vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT) { xfb_stage = &p.stages[i]; xfb_index = i; break; }
-        if (!xfb_stage && p.stages[i].vk_stage == VK_SHADER_STAGE_VERTEX_BIT) { xfb_stage = &p.stages[i]; xfb_index = i; }
-    }
-    VkShaderModule xfb_mod = VK_NULL_HANDLE; std::vector<uint32_t> spv;
-    bool got = false, ok = false; uint32_t stride = 0;
-    std::vector<spirv_xfb::XfbOutput> lay;
-    if (xfb_stage) {
-        if (xfb_stage->vk_stage == VK_SHADER_STAGE_VERTEX_BIT) got = get_vertex_spirv(p.key, p.variant, spv);
-        if (!got) got = program_cache_stage_code(p, xfb_index, spv);
-        if (got) {
-            std::vector<uint32_t> base;
-            const bool gs = xfb_stage->vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT;
-            if (gs && spirv_xfb::gs_input_topology(spv, (uint32_t)topo, base))
-                spv.swap(base);
-            ok = spirv_xfb::add_xfb(spv, base, &lay, &stride);
-            if (ok) spv.swap(base);
+    if (pending) *pending = false;
+    {
+        std::lock_guard lk(mu);
+        if (auto it = cache.find(key); it != cache.end()) {
+            tl_xfb_draw_trace.pipe_why = it->second ? 1 : 3;   // (round93: 1 ok, 2 program modules incomplete, 3 cached failure, 4 no stream-out shader, 5 build failed, 6 building)
+            return it->second;
+        }
+        if (building.count(key)) {
+            tl_xfb_draw_trace.pipe_why = 6;
+            if (pending) *pending = true;
+            return VK_NULL_HANDLE;
         }
     }
-    if (ok) {
-        VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        mi.codeSize = spv.size() * 4; mi.pCode = spv.data(); guarded_shader_module(&mi, &xfb_mod);
-        if (xfb_mod) {
-            static std::atomic<int> n{0};
-            if (n++ < 8) {
-                logf("vk: XFB %s shader patched for program %016llx, stride %u bytes (%zu outputs)",
-                     xfb_stage->vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT ? "geometry" : "vertex",
-                     (unsigned long long)p.key, stride, lay.size());
+    if (!program_cache_complete_graphics(p)) { tl_xfb_draw_trace.pipe_why = 2; return VK_NULL_HANDLE; }
+    {
+        std::lock_guard lk(mu);
+        if (auto it = cache.find(key); it != cache.end()) {
+            tl_xfb_draw_trace.pipe_why = it->second ? 1 : 3;
+            return it->second;
+        }
+        if (building.count(key)) {
+            tl_xfb_draw_trace.pipe_why = 6;
+            if (pending) *pending = true;
+            return VK_NULL_HANDLE;
+        }
+        building.insert(key);
+    }
+    // (the stream-out pipeline's build is a driver compile of the geometry/vertex stage, 0.6-0.8 s each on XC3's
+    // cutscene particle programs: built on an urgent background job rather than the recording thread, whose draw is left
+    // out for the frames it takes. A section whose Begin is still owed does not issue it while pending; once the job
+    // finishes the next frame's draw begins the section and writes its count normally.)
+    struct Job {
+        uint64_t key;
+        const Program* p;
+        NvnState s;
+        Targets at;
+        VkPrimitiveTopology topo;
+    };
+    auto job = std::make_shared<Job>();
+    job->key = key, job->p = &p, job->s = s, job->at = at, job->topo = topo;
+    auto finish = [job](VkPipeline pl) {
+        std::lock_guard lk(mu);
+        cache[job->key] = pl;
+        building.erase(job->key);
+    };
+    jobs_push([job, finish] {
+        const Program& p = *job->p;
+        const NvnState& s = job->s;
+        const Targets& at = job->at;
+        const VkPrimitiveTopology topo = job->topo;
+        const Stage* xfb_stage = nullptr; size_t xfb_index = 0;
+        for (size_t i = 0; i < p.stages.size(); i++) {
+            if (p.stages[i].vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT) { xfb_stage = &p.stages[i]; xfb_index = i; break; }
+            if (!xfb_stage && p.stages[i].vk_stage == VK_SHADER_STAGE_VERTEX_BIT) { xfb_stage = &p.stages[i]; xfb_index = i; }
+        }
+        VkShaderModule xfb_mod = VK_NULL_HANDLE; std::vector<uint32_t> spv;
+        bool got = false, ok = false; uint32_t stride = 0;
+        std::vector<spirv_xfb::XfbOutput> lay;
+        if (xfb_stage) {
+            if (xfb_stage->vk_stage == VK_SHADER_STAGE_VERTEX_BIT) got = get_vertex_spirv(p.key, p.variant, spv);
+            if (!got) got = program_cache_stage_code(p, xfb_index, spv);
+            if (got) {
+                std::vector<uint32_t> base;
+                const bool gs = xfb_stage->vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT;
+                if (gs && spirv_xfb::gs_input_topology(spv, (uint32_t)topo, base))
+                    spv.swap(base);
+                ok = spirv_xfb::add_xfb(spv, base, &lay, &stride);
+                if (ok) spv.swap(base);
             }
         }
-    } else {
-        static std::atomic<int> fn{0};
-        if (fn++ < 8) logf("vk: XFB patch failed for program %016llx (got=%d words=%zu stage=%s)", (unsigned long long)p.key,
-                           (int)got, spv.size(), xfb_stage && xfb_stage->vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT ? "gs" : "vs");
-    }
-    if (!xfb_mod) { std::lock_guard lk(mu); cache[key] = VK_NULL_HANDLE; tl_xfb_draw_trace.pipe_why = 4; return VK_NULL_HANDLE; }
-    const bool gs = xfb_stage->vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT;
-    if (gs) rt_xfb_geometry = xfb_mod; else rt_xfb_vertex = xfb_mod;
-    rt_xfb_no_fs = true;
-    const auto xfb_t0 = std::chrono::steady_clock::now();
-    const VkPipeline pl = build_graphics(p, s, at, topo);
-    rt_xfb_no_fs = false;
-    rt_xfb_vertex = VK_NULL_HANDLE; rt_xfb_geometry = VK_NULL_HANDLE;
-    vkDestroyShaderModule(dev.device, xfb_mod, nullptr);
-    {
-        static std::atomic<int> built{0};
-        if (built++ < 12)
-            logf("vk: XFB pipeline for program %016llx built in %.1f ms%s", (unsigned long long)p.key,
-                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - xfb_t0).count(),
-                 pl ? "" : " (failed)");
-    }
-    std::lock_guard lk(mu); cache[key] = pl; tl_xfb_draw_trace.pipe_why = pl ? 1 : 5; return pl;
+        if (ok) {
+            VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            mi.codeSize = spv.size() * 4; mi.pCode = spv.data(); guarded_shader_module(&mi, &xfb_mod);
+            if (xfb_mod) {
+                static std::atomic<int> n{0};
+                if (n++ < 8) {
+                    logf("vk: XFB %s shader patched for program %016llx, stride %u bytes (%zu outputs)",
+                         xfb_stage->vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT ? "geometry" : "vertex",
+                         (unsigned long long)p.key, stride, lay.size());
+                }
+            }
+        } else {
+            static std::atomic<int> fn{0};
+            if (fn++ < 8) logf("vk: XFB patch failed for program %016llx (got=%d words=%zu stage=%s)", (unsigned long long)p.key,
+                               (int)got, spv.size(), xfb_stage && xfb_stage->vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT ? "gs" : "vs");
+        }
+        if (!xfb_mod) { tl_xfb_draw_trace.pipe_why = 4; finish(VK_NULL_HANDLE); return; }
+        const bool gs = xfb_stage->vk_stage == VK_SHADER_STAGE_GEOMETRY_BIT;
+        struct XfbThreadGuard {
+            ~XfbThreadGuard() {
+                rt_xfb_no_fs = false;
+                rt_xfb_vertex = VK_NULL_HANDLE;
+                rt_xfb_geometry = VK_NULL_HANDLE;
+            }
+        } xfb_thread_guard;
+        if (gs) rt_xfb_geometry = xfb_mod; else rt_xfb_vertex = xfb_mod;
+        rt_xfb_no_fs = true;
+        const auto xfb_t0 = std::chrono::steady_clock::now();
+        const VkPipeline pl = build_graphics(p, s, at, topo);
+        rt_xfb_no_fs = false;
+        rt_xfb_vertex = VK_NULL_HANDLE; rt_xfb_geometry = VK_NULL_HANDLE;
+        vkDestroyShaderModule(dev.device, xfb_mod, nullptr);
+        {
+            static std::atomic<int> built{0};
+            if (built++ < 12)
+                logf("vk: XFB pipeline for program %016llx built in %.1f ms%s", (unsigned long long)p.key,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - xfb_t0).count(),
+                     pl ? "" : " (failed)");
+        }
+        finish(pl);
+    }, true, nullptr, [finish] { finish(VK_NULL_HANDLE); });
+    if (pending) *pending = true;
+    tl_xfb_draw_trace.pipe_why = 6;
+    return VK_NULL_HANDLE;
 }
 
 constexpr uint32_t kGameXfbSlots = 4096, kGameXfbSlotBytes = 16;
@@ -13396,7 +13478,20 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     }
     if (rt_capture_only) { tl_xfb_draw_trace.skip_line = 12983; return rt_capture_draw(cmd, s, p, d, at); }   // (no pipeline, no pass)
     topo = pipeline_topology(p, topo);   // (the mesh fallback's: its mesh program's points, lines or triangles)
-    PipeEntry* pe;
+    PipeEntry* pe = nullptr;
+    VkPipeline pl = VK_NULL_HANDLE;
+    bool xfb_pipe = false, xfb_pending = false;
+    if (g_xfb.active) {
+        PROF_HOT(PROF_PIPE);
+        if (!p.layout) {
+            PROF_EXACT();
+            ensure_layout(p);
+        }
+        tl_xfb_draw_trace.pipe_checked = 1;   // (round93: the XFB draw diagnostic's stream-out pipeline outcome)
+        tl_xfb_draw_trace.pipe_why = 0;
+        if (const VkPipeline xpl = game_xfb_pipeline(p, s, at, topo, &xfb_pending)) pl = xpl, xfb_pipe = true;
+        if (xfb_pipe || xfb_pending) goto have_xfb_pipeline;
+    }
     {
         PROF_HOT(PROF_PIPE);
         if (!p.layout) {
@@ -13441,13 +13536,8 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         }
     }
     if (use.on) use.pipeline_made(pe->how.load(std::memory_order_relaxed));
-    VkPipeline pl = pe->pipeline;
-    bool xfb_pipe = false;
-    if (g_xfb.active) {
-        tl_xfb_draw_trace.pipe_checked = 1;   // (round93: the XFB draw diagnostic's stream-out pipeline outcome)
-        tl_xfb_draw_trace.pipe_why = 0;
-        if (const VkPipeline xpl = game_xfb_pipeline(p, s, at, topo)) pl = xpl, xfb_pipe = true;
-    }
+    pl = pe->pipeline;
+have_xfb_pipeline:
     if (!pl) SKIP_HERE();
     static const bool kHasDlssTrace = getenv("RX_VK_DLSS_TRACE") && atoi(getenv("RX_VK_DLSS_TRACE")) > 0;
     if (lean_mode != 1 || kHasDlssTrace) [[unlikely]]

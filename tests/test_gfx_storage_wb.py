@@ -4,6 +4,8 @@ Compiles and runs the rule's truth table. Also checks that vk_draw.cpp builds ea
 rule and vk_memory.cpp leaves that binding's end-of-submission write-back out only when asked, while still marking the
 pool mirror as GPU-written. A graphics program's written storage buffer (XC3's vertex-shader particle buffers) must
 stay in the mirror without writing over guest memory; compute dispatches and default runs keep write-back.
+Round122e: the movie draw-once gate read (40d07f's VS ssbo0 at c0+0x130) is bound from a stream copy of guest memory,
+not the mirror (where the gate writer's 100000.0f stays), whatever address the movie's gate buffer has.
 
 python -I -B tests/test_gfx_storage_wb.py [--cxx g++]
 """
@@ -45,7 +47,13 @@ def check_source():
           "!p.compute, d.is_written && !bare, bare, gfx_storage_writeback_on()",
           "gfx_storage_wb::small_binding_written_back(gfx_storage_writeback_max_bytes(), n)",
           "gpu_buffer_bind(base, n, d.is_written && !bare, leave_out_wb)",
-          "gpu_buffer_bind(base, m, d.is_written && !bare, leave_out_wb)"])
+          "gpu_buffer_bind(base, m, d.is_written && !bare, leave_out_wb)",
+          # (round122e: the movie draw-once gate is read from guest memory, not the mirror's GPU-written 100000.0f)
+          "gfx_storage_wb::movie_gate_read(p.key, !p.compute, ns, d.cbuf_index, off, d.is_written, d.count)",
+          "host->gpu_ptr(ga, &avail)", "stream_copy(gs, 16)"])
+    bd = block(draw, "void build_descriptors(const NvnState& s, const Program& p)")
+    if "tex_desc_memo::c0_ssbo_can_read" in bd and bd.index("movie_gate_read(p.key") > bd.index("tex_desc_memo::c0_ssbo_can_read"):
+        raise SystemExit("vk_draw.cpp: the gate read must be bound before the storage memo/fast paths")
     need("vk_internal.h", hdr, ["gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written, bool no_writeback = false)"])
     need("vk_memory.cpp", mem, ["BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written, bool no_writeback)"])
     bind = mem[mem.index("p->gpu_written = true;   // (its mirror kept: mirrors_give_back)"):]

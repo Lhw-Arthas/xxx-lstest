@@ -431,6 +431,7 @@ def main():
                       block(src, "static int worker_enabled(void) {"),
                       block(src, "static void worker_start(Dec *d) {"),
                       block(src, "static void worker_stop(Dec *d) {"),
+                      block(src, "static void dec_stream_reset(Dec *d) {"),
                       block(src, "static void dec_flush(Ctx *c, const char *what) {")))
     fixture = HARNESS.replace("@TYPES@", types).replace("@CODE@", code)
     compiler = shutil.which(args.cxx)

@@ -344,6 +344,7 @@ def main():
                       block(src, "static void pending_push(Dec *d, AVPacket *pkt) {"),
                       block(src, "static int submit_refused(Dec *d, int last) {"),
                       block(src, "static void dec_submit(Ctx *c) {"),
+                      block(src, "static void dec_stream_reset(Dec *d) {"),
                       block(src, "static void dec_flush(Ctx *c, const char *what) {"),
                       block(src, "static void dec_acquire(Ctx *c) {"),
                       block(src, "static void dec_release(Ctx *c) {"),

@@ -4,7 +4,7 @@ Hashes, formats and draw state only: no game code or data (assets/pipeline_state
 
 - Who: local XC3 play session (xc3-longshot)
 - GPU and driver: NVIDIA GeForce RTX 4070 Laptop GPU, driver 621.40, Windows 10
-- Build: longshot 3ee7670 (source cc715992)
-- Settings: 1920x1080, Auto (this PC), DLSS 1280x720, SDR, frame pacing on, ASTC as RGBA8
-- Route: first play session after the 26,434-program seed prepare (title and gameplay)
-- Pipelines: 4239
+- Build: longshot a86ae8d (source 89007012)
+- Settings: output 3840x2160 configured, 100% fixed render resolution, SDR, frame pacing on
+- Route: play sessions after the 28,797-program seed prepare: title, field gameplay, cutscenes and VP9 movies (base and DLC)
+- Pipelines: 6461

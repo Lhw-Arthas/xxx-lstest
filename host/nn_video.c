@@ -873,6 +873,15 @@ static void dec_submit(Ctx *c) {
     ReleaseSRWLockExclusive(&d->lock);
     RET(0);
 }
+/* (round122i) what of the last stream a Flush or Stop leaves: no buffer time, last picture time or end flag. The
+   engine resets its movie clock from the first frame it takes after a Flush, and drops every frame that is more than
+   40 ms late; the old stream's time (74 s at the end of the DLC's first film) left on the idle buffer made every
+   picture of the next film (pts back at 0) 74 s late, and its movie layer dropped them all over the black screen */
+static void dec_stream_reset(Dec *d) {
+    for (int i = 0; i < MAX_SLOTS; i++) d->slot_pts[i] = 0, d->slot_last[i] = 0;
+    d->last_pts = 0;
+    d->shown_slot = 0;
+}
 static void dec_flush(Ctx *c, const char *what) {
     Dec *d = (Dec *)host_of(ARG(0), DEC_MAGIC);
     if (d && (d->ctx || d->mf)) {
@@ -895,7 +904,7 @@ static void dec_flush(Ctx *c, const char *what) {
         d->clock_set = 0;
         d->stopped = 1;   /* (longshot: until the next submission, dec_acquire has nothing to wait for) */
         d->worker_stopping = 0;   /* (the backend and queue are clear: a later submission may start a new worker) */
-        for (int i = 0; i < MAX_SLOTS; i++) d->slot_last[i] = 0;
+        dec_stream_reset(d);
         input_room(d);   /* (emptied: there is room again) */
         ReleaseSRWLockExclusive(&d->lock);
     }

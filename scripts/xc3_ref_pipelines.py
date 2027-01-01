@@ -173,6 +173,16 @@ def code_hash(code: bytes) -> int:
     return int.from_bytes(hashlib.sha1(code).digest()[:8], "big")
 
 
+def code_key(ctl: bytes, code: bytes, end: int) -> int:
+    """Longshot's runtime stage key (gpu/vk/vk_shader.cpp code_key): FNV-1a of the 0xd8 control bytes and the code area
+    they size. The HKSEED01 stage header's stored u64 is the builder census' SHA-1 id instead, which the runtime never
+    uses; state records must carry this key."""
+    h = 0xCBF29CE484222325
+    for b in ctl[:0xD8] + code[:end]:
+        h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
 def read_shader_seed(path):
     """Returns (by_kind_hash, programs): by_kind_hash[(kind, sha1)] = [fnv keys], programs = [(code triple, mesh)]."""
     with open(path, "rb") as f:
@@ -186,7 +196,7 @@ def read_shader_seed(path):
     for _ in range(nstages):
         if at + 20 > len(data):
             raise SystemExit(f"{path}: stage table cut short")
-        key, stage, csize, nbytes = struct.unpack_from("<QIII", data, at)
+        _stored_key, stage, csize, nbytes = struct.unpack_from("<QIII", data, at)
         at += 20
         ctl = data[at:at + csize]
         at += csize
@@ -198,6 +208,7 @@ def read_shader_seed(path):
         if end > nbytes:
             continue
         kind = stage & 7
+        key = code_key(ctl, code, end)
         stages.append((key, kind, code[:end]))
         by_kind_hash[(kind, code_hash(code[:end]))].append(key)
     programs = []
@@ -220,7 +231,7 @@ def read_shader_seed(path):
                 header_only = True
         if kinds == {5} or header_only:
             continue   # compute (no graphics pipeline) / a header-only stage (made in play)
-        programs.append((tuple(triple), 1 if (kinds & {3, 4}) else 0))
+        programs.append((tuple(triple), 1 if (kinds & {3, 4, 6, 7}) else 0))
     return by_kind_hash, programs
 
 

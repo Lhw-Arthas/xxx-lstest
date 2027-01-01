@@ -24,4 +24,18 @@ inline bool small_binding_written_back(uint64_t max_bytes, uint64_t binding_byte
     return max_bytes != 0 && binding_bytes <= max_bytes;
 }
 
+/// (round122e) XC3's movie draw-once gate read: the movie's YUV-to-RGB vertex program (40d07f17daa38260, its ssbo0 at
+/// c0+0x130, one 16 B binding, read-only) adds the gate's xy to its screen position. The gate's writer program
+/// (84f5cbfc61564ea5, 16 B ssbo0) stores vec4(100000.0f) into it, pushing the movie quad off screen; the game's CPU
+/// resets the same buffer to 0.0f each frame. The gate buffer is allocated per movie (base: 0x7206944e00 / 4f00 / 5000,
+/// a DLC movie: 0x7206949500 / 9600), so this is recognised by the reading program and its binding, not its address.
+/// build_descriptors binds it from guest memory as it is now (the console's memory is one): the pool mirror holds the
+/// GPU's 100000.0f, because the CPU's same-byte 0.0f reset is kept out of the mirror (gfx_kept.h round74) and the
+/// write-back is left out (leave_out_writeback).
+inline bool movie_gate_read(uint64_t program_key, bool program_is_graphics, uint32_t stage, uint32_t cbuf_index,
+                            uint32_t cbuf_offset, bool written, uint32_t count) {
+    return program_is_graphics && program_key == 0x40d07f17daa38260ull && stage == 0 && cbuf_index == 0 &&
+           cbuf_offset == 0x130 && !written && count == 1;
+}
+
 } // namespace gfx_storage_wb

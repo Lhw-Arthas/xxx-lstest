@@ -28,8 +28,25 @@ def h_of(code):
     return int.from_bytes(hashlib.sha1(code).digest()[:8], "big")
 
 
+def fnv1a(data, h=0xCBF29CE484222325):
+    for b in data:
+        h = ((h ^ b) * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def stage_key(code):
+    """The runtime's stage key (vk_shader.cpp code_key): FNV-1a of the 0xd8 control bytes then the code area."""
+    ctl = bytearray(0xD8)
+    struct.pack_into("<I", ctl, 0x44, len(code))
+    return fnv1a(ctl + code)
+
+
+VK, FK, GK = stage_key(V.encode()), stage_key(F.encode()), stage_key(G.encode())
+
+
 def shader_seed(path):
     codes = {0: V.encode(), 1: F.encode(), 2: G.encode()}
+    # (the stored key is the census' SHA-1 id, not the runtime FNV key: the converter must derive the runtime one)
     stages = [(0x1111, 0, codes[0]), (0x2222, 1, codes[1]), (0x3333, 2, codes[2])]
     blob = bytearray(b"HKSEED01" + struct.pack("<II", 3, len(stages)))
     for key, kind, code in stages:
@@ -114,7 +131,7 @@ class Convert(unittest.TestCase):
         f = self.run_tool()[0]
         code = f[0:4]
         variant, mesh, topo, n, samples, has_depth, depth = f[4:11]
-        self.assertEqual(code, (0x1111, 0x2222, 0, 0))
+        self.assertEqual(code, (VK, FK, 0, 0))
         self.assertEqual((variant, mesh, topo, n, samples, has_depth, depth), (0, 0, 3, 3, 1, 1, 0x36))
         self.assertEqual(f[11:19], (0x25, 0x29, 0x3F, 0, 0, 0, 0, 0))       # RGBA8, RGBA16F, R11G11B10F
         self.assertEqual(f[19:27], f[11:19])
@@ -137,7 +154,7 @@ class Convert(unittest.TestCase):
         ref_seed(self.seed, [ref_record(
             (h_of(V.encode()), h_of(F.encode()), h_of(G.encode())), colors=[37], color_count=1, xfb=1)])
         f = self.run_tool()[0]
-        self.assertEqual(f[0:4], (0x1111, 0x2222, 0x3333, 0))
+        self.assertEqual(f[0:4], (VK, FK, GK, 0))
 
     def test_only_new_variants(self):
         ref_seed(self.seed, [
@@ -151,7 +168,7 @@ class Convert(unittest.TestCase):
         new_recs = self.run_tool("--only-new-variants")
         self.assertEqual(len(all_recs), 3)
         self.assertEqual(len(new_recs), 1)
-        self.assertEqual(new_recs[0][0:4], (0x1111, 0x2222, 0, 0))
+        self.assertEqual(new_recs[0][0:4], (VK, FK, 0, 0))
         self.assertEqual(new_recs[0][35], 0x14)                 # RG16UI at location 0 (UnsignedInt)
 
     def test_xc3pseed_input(self):

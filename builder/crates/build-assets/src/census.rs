@@ -46,7 +46,7 @@ pub const FILE: &str = "longshot_shaders.bin";
 pub const XC3_PROGRAM_SEED: &str = "assets/pipeline_states/xc3_program_seed.bin.xz";
 /// The environment variable optionally naming another XC3 program pairing seed in place of [`XC3_PROGRAM_SEED`].
 pub const XC3_PIPELINE_SEED_ENV: &str = "LONGSHOT_XC3_PIPELINE_SEED";
-/// The most bytes a program pairing seed may unpack to (the repository's is ~507 KB).
+/// The most bytes a program pairing seed may unpack to (the repository's is ~510 KB).
 pub const XC3_SEED_MAX: usize = 32 << 20;
 /// The romfs folders the census walks.
 pub const FOLDERS: [&str; 5] = ["Shader", "Layout2Shader", "Lib", "Movie", "Effect"];
@@ -1568,10 +1568,10 @@ mod tests {
         let packed = include_bytes!("../../../../assets/pipeline_states/xc3_program_seed.bin.xz");
         let seed = crate::pipelines::unpack(packed, XC3_PROGRAM_SEED, Some(XC3_SEED_MAX)).unwrap();
         let triples = pipeline_seed_triples(&seed).unwrap();
-        assert_eq!(triples.len(), 21_645);
+        assert_eq!(triples.len(), 21_767);
         assert!(triples.iter().all(|h| h[0] != 0));
-        assert_eq!(triples.iter().filter(|h| h[1] != 0).count(), 20_505);
-        assert_eq!(triples.iter().filter(|h| h[2] != 0).count(), 4_699);
+        assert_eq!(triples.iter().filter(|h| h[1] != 0).count(), 20_625);
+        assert_eq!(triples.iter().filter(|h| h[2] != 0).count(), 4_727);
     }
 
     #[test]

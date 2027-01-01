@@ -1,7 +1,7 @@
 # XC3 Rendering Fixes / XC3 渲染修复记录
 
 > Scope / 范围：Xenoblade Chronicles 3 – Switch 2 Edition on Longshot (local build, Windows, NVIDIA RTX 4070 Laptop GPU, driver 621.40).
-> Last updated / 最后更新：2026-12-30.
+> Last updated / 最后更新：2027-01-01.
 
 This page records the rendering problems found and fixed while bringing up XC3, with the evidence chain for each so future
 debugging starts from known facts. / 本页记录 XC3 适配过程中已定位并修复的渲染问题，每个问题保留证据链，后续排查可直接从这些已知事实出发。
@@ -23,6 +23,8 @@ Status at a glance / 状态一览：
 | 11 | Low FPS in 2K scene 2K 场景低帧率 | Fixed & verified 已修复并验证 | Opaque self-sampling hardware feedback loop (`RX_VK_FEEDBACK_INPLACE`, default on) |
 | 12 | Blue fog / particle layer alternating flashes 蓝雾/粒子层奇偶闪 | Fixed & verified 已修复并验证 | XFB slot deadlock fix + GS `InvocationInfo` topology rewrite (`spirv_xfb.h`) |
 | 13 | Debug counter shows `Resolution: not in gameplay` 调试计数不显示分辨率 | Implemented & tested 已实现（测试 PASS） | `route_xc3_dlss` publishes the game's built-in network route (not the optional DLSS engine) |
+| 14 | Cutscene movie not drawn / solid green or black 过场视频不显示（纯绿/黑） | Fixed & verified 已修复并验证 | Generic movie draw-once gate read from guest memory (`gfx_storage_wb.h::movie_gate_read`, `stream_copy`) |
+| 15 | DLC second movie black after decoder Flush 同解码器第二段视频黑屏 | Fixed & verified 已修复并验证 | `host/nn_video.c::dec_stream_reset` clears stale `slot_pts`/`last_pts`/`shown_slot` on Flush |
 
 ---
 
@@ -414,8 +416,9 @@ own built-in network path (drawn by Longshot's `xc3_dlss_upscale` compute shader
 `DLSS`. The footer now shows the actual sizes, e.g. `Resolution 3840x2160 (100%)` + `AA: Built-in` at 4K native, or
 `Resolution 1280x720 to 2560x1440 (50%)` + `Upscaling: Built-in` at 50%. On menus/movies where no evaluation runs it can
 still say "not in gameplay". Covered by `tests/test_xc3_upscale_footer.py` (links the real `upscale_route.cpp`, checks
-native 4K/2K and 50% footer lines). The fix is implemented, test PASS, builder clang syntax rc0; in-game footer
-verification is pending the next rebuilt run.
+native 4K/2K and 50% footer lines). User confirmed the Resolution line shows the actual resolution
+(Round118). Round118b moved the route to `Route::Network` so the method line reads `Built-in` instead of `DLSS`
+(engine off / no `nvngx_dlss.dll`); tests and footer expectations updated.
 
 **中文.** FPS/调试计数界面底部两行从 `upscale_route::latest()` 取最近的记录，取不到时输出
 `Resolution: not in gameplay`（`gpu/vk/upscale_route.h::footer_lines(nullptr, ...)`）。Longshot 的其他游戏上采样路径
@@ -429,8 +432,108 @@ verification is pending the next rebuilt run.
 未开启，也不需要 `nvngx_dlss.dll`）；因此使用 `Route::Network` 让底部方法行显示 `Built-in` 而不是 `DLSS`。
 现在底部会显示实际尺寸，例如 4K 原生时 `Resolution 3840x2160 (100%)` + `AA: Built-in`，50% 时
 `Resolution 1280x720 to 2560x1440 (50%)` + `Upscaling: Built-in`；菜单/电影等没有评估时仍可显示 “not in gameplay”。
-测试：`tests/test_xc3_upscale_footer.py`（链接真实 `upscale_route.cpp`，检查 4K/2K 原生与 50% 输出行）PASS；
-Builder clang 语法检查 rc0；游戏内底部显示待下次重编运行确认。
+测试：`tests/test_xc3_upscale_footer.py`（链接真实 `upscale_route.cpp`，检查 4K/2K 原生与 50% 输出行）PASS。
+用户确认 Resolution 行已显示实际分辨率；Round118b 将路由改为 `Route::Network`，使方法行显示 `Built-in` 而非
+`DLSS`（DLSS 引擎未开启、无 `nvngx_dlss.dll`），测试与底部输出期望同步更新。
+
+## 14. Cutscene movie not drawn / solid green or black 过场视频不显示（纯绿/黑）
+
+**English.** Base and DLC cutscene movies rendered as a solid green (first frame, `(0, 135, 0)`) or black screen while
+the host decoder ran normally. In `dump_21158` the movie programs `40d07f17daa38260` / `84f5cbfc…` were the only
+draws writing the 3840×2160 movie target `#5159`, yet no movie picture reached it. Root cause: the VS `40d07f` reads a
+16-byte draw-once gate (e.g. `0x7206944e00`/`4f00`/`5000` for the base movie) and adds `100000.0` to `Position` once
+the gate holds `100000.0f`, which the GPU-side program `84f5cb` writes; the CPU's per-frame reset to `0.0f` was
+swallowed by `gfx_kept.h`'s round-74 hash-equal skip (the CPU wrote the same value the capture already held, so the
+write-back was considered unchanged — the same class as Aionios-Native PR #72's memcmp skip). The reference keeps
+non-vertex-buffer gate storage untouched.
+
+- Round122d tried an address-specific `cpu_reset_gate` exception; it fixed the base movie but not the DLC movie, because
+  each movie allocates its own gate buffer (base `0x7206944e00/4f00/5000`, DLC `0x7206949500/9600`).
+- Final fix (Round122e): the address rule was reverted. `gpu/vk/gfx_storage_wb.h::movie_gate_read(program_key,
+  program_is_graphics, stage, cbuf_index, cbuf_offset, written, count)` recognises the `40d07f` VS's ssbo0 read at
+  `c0+0x130`, and `gpu/vk/vk_draw.cpp` builds its descriptor with a `stream_copy` from guest memory (console
+  single-memory semantics), so the gate always reads what the CPU last wrote regardless of skipped GPU write-backs.
+  Tests: `tests/test_gfx_storage_wb.py` / `.cpp` (truth table + source check), red→green. Verified by user: base movie
+  and the DLC first video displayed (15:47 run).
+
+**中文.** 本篇与 DLC 的过场视频显示为纯绿（首帧 `(0,135,0)`）或黑屏，而 host 解码正常。`dump_21158` 中写电影目标
+`#5159`（3840×2160）的只有 `40d07f17daa38260` / `84f5cbfc…` 两个程序，却没有画面。根因：VS `40d07f` 读取 16 字节
+“一次性”门（base 影片为 `0x7206944e00`/`4f00`/`5000`），门里为 `100000.0f` 时把 `Position` 加 `100000` 移出屏幕；
+`100000.0f` 由 GPU 程序 `84f5cb` 写入，而 CPU 每帧把它重置为 `0.0f` 的写回被 `gfx_kept.h` Round74 的“哈希相同就跳过”
+吞掉（CPU 写的值与已捕获值相同，被当成未变化；与 Aionios-Native PR #72 的 memcmp 跳过同类）。参考工程对非 VB 的
+门存储不做此保留。
+
+- Round122d 先加了按地址的 `cpu_reset_gate` 例外：base 影片修好，但 DLC 仍冻结 —— gate 缓冲按影片分配
+  （base `0x7206944e00/4f00/5000`，DLC `0x7206949500/9600`）。
+- 最终修复（Round122e）：撤销地址规则。`gpu/vk/gfx_storage_wb.h::movie_gate_read(...)` 识别 `40d07f` VS 对
+  `ssbo0` `c0+0x130` 的读取，`gpu/vk/vk_draw.cpp` 用从 guest 内存 `stream_copy` 的缓冲建描述符（主机单内存语义），
+  门始终读到 CPU 最近写入的值，不再受被跳过的 GPU 写回影响。测试：`tests/test_gfx_storage_wb.py` / `.cpp`
+  （真值表 + 源码检查）先红后绿；用户确认：base 影片与 DLC 第一段视频正常显示（15:47 run）。
+
+## 15. DLC second movie black after decoder Flush / 同解码器第二段视频黑屏
+
+**English.** One DLC cutscene contains two VP9 videos played on the same decoder: video A (74 s, 2221 pictures, 2231
+submits) then `Flush`, then video B (28.6 s, 860 pictures, pts restart at 0). The host decoded video B and delivered
+real NV12 pictures every frame (host Read readback == decode pool), yet the movie ring bound by `40d07f` stayed video
+A's last black frame (`0x10`/`0x80`); the game's ring copy had stopped.
+
+Reverse engineering of the engine movie player (image.bin, base `0x80000000`): outer `0x80fb7840`, impl `0x80fbc180`
+(952 bytes, state machine `0x80fbc8c0`); drain `0x80fbce70` calls `AcquireVideoFrame` (`0x8233d440`) and pushes frames;
+consumer `0x80fbcfc0` runs with event 9. The impl holds two staging buffers at `+832`/`+840` (the `dst` addresses
+`0x7440ecd800`/`0x7441aab000`, a later display copy fills the 3-slot ring), `idx` at `+824`, `filled[2]` at
+`+848`/`+849`, and a movie clock (`+664`, `+32 base_ts`, `+56 late threshold = 40000 µs`). Flags: `+811` playing,
+`+644` reset-clock-pending, `+808` EOS. In the consumer, `timed_helper` (`0x80fbd2e0`/`0x80fbf3a0`) computes
+`late = now - predicted`; when `late > 40000 µs` (flag 1) the frame is dropped (`ReleaseVideoFrame` + queue pop, no
+`memcpy` at `0x80fbd26c`).
+
+The impl-state diagnostic showed for the 01:55 run: after `Flush after 2231 submits and 5259 acquires`, the first Read
+had `f644 1` (clock reset pending); frames queued and were popped (`acq` 141→3441), but for all of video B `f644 0`,
+`idx 0`, `filled 0 1` (only one memcpy after reset) — every real frame hit the drop branch.
+
+Root cause (`host/nn_video.c`): `dec_flush` cleared the queue, `eos` and `slot_last[]`, but not `slot_pts[]`,
+`last_pts` or `shown_slot`. The first post-Flush acquire (`nothing decoded (idle)`) left `slot_pts[0]` untouched, so
+the guest `properties` query still reported video A's last timestamp `74000000000` (74 s). The consumer, with `f644=1`,
+reset the movie clock's `base_ts` from that frame (74 s); video B's real timestamps restart at 0, so every frame was
+~74 s "late" and dropped.
+
+Fix (Round122i): `dec_stream_reset(Dec *d)` clears all `slot_pts[i]`, `slot_last[i]`, `last_pts` and `shown_slot`,
+called from `dec_flush` (after `movie_report`, before `input_room`). Test: `tests/test_video_flush_stream.py` cuts the
+real `dec_stream_reset`/`dec_flush`/`dec_acquire`/`dec_properties` from `host/nn_video.c`, simulates a 74 s film then
+`Flush` then a new film; old code gives 6 FAIL lines (the game reads the old film's last picture time), fixed code
+passes; related video tests (catchup, hold_early, input_limit, worker, vcore acquire, order, movie_initialized,
+nn_codec_decoder_capacity) pass. Verified (02:55 run, exe 378,340,352 B): after Flush impl shows `f644 1 base_ts -1`,
+video B `f644 0`, `filled 1 1`, `base_ts 0`; `vk: ring sample` follows `dec` through frames 9593..10013; video B plays
+to its end (`acquire 7396` pts `28633000000`, `Stop after 3101 submits and 7397 acquires`, `FinalizeDecoder`, clean
+exit). User reported “已运行视频已显示”.
+
+**中文.** 一个 DLC 过场包含两段 VP9 视频，共用同一解码器：先播 video A（74 s、2221 帧、2231 次 submit），`Flush` 后
+继续 submit video B（28.6 s、860 帧，pts 从 0 重新开始）。host 正常解码并在每帧交付真实 NV12 图像（host Read 回读 ==
+解码池），但 `40d07f` 绑定的电影 ring 始终是 video A 最后的黑帧（`0x10`/`0x80`），引擎的 ring 拷贝停止了。
+
+引擎电影播放器逆向（image.bin，基址 `0x80000000`）：outer `0x80fb7840`，impl `0x80fbc180`（952 字节，状态机
+`0x80fbc8c0`）；drain `0x80fbce70` 调 `AcquireVideoFrame`（`0x8233d440`）入队；consumer `0x80fbcfc0` 在事件 9 运行。
+impl `+832`/`+840` 是两块暂存缓冲（`dst` `0x7440ecd800`/`0x7441aab000`，之后由显示层拷入 3 槽 ring），`+824` 为
+`idx`，`+848`/`+849` 为 `filled[2]`，`+664` 为电影时钟（`+32 base_ts`，`+56` 迟到阈值 40000 µs）。标志：`+811` 播放中、
+`+644` 待重置时钟、`+808` EOS。consumer 的 `timed_helper`（`0x80fbd2e0`/`0x80fbf3a0`）计算 `late = now - predicted`，
+`late > 40000 µs`（flag 1）时丢弃该帧（`ReleaseVideoFrame` + 出队，不做 `0x80fbd26c` 的 `memcpy`）。
+
+impl 状态诊断给出 01:55 run 的事实：`Flush after 2231 submits and 5259 acquires` 后首个 Read `f644 1`（待重置时钟）；
+帧在入队/出队（`acq` 141→3441），但整个 video B 期间 `f644 0`、`idx 0`、`filled 0 1`（重置后只发生过一次 memcpy）
+—— 所有真实帧都走了丢弃分支。
+
+根因（`host/nn_video.c`）：`dec_flush` 清了队列、`eos` 和 `slot_last[]`，但没清 `slot_pts[]`、`last_pts` 和
+`shown_slot`。Flush 后第一个 acquire（`nothing decoded (idle)`）不改 `slot_pts[0]`，guest `properties` 仍报告
+video A 的末帧时间 `74000000000`（74 s）。consumer 在 `f644=1` 时用这帧时间重置电影时钟 `base_ts = 74 s`；video B
+的真实 pts 从 0 开始，于是每帧都“迟到 ~74 s”而被丢弃。
+
+修复（Round122i）：新增 `dec_stream_reset(Dec *d)`，清空所有 `slot_pts[i]`、`slot_last[i]`、`last_pts`、`shown_slot`，
+由 `dec_flush` 调用（在 `movie_report` 之后、`input_room` 之前）。测试：`tests/test_video_flush_stream.py` 从真实
+`host/nn_video.c` 切出 `dec_stream_reset`/`dec_flush`/`dec_acquire`/`dec_properties`，模拟 74 s 影片→`Flush`→新影片；
+旧代码 6 行 FAIL（游戏读到旧片末帧时间），修复后通过；相关视频测试（catchup、hold_early、input_limit、worker、
+vcore acquire、order、movie_initialized、nn_codec_decoder_capacity）全部通过。02:55 run（exe 378,340,352 B）验证：
+Flush 后 impl `f644 1 base_ts -1`，video B `f644 0`、`filled 1 1`、`base_ts 0`；`vk: ring sample` 在帧 9593..10013
+持续跟随 `dec`；video B 播到片尾（`acquire 7396` pts `28633000000`，`Stop after 3101 submits and 7397 acquires`，
+`FinalizeDecoder`，正常退出）。用户确认“已运行视频已显示”。
 
 ---
 
@@ -446,3 +549,10 @@ Builder clang 语法检查 rc0；游戏内底部显示待下次重编运行确�
   `gpu_written` 以及上传后 guest 内存是否被改写。
 - When a texture looks wrong, prefer numeric statistics of the `.f32` dumps and guest bytes over visual previews. /
   纹理可疑时，优先使用 `.f32` dump 与 guest 字节的数值统计判断，不要依赖图片预览观感。
+- Movie decoder/host logs: `HOS_VIDEO_LOG=1` prints the decoder's submissions, acquisitions, Flush/Stop summaries and
+  output-buffer properties (this is the switch for the movie layer). The one-off round122c–122i investigation
+  instrumentation (Read call/readback logs, guest stack/impl-state dumps, `vk: ring sample`, `r57ubw`, dump-SSBO extra
+  fields and the `vk_memory.cpp` gate-page diagnostics) has been removed; the concise `vk: movie gate read` line stays.
+  / 视频解码日志：`HOS_VIDEO_LOG=1` 输出解码提交/取帧、Flush/Stop 摘要与输出缓冲属性；Round122c–122i 临时排查诊断
+  （Read 调用/回读日志、guest 栈/impl 状态、`vk: ring sample`、`r57ubw`、dump SSBO 扩展字段、`vk_memory.cpp` 门页诊断）
+  已清理，仅保留简短的 `vk: movie gate read`。
