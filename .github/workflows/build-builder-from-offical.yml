@@ -86,18 +86,22 @@ jobs:
         LONGSHOT_MINGW="$LLVM_MINGW" python3 -I scripts/longshot_builder.py game-rust \
         --target windows \
         --cache "$RUNNER_TEMP/rust" \
-        --out "$RUNNER_TEMP/longshot-rs/windows-x64"
+        --out "$RUNNER_TEMP/longshot-rs/windows-x64" \
+        --symbols "$RUNNER_TEMP/symbols/liblongshot_rs.a"
 
     - name: Build longshot-builder.exe (before pack)
       env:
           LONGSHOT_VERSION: ${{ env.TAG }}
       run: |
+        # (stripped, its symbols kept, as the official release workflow does: profile dist is thin LTO, 16 codegen
+        # units and no debug info, then --symbols strips the program itself into a separate symbols file)
         python3 -I scripts/longshot_builder.py build \
         --target windows \
-        --profile release \
+        --profile dist \
         --llvm-mingw "$LLVM_MINGW" \
         --cache "$RUNNER_TEMP/rust" \
-        --out "$RUNNER_TEMP/longshot-builder.exe"
+        --out "$RUNNER_TEMP/longshot-builder.exe" \
+        --symbols "$RUNNER_TEMP/symbols/longshot-builder.exe.debug"
 
     - name: Pack sources, tools, third-party objects & attach to exe
       run: |
@@ -113,6 +117,9 @@ jobs:
         "$RUNNER_TEMP/sources.pack" \
         --out "dist/longshot-builder-$TAG-windows-x64.exe"
         python3 -I scripts/longshot_builder.py check "dist/longshot-builder-$TAG-windows-x64.exe"
+
+    - name: The symbols
+      run: XZ_OPT='-6 -T0' tar -C "$RUNNER_TEMP/symbols" -cJf "dist/longshot-builder-$TAG-windows-x64-symbols.tar.xz" .
 
     - name: Save downloads cache
       if: always() && steps.downloads.outputs.cache-hit != 'true'
@@ -132,3 +139,9 @@ jobs:
       with:
           name: longshot-builder-${{ env.TAG }}-windows-x64
           path: dist/longshot-builder-${{ env.TAG }}-windows-x64.exe
+
+    - name: Upload Standalone Windows Builder symbols
+      uses: actions/upload-artifact@v4
+      with:
+          name: longshot-builder-${{ env.TAG }}-windows-x64-symbols
+          path: dist/longshot-builder-${{ env.TAG }}-windows-x64-symbols.tar.xz
