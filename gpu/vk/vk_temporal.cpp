@@ -74,6 +74,7 @@
 #include "hidden_mesh.h"
 #include "pre_bloom.h"
 #include "temporal_jitter.h"
+#include "xc3_upscale_math.h"   // (longshot: XC3's own evaluation's prep constants, FSR's depth choice, synthetic projection)
 #include "vk_sgsr2.h"
 #include "upscaler_rows.h"
 #include "vk_dlss.h"
@@ -103,6 +104,8 @@
 #include "shaders/dlss_prep_packed_comp_spv.h"
 #include "shaders/mako_scale_comp_spv.h"
 #include "shaders/mako_scale_rgba_comp_spv.h"
+#include "shaders/xc3_dlss_out_comp_spv.h"
+#include "shaders/xc3_dlss_prep_comp_spv.h"
 #include "reshade/fx_runtime.h"
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
 
@@ -232,6 +235,18 @@ struct State {
     bool dlaa_waiting = false;
     uint64_t dlaa_wait_frame = 0;
     Image color, depth, motion, output;
+    // (longshot) XC3's own NVN2 DLSS evaluation (temporal_xc3_upscale): the prep pass's images beside the chain's (depth_rev:
+    // the game's depth with 1 at the near plane, for AMD FSR's passes and frame interpolation), its two pipelines, and the
+    // frame before's size and jitter
+    Image depth_rev;
+    VkDescriptorSetLayout xc3_prep_set = VK_NULL_HANDLE, xc3_out_set = VK_NULL_HANDLE;
+    VkPipelineLayout xc3_prep_layout = VK_NULL_HANDLE, xc3_out_layout = VK_NULL_HANDLE;
+    VkPipeline xc3_prep = VK_NULL_HANDLE, xc3_out = VK_NULL_HANDLE;
+    bool xc3_tried = false;
+    uint64_t xc3_size = 0;   // (rw << 48 | rh << 32 | ow << 16 | oh of the last evaluation an engine drew)
+    float xc3_prev_jitter[2]{};
+    std::atomic<uint64_t> xc3_eval_frame{0};   // (the frame the game's own DLSS was last evaluated: its motion vectors are its own, no actor motion)
+    std::chrono::steady_clock::time_point xc3_time{};   // (the last evaluation's time, for the frame time)
     VkDescriptorSetLayout prep_set = VK_NULL_HANDLE, out_set = VK_NULL_HANDLE;
     VkPipelineLayout prep_layout = VK_NULL_HANDLE, out_layout = VK_NULL_HANDLE;
     VkPipeline prep = VK_NULL_HANDLE, out = VK_NULL_HANDLE;
@@ -992,7 +1007,7 @@ uint32_t bones_used(const SkinnedDraw& k) {
 /// The chain's images and buffers let go (the engine's own: its release)
 void drop_all() {
     State& s = st();
-    for (Image* im : {&s.color, &s.depth, &s.motion, &s.output}) drop_image(*im);
+    for (Image* im : {&s.color, &s.depth, &s.motion, &s.output, &s.depth_rev}) drop_image(*im);
     for (auto& pb : s.pose_buffers)   // (the actor motion's poses and cameras)
         if (pb.buffer) {
             const State::PoseBuffer gone = pb;
@@ -1149,7 +1164,7 @@ int temporal_status(char* b, size_t n) {
     if (k.failed || !k.e) return 0;
     // (the chain's own video memory: the images and buffers it made here, and what the engine says it holds, when it says)
     uint64_t own = 0;
-    for (const Image* im : {&s.color, &s.depth, &s.motion, &s.output})
+    for (const Image* im : {&s.color, &s.depth, &s.motion, &s.output, &s.depth_rev})
         if (im->image) own += allocation_size(im->memory);
     for (const auto& pb : s.pose_buffers)
         if (pb.buffer) own += allocation_size(pb.memory);
@@ -1428,6 +1443,8 @@ VkImageView temporal_reshade_depth(VkCommandBuffer cmd, uint32_t width, uint32_t
 }
 
 void temporal_note_skinned_draw(const SkinnedDraw& k) {
+    const uint64_t xc3 = st().xc3_eval_frame.load(std::memory_order_relaxed);
+    if (xc3 && texture_frame_no() <= xc3 + 2) return;   // (XC3 gives its own motion vectors: the skinned draws are not drawn again)
     if ((!temporal_wanted() && !temporal_fg_inputs()) || !k.depth || !k.bones || k.bones_size < 48 || !k.object ||
         k.object_size < 0x4c)
         return;
@@ -1535,6 +1552,104 @@ static void route_drawn(upscale_route::Route route, int engine, uint32_t rw, uin
     upscale_route::Sample r;
     r.route = route, r.engine = engine, r.in_w = rw, r.in_h = rh, r.out_w = ow, r.out_h = oh;
     upscale_route::publish(r);
+}
+
+/// (longshot) XC3's camera for the chain's engines: the scene's own (temporal_note_scene_draw) when it was taken this frame at
+/// the evaluation's render size, its projection without the jitter for the engines' depth constants and its view-projection
+/// and clip-space jitter for frame generation; else a plain perspective of that size, so FSR's passes still have one
+struct Xc3Camera {
+    float projection[16]{};             // (row major, without the jitter: FSR 3.1's depth constants, TemporalFrame::projection)
+    float projection_jittered[16]{};    // (as the scene was drawn: frame generation's camera, with view_projection)
+    float view_projection[16]{};        // (the scene's own, jittered)
+    float clip_jitter[2]{};             // (the projection's jitter in clip space)
+    float near_z = 0.0f, far_z = 0.0f, fov_y = 0.0f;
+    bool game = false;                  // (the scene's own camera; false: a synthetic projection with no jitter)
+};
+bool xc3_camera(const State& s, uint32_t rw, uint32_t rh, Xc3Camera& out) {
+    const uint64_t now = texture_frame_no();
+    const Camera& c = s.cam;
+    if (c.valid && now >= c.frame && now - c.frame <= 1 && c.width == rw && c.height == rh) {
+        std::memcpy(out.projection, c.projection, sizeof out.projection);
+        dlss_math::unjitter(out.projection, c.jitter);
+        fsr3_math::Camera fc;
+        if (fsr3_math::camera_from_projection(out.projection, fc)) {
+            std::memcpy(out.projection_jittered, c.projection, sizeof out.projection_jittered);
+            std::memcpy(out.view_projection, c.current, sizeof out.view_projection);
+            out.clip_jitter[0] = c.jitter[0], out.clip_jitter[1] = c.jitter[1];
+            out.near_z = fc.near_plane;
+            out.far_z = std::isfinite(fc.far_plane) ? fc.far_plane : 1e9f;
+            out.fov_y = fc.fov_y;
+            out.game = true;
+            return true;
+        }
+    }
+    if (!xc3_math::synthetic_projection(out.projection, rw, rh)) return false;
+    std::memcpy(out.projection_jittered, out.projection, sizeof out.projection_jittered);
+    std::memcpy(out.view_projection, out.projection, sizeof out.view_projection);
+    out.clip_jitter[0] = out.clip_jitter[1] = 0.0f;
+    fsr3_math::Camera fc;
+    if (!fsr3_math::camera_from_projection(out.projection, fc)) return false;
+    out.near_z = fc.near_plane;
+    out.far_z = std::isfinite(fc.far_plane) ? fc.far_plane : 1e9f;
+    out.fov_y = fc.fov_y;
+    out.game = false;
+    return true;
+}
+
+/// (longshot) XC3's two shaders (shaders/xc3_dlss_prep.comp, xc3_dlss_out.comp), once: false when they were not made. The chain's
+/// samplers too (make_pipelines)
+bool make_xc3_pipelines() {
+    State& s = st();
+    if (!make_pipelines()) return false;
+    if (s.xc3_tried) return s.xc3_prep && s.xc3_out;
+    s.xc3_tried = true;
+    const VkDescriptorType S = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, I = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    const VkDescriptorType prep_types[7] = {S, S, S, I, I, I, I}, out_types[2] = {S, I};
+    return make_pipeline(BUILTIN_SPV_ARGS(XC3_DLSS_PREP_COMP_SPV), prep_types, 7, sizeof(xc3_math::PrepPush), s.xc3_prep_set,
+                         s.xc3_prep_layout, s.xc3_prep) &&
+           make_pipeline(BUILTIN_SPV_ARGS(XC3_DLSS_OUT_COMP_SPV), out_types, 2, sizeof(xc3_math::OutPush), s.xc3_out_set,
+                         s.xc3_out_layout, s.xc3_out);
+}
+
+/// (longshot) XC3's evaluation's prep pass: the game's colour, depth and motion through shaders/xc3_dlss_prep.comp into the
+/// chain's images at the render size (s.color, s.depth, s.depth_rev, s.motion). Caller: the chain's lock held, images made at
+/// in_w x in_h, commands recorded outside a pass. Returns false when its constants are not usable (never today)
+bool xc3_prep(VkCommandBuffer cmd, State& s, const Xc3DlssFrame& in, const xc3_math::PrepPush& ppc) {
+    const VkImageLayout dlayout = (in.depth && in.depth_view != in.color_view) ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                                                              : VK_IMAGE_LAYOUT_GENERAL;
+    stage_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                  VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+    const VkDescriptorImageInfo info[7] = {{s.point, in.color_view, VK_IMAGE_LAYOUT_GENERAL},
+                                           {s.point, in.depth_view, dlayout},
+                                           {s.point, in.motion_view, VK_IMAGE_LAYOUT_GENERAL},
+                                           {VK_NULL_HANDLE, s.color.view, VK_IMAGE_LAYOUT_GENERAL},
+                                           {VK_NULL_HANDLE, s.depth.view, VK_IMAGE_LAYOUT_GENERAL},
+                                           {VK_NULL_HANDLE, s.motion.view, VK_IMAGE_LAYOUT_GENERAL},
+                                           {VK_NULL_HANDLE, s.depth_rev.view, VK_IMAGE_LAYOUT_GENERAL}};
+    VkWriteDescriptorSet w[7]{};
+    for (uint32_t i = 0; i < 7; i++) {
+        w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w[i].dstBinding = i, w[i].descriptorCount = 1, w[i].pImageInfo = &info[i];
+        w[i].descriptorType = i < 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    }
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.xc3_prep);
+    vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.xc3_prep_layout, 0, 7, w);
+    vkCmdPushConstants(cmd, s.xc3_prep_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof ppc, &ppc);
+    vkCmdDispatch(cmd, (in.in_w + 7) / 8, (in.in_h + 7) / 8, 1);
+    stage_barrier(cmd, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                      VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                  VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                      VK_ACCESS_2_TRANSFER_READ_BIT);
+    return true;
+}
+
+/// (longshot) XC3's evaluation's frame-gen inputs (fsr3_inputs::publish_xc3) from the chain's images the prep pass wrote
+void xc3_publish_fsr3(State& s, VkCommandBuffer cmd, const Xc3DlssFrame& in, const fsr3_math::Camera& fc, bool reset,
+                      float frame_ms) {
+    // (AMD FSR 3.1's frame interpolation takes the depth 1 at the near plane: s.depth_rev, the game's depth normalised and
+    // inverted, whatever its DepthInverted flag and the projection)
+    fsr3_inputs::publish_xc3(cmd, s.depth_rev.image, s.motion.image, in.in_w, in.in_h, in.jitter, fc, reset, frame_ms);
 }
 
 /// The Upscaler's Off or MAKO Scaler (temporal_spatial): the gameplay upscale's input scaled into its output, in place of the network (temporal_upscale's
@@ -2184,6 +2299,218 @@ bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in
         return true;
     }
     return draw_engine(cmd, s, mode, cam, key, false, in, in_view, out, out_view, out_level);
+}
+
+bool temporal_xc3_upscale(VkCommandBuffer cmd, const Xc3DlssFrame& in) {
+    if (in.out) note_output(in.out, 0);   // (the scene sizes the camera is taken at follow from it)
+    temporal_note_scene();
+    const int mode = temporal_mode();
+    State& s = st();
+    if (mode == ur::GAME || temporal_spatial()) {
+        std::lock_guard lk(s.mu);
+        s.skins.clear();
+        s.xc3_eval_frame.store(texture_frame_no(), std::memory_order_relaxed);
+        return false;
+    }
+    std::lock_guard lk(s.mu);
+    s.skins.clear();   // (XC3's motion vectors carry the actors: nothing is drawn again over them)
+    const uint64_t now = texture_frame_no();
+    s.xc3_eval_frame.store(now, std::memory_order_relaxed);
+    if (!in.color_view || !in.depth_view || !in.out_view || !in.out || !in.in_w || !in.in_h || !in.out_w || !in.out_h)
+        return fail("the evaluation has no views");
+    Engine& engine = engine_of(mode);
+    if (!engine.e || engine.failed.load(std::memory_order_relaxed)) return fail("it failed earlier");
+    if (!engine.started) engine.started = true, engine.ok = engine.e->start();
+    if (!engine.ok) {
+        engine.failed = true;
+        return fail("not available");
+    }
+    if (!make_xc3_pipelines()) {
+        engine.failed = true;
+        return fail("its shaders were not made");
+    }
+    free_dead(false);
+    s.asked = now, s.holding = true;
+    if (s.drawing != engine.e) {   // (another engine than the one before: that one's state let go, and a new history)
+        if (s.drawing) {
+            logf("vk: upscaler: %s in place of %s (frame %llu)", engine.e->name, s.drawing->name, (unsigned long long)now);
+            s.drawing->release();
+        }
+        s.drawing = engine.e;
+        s.last_frame = 0;
+    }
+    const uint32_t rw = in.in_w, rh = in.in_h, ow = in.out_w, oh = in.out_h;
+    const bool native = ur::full_scale(mode);
+    const uint32_t dw = native ? rw : ow, dh = native ? rh : oh;
+    struct Disturbed {   // (from here commands are recorded, the engine's own too)
+        ~Disturbed() { descriptors_disturbed(); }
+    } disturbed;
+    uint32_t iw = rw, ih = rh;
+    const char* why = nullptr;
+    const int ready = engine.e->prepare(cmd, rw, rh, dw, dh, native, &iw, &ih, &why);
+    if (ready < 0) {
+        engine.failed = true;
+        return fail(why ? why : "it could not be made");
+    }
+    if (ready == 0) return fail(why ? why : "not this frame");
+    if (ready == 2) s.engines_made++, s.last_frame = 0;   // (made just now: a new history)
+    const bool hdr = engine.e->hdr && engine.e->hdr();
+    Xc3Camera cam;
+    if (!xc3_camera(s, rw, rh, cam)) return fail("the scene's camera could not be made");
+    fsr3_math::Camera fc;
+    if (!fsr3_math::camera_from_projection(cam.projection, fc)) return fail("the scene's projection is not one FSR takes");
+    // (the prep pass's images at the engine's input size, its output at the output's; the depth and the motion may be copied
+    // for frame generation, and the reversed depth for FSR's passes and frame interpolation)
+    const VkImageUsageFlags copied = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (!make_image(cmd, s.color, VK_FORMAT_R16G16B16A16_SFLOAT, iw, ih) ||
+        !make_image(cmd, s.depth, VK_FORMAT_R32_SFLOAT, iw, ih, copied) ||
+        !make_image(cmd, s.depth_rev, VK_FORMAT_R32_SFLOAT, iw, ih, copied) ||
+        !make_image(cmd, s.motion, VK_FORMAT_R16G16_SFLOAT, iw, ih, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | copied) ||
+        !make_image(cmd, s.output, VK_FORMAT_R16G16B16A16_SFLOAT, dw, dh))
+        return fail("its images were not made");
+    const uint64_t size_key = (uint64_t)rw << 48 | (uint64_t)rh << 32 | (uint64_t)ow << 16 | oh;
+    const uint64_t last = s.last_frame;
+    bool reset = in.reset || !last || now - last > 2 || s.xc3_size != size_key;
+    const bool depth_inv = (in.flags & xc3_math::kFlagDepthInverted) != 0;
+    const bool fsr_rev = xc3_math::uses_reversed_depth(engine.e->fsr_depth, fc.flip_depth, depth_inv);
+    xc3_math::Feed feed;
+    feed.in_w = rw, feed.in_h = rh, feed.out_w = ow, feed.out_h = oh;
+    feed.flags = in.flags;
+    feed.has_motion = in.has_motion;
+    feed.hdr = hdr;
+    feed.have_prev = !reset;
+    feed.color_base[0] = in.color_base[0], feed.color_base[1] = in.color_base[1];
+    feed.depth_base[0] = in.depth_base[0], feed.depth_base[1] = in.depth_base[1];
+    feed.depth_ratio[0] = in.depth_ratio[0], feed.depth_ratio[1] = in.depth_ratio[1];
+    feed.mv_base[0] = in.mv_base[0], feed.mv_base[1] = in.mv_base[1];
+    feed.mv_ratio[0] = in.mv_ratio[0], feed.mv_ratio[1] = in.mv_ratio[1];
+    feed.mv_scale[0] = in.mv_scale[0], feed.mv_scale[1] = in.mv_scale[1];
+    feed.jitter[0] = in.jitter[0], feed.jitter[1] = in.jitter[1];
+    feed.prev_jitter[0] = s.xc3_prev_jitter[0], feed.prev_jitter[1] = s.xc3_prev_jitter[1];
+    const xc3_math::PrepPush ppc = xc3_math::prep_push(feed);
+    xc3_prep(cmd, s, in, ppc);
+    TemporalFrame f;
+    f.color = s.color.shown(), f.depth = (fsr_rev ? s.depth_rev : s.depth).shown(), f.motion = s.motion.shown();
+    f.output = s.output.shown();
+    f.render_w = rw, f.render_h = rh;
+    f.jitter[0] = in.jitter[0], f.jitter[1] = in.jitter[1];
+    f.reset = reset;
+    f.near_z = cam.near_z > 0.0f ? cam.near_z : 0.1f;
+    f.far_z = cam.far_z > f.near_z ? cam.far_z : 1000.0f;
+    f.fov_y = cam.fov_y > 0.0f ? cam.fov_y : 1.0f;
+    std::memcpy(f.projection, cam.projection, sizeof f.projection);
+    f.jitter_phases = (uint32_t)dlss_jitter_phases(rw, rh, dw, dh);
+    f.depth_reversed = fsr_rev;
+    if (!engine.e->evaluate(cmd, f)) {
+        if (engine.e->retry || (engine.e->retry_evaluation && engine.e->retry_evaluation())) {
+            s.last_frame = 0;
+            return fail("its evaluation failed this frame");
+        }
+        logf("vk: %s: its evaluation failed: the game's upscale from now on", engine.e->name);
+        engine.failed = true;
+        return false;
+    }
+    const auto t = std::chrono::steady_clock::now();
+    const float frame_ms = s.xc3_time.time_since_epoch().count() && !reset
+                               ? (float)std::min(250.0, std::chrono::duration<double, std::milli>(t - s.xc3_time).count())
+                               : 16.667f;
+    s.xc3_time = t;
+    // (the engine's picture, at the output's size or the render's for native AA, into the game's output region: RGBA8, raw)
+    {
+        const xc3_math::OutPush opc =
+            xc3_math::out_push(ow, oh, (uint32_t)std::max(0.0f, in.out_base[0]), (uint32_t)std::max(0.0f, in.out_base[1]), dw, dh);
+        const VkDescriptorImageInfo info[2] = {{(dw == ow && dh == oh) ? s.point : s.linear, s.output.view, VK_IMAGE_LAYOUT_GENERAL},
+                                               {VK_NULL_HANDLE, in.out_view, VK_IMAGE_LAYOUT_GENERAL}};
+        VkWriteDescriptorSet w[2]{{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+        w[0].dstBinding = 0, w[0].descriptorCount = 1, w[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w[0].pImageInfo = &info[0];
+        w[1].dstBinding = 1, w[1].descriptorCount = 1, w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        w[1].pImageInfo = &info[1];
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.xc3_out);
+        vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s.xc3_out_layout, 0, 2, w);
+        vkCmdPushConstants(cmd, s.xc3_out_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof opc, &opc);
+        vkCmdDispatch(cmd, (ow + 7) / 8, (oh + 7) / 8, 1);
+    }
+    full_barrier(cmd);
+    // (frame generation: NVIDIA DLSS Frame Generation through NGX and through Streamline, AMD FSR 3.1's frame interpolation.
+    // Nothing unless one of them is asked for)
+    dlss_fg_inputs(cmd, f, cam.projection_jittered, cam.view_projection, cam.clip_jitter, !reset && in.has_motion);
+    if (fsr3fi::frames_wanted()) xc3_publish_fsr3(s, cmd, in, fc, reset, frame_ms);
+    dlssg_inputs(cmd, f, cam.projection_jittered, cam.view_projection, cam.clip_jitter, !reset && in.has_motion);
+    s.last_frame = now;
+    s.drawn_mode = mode;
+    dlss_drew_upscale(s.dlss_frame, mode, false, now);
+    s.last_jitter[0] = cam.clip_jitter[0], s.last_jitter[1] = cam.clip_jitter[1];
+    std::memcpy(s.last_vp, cam.view_projection, sizeof s.last_vp);
+    s.xc3_prev_jitter[0] = in.jitter[0], s.xc3_prev_jitter[1] = in.jitter[1];
+    s.xc3_size = size_key;
+    s.status_jitter[0] = in.jitter[0], s.status_jitter[1] = in.jitter[1], s.status_motion = in.has_motion;
+    s.status_drawn++;
+    // (XC3's own TAA jitters the camera itself: none is published to the host's jitter hooks)
+    s.jitter.publish(0, 0, 0, now);
+    s.cam.valid = false;   // (each frame's own camera)
+    if (s.reason) logf("vk: %s draws the upscale again (frame %llu)", engine.e->name, (unsigned long long)now);
+    s.reason = nullptr;
+    if (route_told(s, engine.e, false))
+        logf("vk: %s draws XC3's DLSS evaluation: %ux%u -> %ux%u -> %ux%u (%s, engine input %ux%u; flags %#x, jitter %+.3f %+.3f px, "
+             "depth %s, %s)", name_of(mode), rw, rh, ow, oh, native ? "native AA" : "upscale", rw, rh, in.flags, (double)in.jitter[0],
+             (double)in.jitter[1], fsr_rev ? "reversed for FSR" : "forward", cam.game ? "the scene's camera" : "a synthetic projection");
+    route_drawn(upscale_route::Route::Engine, mode, rw, rh, ow, oh);
+    return true;
+}
+
+void temporal_xc3_fg_inputs(VkCommandBuffer cmd, const Xc3DlssFrame& in) {
+    if (!temporal_fg_inputs()) return;   // (AMD FSR 3.1's frame interpolation with no engine drawing)
+    State& s = st();
+    std::lock_guard lk(s.mu);
+    s.skins.clear();
+    if (!in.color_view || !in.depth_view || !in.motion_view || !in.in_w || !in.in_h) return;
+    if (!make_xc3_pipelines()) return;
+    free_dead(false);
+    const uint64_t now = texture_frame_no();
+    Xc3Camera cam;
+    if (!xc3_camera(s, in.in_w, in.in_h, cam)) return;
+    fsr3_math::Camera fc;
+    if (!fsr3_math::camera_from_projection(cam.projection, fc)) return;
+    struct Disturbed {   // (from here commands are recorded)
+        ~Disturbed() { descriptors_disturbed(); }
+    } disturbed;
+    s.asked = now, s.holding = true;
+    const uint32_t rw = in.in_w, rh = in.in_h;
+    if (!make_image(cmd, s.color, VK_FORMAT_R16G16B16A16_SFLOAT, rw, rh) ||
+        !make_image(cmd, s.depth, VK_FORMAT_R32_SFLOAT, rw, rh, VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
+        !make_image(cmd, s.depth_rev, VK_FORMAT_R32_SFLOAT, rw, rh, VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
+        !make_image(cmd, s.motion, VK_FORMAT_R16G16_SFLOAT, rw, rh, VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+        return;
+    const uint64_t size_key = (uint64_t)rw << 48 | (uint64_t)rh << 32;
+    const uint64_t last = s.last_frame;
+    const bool reset = in.reset || !last || now - last > 2 || s.xc3_size != size_key;
+    xc3_math::Feed feed;
+    feed.in_w = rw, feed.in_h = rh, feed.out_w = rw, feed.out_h = rh;
+    feed.flags = in.flags;
+    feed.has_motion = in.has_motion;
+    feed.hdr = false;
+    feed.have_prev = !reset;
+    feed.color_base[0] = in.color_base[0], feed.color_base[1] = in.color_base[1];
+    feed.depth_base[0] = in.depth_base[0], feed.depth_base[1] = in.depth_base[1];
+    feed.depth_ratio[0] = in.depth_ratio[0], feed.depth_ratio[1] = in.depth_ratio[1];
+    feed.mv_base[0] = in.mv_base[0], feed.mv_base[1] = in.mv_base[1];
+    feed.mv_ratio[0] = in.mv_ratio[0], feed.mv_ratio[1] = in.mv_ratio[1];
+    feed.mv_scale[0] = in.mv_scale[0], feed.mv_scale[1] = in.mv_scale[1];
+    feed.jitter[0] = in.jitter[0], feed.jitter[1] = in.jitter[1];
+    feed.prev_jitter[0] = s.xc3_prev_jitter[0], feed.prev_jitter[1] = s.xc3_prev_jitter[1];
+    const xc3_math::PrepPush ppc = xc3_math::prep_push(feed);
+    xc3_prep(cmd, s, in, ppc);
+    const auto t = std::chrono::steady_clock::now();
+    const float frame_ms = s.xc3_time.time_since_epoch().count() && !reset
+                               ? (float)std::min(250.0, std::chrono::duration<double, std::milli>(t - s.xc3_time).count())
+                               : 16.667f;
+    s.xc3_time = t;
+    xc3_publish_fsr3(s, cmd, in, fc, reset, frame_ms);
+    s.last_frame = now;
+    s.xc3_prev_jitter[0] = in.jitter[0], s.xc3_prev_jitter[1] = in.jitter[1];
+    s.xc3_size = size_key;
+    s.xc3_eval_frame.store(now, std::memory_order_relaxed);
 }
 
 bool temporal_pre_bloom(VkCommandBuffer cmd, uint64_t key, const std::vector<const Texture*>& sampled, Texture* const* colors,

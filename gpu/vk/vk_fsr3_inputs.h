@@ -73,6 +73,14 @@ bool take_motion(VkCommandBuffer cmd, VkImage motion, uint32_t width, uint32_t h
 /// How many frames took the chain's motion so far (take_motion), for the log
 uint64_t motions_taken();
 
+/// (longshot) XC3's own NVN2 DLSS evaluation's inputs for FSR 3.1's frame interpolation (vk_temporal.cpp
+/// temporal_xc3_upscale / temporal_xc3_fg_inputs): the game's depth as FSR's passes take it (1 at the near plane) and its
+/// motion vectors (render pixels towards the frame before, the jitter taken off, as the chain's motion is), at width x
+/// height, copied into this file's own images and published for take() at the present. color is not used by the
+/// interpolation (the presented frame's colour is its own). False when the images could not be made
+bool publish_xc3(VkCommandBuffer cmd, VkImage depth, VkImage motion, uint32_t width, uint32_t height,
+                 const float jitter[2], const fsr3_math::Camera& camera, bool reset, float frame_ms);
+
 /// FSR 3.1's upscaler drew this frame, rw x rh into dw x dh: the host's jitter follows FSR (jitter_size)
 void upscaled(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh);
 

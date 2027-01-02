@@ -1,0 +1,57 @@
+#version 450
+// (longshot) XC3's own NVN2 DLSS evaluation into the temporal chain's inputs (vk_temporal.cpp temporal_xc3_upscale): the
+// game's tone-mapped colour, depth and motion vectors (B10G11R11 colour, D32S8 depth, RGBA16F motion; the game's regions
+// and scales), copied at the render size into the chain's images: colour RGBA16F, depth R32F (0 at the near plane, the
+// engines' plain depth), motion RG16F in render pixels towards the frame before (the game's units times mv_scale, plus
+// the jitter difference when the game's vectors carry it), and the depth as AMD FSR's passes take it (1 at the near
+// plane: the inverse of the plain depth). The game's depth is taken as 0 at the near plane unless its network's
+// DepthInverted flag (bit 3 of pc.flags.x) says the reverse. With the game's native HDR (bit 1) the colour goes past 1:
+// squared to linear light and not clamped at the paper white, as dlss_prep.comp's HDR pair.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D u_color;
+layout(binding = 1) uniform sampler2D u_depth;
+layout(binding = 2) uniform sampler2D u_motion;
+layout(binding = 3, rgba16f) writeonly uniform image2D o_color;
+layout(binding = 4, r32f) writeonly uniform image2D o_depth;
+layout(binding = 5, rg16f) writeonly uniform image2D o_motion;
+layout(binding = 6, r32f) writeonly uniform image2D o_depth_rev;
+
+layout(push_constant) uniform P {
+    vec4 in_size;    // xy: the render size (the game's input region)
+    vec4 in_base;    // xy: the colour region's base in the colour texture
+    vec4 depth_xf;   // xy: the depth region's base in the depth texture, zw: render texel -> depth texel ratio
+    vec4 mv_xf;      // xy: the motion region's base, zw: render texel -> motion texel ratio
+    vec4 mv_scale;   // xy: motion texel -> render pixels, zw: added in render pixels (the jitter difference)
+    uvec4 flags;     // x: bit 0 has motion, bit 1 square the colour (HDR), bit 2 depth is inverted (near is 1)
+} pc;
+
+void main() {
+    const ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 size = ivec2(pc.in_size.xy);
+    if (t.x >= size.x || t.y >= size.y) return;
+
+    const ivec2 csz = textureSize(u_color, 0);
+    const vec3 raw = texelFetch(u_color, clamp(ivec2(pc.in_base.xy) + t, ivec2(0), csz - 1), 0).rgb;
+    vec3 c = clamp(mix(raw, vec3(0.0), isnan(raw)), vec3(0.0), vec3(65000.0));
+    if ((pc.flags.x & 2u) != 0u) c = min(c * c, vec3(65000.0));
+    imageStore(o_color, t, vec4(c, 1.0));
+
+    const ivec2 dsz = textureSize(u_depth, 0);
+    const ivec2 dt = ivec2(pc.depth_xf.xy + floor((vec2(t) + 0.5) * pc.depth_xf.zw));
+    float d = texelFetch(u_depth, clamp(dt, ivec2(0), dsz - 1), 0).r;
+    if (isnan(d) || isinf(d)) d = 0.0;
+    d = clamp(d, 0.0, 1.0);
+    if ((pc.flags.x & 4u) != 0u) d = 1.0 - d;
+    imageStore(o_depth, t, vec4(d, 0.0, 0.0, 0.0));
+    imageStore(o_depth_rev, t, vec4(1.0 - d, 0.0, 0.0, 0.0));
+
+    vec2 m = vec2(0.0);
+    if ((pc.flags.x & 1u) != 0u) {
+        const ivec2 msz = textureSize(u_motion, 0);
+        const ivec2 mt = ivec2(pc.mv_xf.xy + floor((vec2(t) + 0.5) * pc.mv_xf.zw));
+        m = texelFetch(u_motion, clamp(mt, ivec2(0), msz - 1), 0).rg * pc.mv_scale.xy + pc.mv_scale.zw;
+        if (any(isnan(m)) || any(isinf(m))) m = vec2(0.0);
+    }
+    imageStore(o_motion, t, vec4(m, 0.0, 0.0));
+}

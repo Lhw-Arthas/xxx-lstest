@@ -112,6 +112,43 @@ bool temporal_hdr_input();
 /// the same dispatches get its scaler in place of an engine
 bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in, VkImageView in_view, Texture* out,
                       VkImageView out_view, uint32_t out_level);
+/// (longshot) XC3's own NVN2 DLSS evaluation (vk_draw.cpp eval_dlss): the game's textures and parameters as its API gave
+/// them, the network builder's flags (xc3_math::kFlag*) included. Every view is ready to sample in GENERAL (the depth
+/// view in DEPTH_STENCIL_READ_ONLY_OPTIMAL); the regions are the game's (in_w x in_h of the colour at color_base into
+/// out_w x out_h of the output at out_base); the depth, motion and mask region maps are the aux maps xc3_dlss_aux made
+/// for the input (motion: its per_w x per_h region, the input's when the low-resolution flag is set, the output's
+/// otherwise).
+struct Xc3DlssFrame {
+    Texture* color = nullptr;
+    VkImageView color_view = VK_NULL_HANDLE;
+    Texture* depth = nullptr;
+    VkImageView depth_view = VK_NULL_HANDLE;
+    Texture* motion = nullptr;
+    VkImageView motion_view = VK_NULL_HANDLE;
+    Texture* out = nullptr;
+    VkImageView out_view = VK_NULL_HANDLE;   ///< RGBA8_UNORM storage view, GENERAL
+    uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0;
+    float color_base[2] = {}, out_base[2] = {};
+    float depth_base[2] = {}, depth_ratio[2] = {};   ///< render texel -> depth texel (evaluation, when it has a depth)
+    float mv_base[2] = {}, mv_ratio[2] = {};         ///< input/output texel -> motion texel (xc3_dlss_aux)
+    float mv_scale[2] = {};                          ///< the game's motion vector scale (x, y)
+    float jitter[2] = {};                            ///< the game's jitter, render pixels (x right, y down)
+    int32_t flags = 0;                               ///< the network builder's flags (xc3_math::kFlag*)
+    bool reset = false;                              ///< the game asked for a history reset
+    bool has_motion = false;                         ///< a motion texture view this evaluation
+};
+/// (longshot) XC3's evaluation with the temporal chain's engine (temporal_mode(): NVIDIA DLSS/DLAA, AMD FSR, Intel XeSS):
+/// the game's inputs through shaders/xc3_dlss_prep.comp, the engine's picture through shaders/xc3_dlss_out.comp into the
+/// game's output region (out_view), the frame stamped a 3D scene (temporal_scene_now) and frame generation's inputs fed
+/// (dlss_fg_inputs, dlssg_inputs, fsr3_inputs::publish_xc3). True: the engine wrote the output region (the game's own
+/// network shader is skipped; the footer reads the engine). False: nothing drawn, the built-in shader draws the
+/// evaluation (and temporal_xc3_fg_inputs feeds frame generation after it). The frame's output is stamped whatever the
+/// result, and the output's size noted (note_output: the scene camera is taken from then on).
+bool temporal_xc3_upscale(VkCommandBuffer cmd, const Xc3DlssFrame& in);
+/// (longshot) XC3's evaluation when the built-in shader drew it (temporal_xc3_upscale false): FSR 3.1's frame
+/// interpolation inputs (fsr3_inputs::publish_xc3) when it is asked for with no engine drawing (temporal_fg_inputs), the
+/// game's depth and motion through the chain's prep pass. No engine: nothing else is recorded.
+void temporal_xc3_fg_inputs(VkCommandBuffer cmd, const Xc3DlssFrame& in);
 /// (longshot) The same dispatches, whichever upscaler then draws (vk_draw.cpp world_depth_at, before any of them): while a mod's
 /// World root asks for the depth test (vk_world_depth.h world_depth_wanted), the frame's scene depth (the camera's, as
 /// temporal_note_scene_draw took it) is whole here, and the roots' taps are copied out of it (world_depth_record). Its input

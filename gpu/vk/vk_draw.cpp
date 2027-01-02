@@ -14959,17 +14959,6 @@ void eval_dlss(VkCommandBuffer cmd, NvnState& s, const nvn_p_eval_dlss& p) {
         if (told++ < 3) logf("vk: XC3 DLSS: empty region (input %dx%d, output %dx%d): evaluation left out", in_w, in_h, out_w, out_h);
         return;
     }
-    if (!dev.push_descriptor || !vkCmdPushDescriptorSetKHR || !xc3_dlss_init()) {
-        if (told++ < 3) logf("vk: XC3 DLSS: upscaler not available: evaluation left out");
-        return;
-    }
-    Xc3DlssHistory* hist = xc3_dlss_hist_for(p.net_id, (uint32_t)out_w, (uint32_t)out_h);
-    if (!hist) {
-        if (told++ < 3) logf("vk: XC3 DLSS: history images %ux%u could not be made: evaluation left out", out_w, out_h);
-        return;
-    }
-    Xc3DlssHistory& h = *hist;
-    const bool reset = p.reset != 0 || !h.valid;
     Xc3DlssPush pc{};
     pc.in_size[0] = (float)in_w, pc.in_size[1] = (float)in_h;
     pc.in_base[0] = (float)cbx, pc.in_base[1] = (float)cby;
@@ -15022,9 +15011,6 @@ void eval_dlss(VkCommandBuffer cmd, NvnState& s, const nvn_p_eval_dlss& p) {
         pc.mv_scale[0] = p.mv_scale[0] / (float)std::max(per_w, 1);
         pc.mv_scale[1] = p.mv_scale[1] / (float)std::max(per_h, 1);
         if (!mv_low) sflags |= kXc3DlssFlagMotionOut;
-        if ((p.flags & kXc3DlssFlagMvJittered) && h.valid)
-            pc.mv_offset[0] = (p.jitter[0] - h.prev_jitter[0]) / (float)std::max(in_w, 1),
-            pc.mv_offset[1] = (p.jitter[1] - h.prev_jitter[1]) / (float)std::max(in_h, 1);
     } else {
         motion_v = color_v;
         pc.mv_base[0] = (float)cbx, pc.mv_base[1] = (float)cby;
@@ -15052,20 +15038,88 @@ void eval_dlss(VkCommandBuffer cmd, NvnState& s, const nvn_p_eval_dlss& p) {
 
     const VkImageView out_v = texture_level0_view(out, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT);
     if (!out_v) { if (told++ < 3) logf("vk: XC3 DLSS: output view unavailable (#%u)", out->id); return; }
-    if (p.flags & kXc3DlssFlagDepthInv) sflags |= kXc3DlssFlagDepthInverted;
-    if (reset) sflags |= kXc3DlssFlagReset;
-    pc.flags = sflags;
     static const float dlss_max_weight = [] {
         const char* e = getenv("LONGSHOT_XC3_DLSS_WEIGHT");
         const float v = e ? (float)atof(e) : 12.0f;
         return v < 2.0f ? 2.0f : v > 96.0f ? 96.0f : v;
     }();
     pc.max_weight = dlss_max_weight;
+    static uint64_t evals;
+    static int logged;
+    if (++evals % 300 == 1)
+        logf("vk: XC3 DLSS evaluations %llu: net #%d colour #%u region %d,%d %dx%d -> output #%u region %d,%d %dx%d; "
+             "flags %#x jitter %.3f %.3f mv_scale %.3f %.3f",
+             (unsigned long long)evals, p.net_id, color->id, cbx, cby, in_w, in_h, out->id, obx, oby, out_w, out_h,
+             (unsigned)p.flags, (double)p.jitter[0], (double)p.jitter[1], (double)p.mv_scale[0], (double)p.mv_scale[1]);
+    if (logged++ < 3)
+        logf("vk: XC3 DLSS upscale: net #%d colour #%u %ux%u f%d region %d,%d %dx%d -> output #%u %ux%u f%d region %d,%d %dx%d; "
+             "motion #%u %ux%u f%d depth #%u %ux%u f%d mask #%u %ux%u f%d; flags %#x jitter %.3f %.3f mv_scale %.3f %.3f reset %d (valid depth %d motion %d mask %d)",
+             p.net_id, color->id, color->width, color->height, (int)color->format, cbx, cby, in_w, in_h, out->id, out->width, out->height,
+             (int)out->format, obx, oby, out_w, out_h, mtex ? mtex->id : 0u, mtex ? mtex->width : 0u, mtex ? mtex->height : 0u,
+             mtex ? (int)mtex->format : 0, dtex ? dtex->id : 0u, dtex ? dtex->width : 0u, dtex ? dtex->height : 0u,
+             dtex ? (int)dtex->format : 0, ktex ? ktex->id : 0u, ktex ? ktex->width : 0u, ktex ? ktex->height : 0u,
+             ktex ? (int)ktex->format : 0, (unsigned)p.flags, (double)p.jitter[0], (double)p.jitter[1],
+             (double)p.mv_scale[0], (double)p.mv_scale[1], p.reset, has_depth ? 1 : 0, has_motion ? 1 : 0, has_mask ? 1 : 0);
 
-    const int rd = h.cur ^ 1, wr = h.cur;
     end_pass(cmd);
     full_barrier(cmd, "xc3 dlss pre");
     if (has_depth) texture_transition_layout(cmd, dtex, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    // (longshot) the temporal chain's engine where the Upscaler row asks for one (NVIDIA DLSS/DLAA, AMD FSR 4/3.1, Intel XeSS):
+    // the game's own inputs through the chain's prep and the engine, its picture into the game's output region; frame
+    // generation's inputs fed. True: the engine wrote the output, the built-in shader is left out. False: the built-in
+    // shader draws it (and feeds FSR 3.1's frame interpolation alone)
+    Xc3DlssFrame xf;
+    xf.color = color, xf.color_view = color_v;
+    xf.depth = dtex, xf.depth_view = depth_v;
+    xf.motion = mtex, xf.motion_view = motion_v;
+    xf.out = out, xf.out_view = out_v;
+    xf.in_w = (uint32_t)in_w, xf.in_h = (uint32_t)in_h, xf.out_w = (uint32_t)out_w, xf.out_h = (uint32_t)out_h;
+    xf.color_base[0] = (float)cbx, xf.color_base[1] = (float)cby;
+    xf.out_base[0] = (float)obx, xf.out_base[1] = (float)oby;
+    xf.depth_base[0] = pc.depth_base[0], xf.depth_base[1] = pc.depth_base[1];
+    xf.depth_ratio[0] = pc.depth_ratio[0], xf.depth_ratio[1] = pc.depth_ratio[1];
+    xf.mv_base[0] = pc.mv_base[0], xf.mv_base[1] = pc.mv_base[1];
+    xf.mv_ratio[0] = pc.mv_ratio[0], xf.mv_ratio[1] = pc.mv_ratio[1];
+    if (has_motion) xf.mv_scale[0] = p.mv_scale[0], xf.mv_scale[1] = p.mv_scale[1];
+    xf.jitter[0] = p.jitter[0], xf.jitter[1] = p.jitter[1];
+    xf.flags = p.flags;
+    xf.reset = p.reset != 0;
+    xf.has_motion = has_motion;
+    if (temporal_xc3_upscale(cmd, xf)) {
+        texture_written(out, "XC3 DLSS temporal upscale");
+        g_xc3_dlss_ever = true;
+        g_xc3_dlss_frame = texture_frame_no();
+        g_xc3_dlss_out_tex = out;
+        draw_state_disturbed();
+        return;
+    }
+    // (the built-in shader: its pipeline and its history images are made only when it draws, not while an engine does)
+    if (!dev.push_descriptor || !vkCmdPushDescriptorSetKHR || !xc3_dlss_init()) {
+        if (told++ < 3) logf("vk: XC3 DLSS: upscaler not available: evaluation left out");
+        return;
+    }
+    Xc3DlssHistory* hist = xc3_dlss_hist_for(p.net_id, (uint32_t)out_w, (uint32_t)out_h);
+    if (!hist) {
+        if (told++ < 3) logf("vk: XC3 DLSS: history images %ux%u could not be made: evaluation left out", out_w, out_h);
+        return;
+    }
+    Xc3DlssHistory& h = *hist;
+    const bool reset = p.reset != 0 || !h.valid;
+    if ((p.flags & kXc3DlssFlagMvJittered) && h.valid && has_motion)
+        pc.mv_offset[0] = (p.jitter[0] - h.prev_jitter[0]) / (float)std::max(in_w, 1),
+        pc.mv_offset[1] = (p.jitter[1] - h.prev_jitter[1]) / (float)std::max(in_h, 1);
+    if (p.flags & kXc3DlssFlagDepthInv) sflags |= kXc3DlssFlagDepthInverted;
+    if (reset) sflags |= kXc3DlssFlagReset;
+    pc.flags = sflags;
+    static uint64_t resets;
+    static int reset_logged;
+    if (reset) {
+        ++resets;
+        if (reset_logged++ < 8)
+            logf("vk: XC3 DLSS reset #%llu: p.reset %d hist was valid %d net #%d -> %ux%u (frame %llu)", (unsigned long long)resets,
+                 p.reset, h.valid ? 1 : 0, p.net_id, out_w, out_h, (unsigned long long)texture_frame_no());
+    }
+    const int rd = h.cur ^ 1, wr = h.cur;
     if (!h.inited[0]) xc3_dlss_hist_general(cmd, h, 0), h.inited[0] = true;
     if (!h.inited[1]) xc3_dlss_hist_general(cmd, h, 1), h.inited[1] = true;
     full_barrier(cmd, "xc3 dlss pre2");
@@ -15101,9 +15155,11 @@ void eval_dlss(VkCommandBuffer cmd, NvnState& s, const nvn_p_eval_dlss& p) {
         hist_tex.image = h.image[wr];
         dump_image(cmd, &hist_tex, 0, 0, "XC3 DLSS history c2af664cf280cafa");
     }
+    // (longshot) AMD FSR 3.1's frame interpolation's inputs for the built-in shader's frame: the game's depth and motion,
+    // when no engine draws (temporal_fg_inputs)
+    temporal_xc3_fg_inputs(cmd, xf);
     texture_written(out, "XC3 DLSS temporal upscale");
     route_xc3_dlss((uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h);
-    const bool was_valid = h.valid;
     h.cur ^= 1;
     h.valid = true;
     h.prev_jitter[0] = p.jitter[0], h.prev_jitter[1] = p.jitter[1];
@@ -15111,30 +15167,6 @@ void eval_dlss(VkCommandBuffer cmd, NvnState& s, const nvn_p_eval_dlss& p) {
     g_xc3_dlss_frame = texture_frame_no();
     g_xc3_dlss_out_tex = out;
     draw_state_disturbed();
-    static uint64_t evals, resets;
-    static int reset_logged;
-    ++evals;
-    if (reset) {
-        ++resets;
-        if (reset_logged++ < 8)
-            logf("vk: XC3 DLSS reset #%llu: p.reset %d hist was valid %d net #%d -> %ux%u (frame %llu)", (unsigned long long)resets,
-                 p.reset, was_valid ? 1 : 0, p.net_id, out_w, out_h, (unsigned long long)texture_frame_no());
-    }
-    if (evals % 300 == 1)
-        logf("vk: XC3 DLSS evaluations %llu, resets %llu: net #%d colour #%u region %d,%d %dx%d -> output #%u region %d,%d %dx%d; "
-             "flags %#x jitter %.3f %.3f mv_scale %.3f %.3f",
-             (unsigned long long)evals, (unsigned long long)resets, p.net_id, color->id, cbx, cby, in_w, in_h, out->id, obx, oby,
-             out_w, out_h, (unsigned)p.flags, (double)p.jitter[0], (double)p.jitter[1], (double)p.mv_scale[0], (double)p.mv_scale[1]);
-    static int logged;
-    if (logged++ < 3)
-        logf("vk: XC3 DLSS upscale: net #%d colour #%u %ux%u f%d region %d,%d %dx%d -> output #%u %ux%u f%d region %d,%d %dx%d; "
-             "motion #%u %ux%u f%d depth #%u %ux%u f%d mask #%u %ux%u f%d; flags %#x jitter %.3f %.3f mv_scale %.3f %.3f reset %d/%d (valid depth %d motion %d mask %d)",
-             p.net_id, color->id, color->width, color->height, (int)color->format, cbx, cby, in_w, in_h, out->id, out->width, out->height,
-             (int)out->format, obx, oby, out_w, out_h, mtex ? mtex->id : 0u, mtex ? mtex->width : 0u, mtex ? mtex->height : 0u,
-             mtex ? (int)mtex->format : 0, dtex ? dtex->id : 0u, dtex ? dtex->width : 0u, dtex ? dtex->height : 0u,
-             dtex ? (int)dtex->format : 0, ktex ? ktex->id : 0u, ktex ? ktex->width : 0u, ktex ? ktex->height : 0u,
-             ktex ? (int)ktex->format : 0, (unsigned)p.flags, (double)p.jitter[0], (double)p.jitter[1],
-             (double)p.mv_scale[0], (double)p.mv_scale[1], p.reset, reset ? 1 : 0, has_depth ? 1 : 0, has_motion ? 1 : 0, has_mask ? 1 : 0);
 }
 
 // (longshot) The movie upscaler's networks can cost 83-93 ms a frame on some cards and drivers (12 ms on others): the intro

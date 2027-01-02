@@ -1,0 +1,25 @@
+#version 450
+// (longshot) The temporal engine's picture into XC3's own NVN2 DLSS output (vk_temporal.cpp temporal_xc3_upscale): the
+// engine's RGBA16F output at the output size (or at the render size for native AA: scaled up with the sampler's linear
+// filter), clamped and written as RGBA8 into the game's output region, alpha 1. XC3's colour is already the tone-mapped
+// LDR picture (not square-root encoded): the engine was given it as it is and its picture goes back as it is.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D u_src;
+layout(binding = 1, rgba8) writeonly uniform image2D o_out;
+
+layout(push_constant) uniform P {
+    vec4 out_size;   // xy: the output region's size
+    vec4 out_base;   // xy: the output region's base in the game's output texture
+    vec4 src_size;   // xy: the engine's picture size (unused: the sampler maps the region)
+} pc;
+
+void main() {
+    const ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 os = ivec2(pc.out_size.xy);
+    if (o.x >= os.x || o.y >= os.y) return;
+    const vec2 uv = (vec2(o) + 0.5) / vec2(os);
+    vec3 c = textureLod(u_src, uv, 0.0).rgb;
+    c = clamp(mix(c, vec3(0.0), isnan(c)), vec3(0.0), vec3(1.0));
+    imageStore(o_out, ivec2(pc.out_base.xy) + o, vec4(c, 1.0));
+}

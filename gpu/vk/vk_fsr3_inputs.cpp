@@ -88,6 +88,7 @@ struct State {
     int reason_repeats = 0;
     bool told = false;
     bool told_chain = false;  // (take_motion's line, once)
+    bool told_xc3 = false;    // (publish_xc3's line, once)
     std::atomic<uint64_t> taken{0};   // (take_motion's copies, for frame interpolation's log: motions_taken)
 };
 State& st() {
@@ -417,6 +418,52 @@ bool take_motion(VkCommandBuffer cmd, VkImage motion, uint32_t width, uint32_t h
 }
 
 uint64_t motions_taken() { return st().taken.load(std::memory_order_relaxed); }
+
+bool publish_xc3(VkCommandBuffer cmd, VkImage depth, VkImage motion, uint32_t width, uint32_t height,
+                 const float jitter[2], const fsr3_math::Camera& camera, bool reset, float frame_ms) {
+    State& s = st();
+    std::lock_guard lk(s.mu);
+    free_dead();
+    if (!depth || !motion || !width || !height) return false;
+    if (!make_image(cmd, s.depth, VK_FORMAT_R32_SFLOAT, width, height) ||
+        !make_image(cmd, s.motion, VK_FORMAT_R16G16_SFLOAT, width, height))
+        return fail("its images were not made");
+    s.have_frame = false;   // (this frame's inputs replace any earlier ones; set below when copied)
+    const auto barrier = [cmd](VkPipelineStageFlags2 src, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst,
+                               VkAccessFlags2 dst_access) {
+        VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        b.srcStageMask = src, b.srcAccessMask = src_access, b.dstStageMask = dst, b.dstAccessMask = dst_access;
+        VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di.memoryBarrierCount = 1, di.pMemoryBarriers = &b;
+        vkCmdPipelineBarrier2(cmd, &di);
+    };
+    // (the chain's prep pass wrote the depth and the motion; these copies are this file's own, kept for the present)
+    barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    const VkImageCopy c{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0},
+                        {width, height, 1}};
+    vkCmdCopyImage(cmd, depth, VK_IMAGE_LAYOUT_GENERAL, s.depth.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    vkCmdCopyImage(cmd, motion, VK_IMAGE_LAYOUT_GENERAL, s.motion.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+    barrier(VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
+    Frame f;
+    f.depth = s.depth.view;
+    f.motion = s.motion.view;
+    f.width = width, f.height = height;
+    f.jitter[0] = jitter[0], f.jitter[1] = jitter[1];
+    f.camera = camera;
+    f.reset = reset;
+    f.frame_ms = frame_ms > 0.0f ? frame_ms : 16.667f;
+    f.frame = texture_frame_no();
+    s.frame = f;
+    s.have_frame = true;
+    if (!s.told_xc3) {
+        s.told_xc3 = true;
+        logf("vk: fsr3 inputs: XC3's own depth and motion vectors for frame interpolation, %ux%u (frame %llu)", width, height,
+             (unsigned long long)f.frame);
+    }
+    return true;
+}
 
 void upscaled(uint32_t rw, uint32_t rh, uint32_t dw, uint32_t dh) {
     State& s = st();

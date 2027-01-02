@@ -537,6 +537,41 @@ Flush 后 impl `f644 1 base_ts -1`，video B `f644 0`、`filled 1 1`、`base_ts 
 
 ---
 
+## 16. XC3 DLSS evaluation through the upscaler engines / XC3 自带 DLSS 评估接入 DLSS/FSR/XeSS 与帧生成
+
+XC3 的 `nvngx` 并不是 Longshot 的通用 gameplay upscale 网络：游戏直接调用 NVN2 的 DLSS API
+（`EvaluateDlss`，`vk_draw.cpp` 的 `eval_dlss`），由主机层把输入区域（材质 #101，RGBA8 输出 #102）交给
+内置的 `xc3_dlss_upscale.comp`。因此即使设置里 Upscaler 选了 NVIDIA DLSS（`settings.toml` 的
+`dlss="nvidia-dlss"`），调试计数/页脚仍显示 `AA: Built-in` / `Upscaling: Built-in`（`route_xc3_dlss` 发布
+`Route::Network` + `upscaler_rows::GAME`），且 FSR 4/FSR 3.1/XeSS、帧生成都没有接到这条通路上。
+
+修复（Round125）：
+
+- `vk_temporal.cpp` 新增 `temporal_xc3_upscale` / `temporal_xc3_fg_inputs` 与 `xc3_camera`：
+  - 每帧 `note_output(in.out, 0)` 并 `temporal_note_scene()`，使 `temporal_note_scene_draw` 能按 sead 相机
+    布局捕获场景相机（此前因输出尺寸未知从未捕获）；相机不可用时用 `xc3_math::synthetic_projection`
+    （OpenGL 透视，near 0.1 / far 1000 / fov 1.0）兜底，保证 FSR 3.1 的投影常量可用。
+  - 引擎（`temporal_mode()`：DLSS/DLAA、FSR 4、FSR 3.1、XeSS、GSR 2）的 `prepare`/`evaluate` 直接复用
+    temporal chain；新 shader `xc3_dlss_prep.comp` 把游戏的区域输入（colours/depth/motion + 区域缩放与
+    harness offset）拷成 chain 的 RGBA16F/R32F/R32F(反转)/RG16F 图像，`xc3_dlss_out.comp` 把引擎 RGBA16F
+    结果按原样 clamp 写回游戏 RGBA8 输出区域（不做平方，alpha=1，与参考实现一致）。色彩/深度/运动/抖动的
+    换算集中在 `xc3_upscale_math.h`（`tests/test_xc3_upscale_math.py` 覆盖）。
+  - 深度方向：`o_depth` 归一化到近平面 0（DLSS/FSR 4/XeSS 使用），`o_depth_rev = 1 - o_depth` 供
+    `fsr_depth` 引擎（FSR 3.1）以及 FSR 3.1 帧插值（`vk_fsr3_inputs.publish_xc3`）使用。
+  - 帧生成：引擎路径把 chain 的 depth/motion/相机交给 `dlss_fg_inputs`、`dlssg_inputs`，FSR 3.1 帧插值
+    经 `publish_xc3` 发布；内置路径由 `temporal_xc3_fg_inputs` 只为 FSR 3.1 帧插值准备输入。
+  - 成功时设置 `g_xc3_dlss_ever/g_xc3_dlss_frame/g_xc3_dlss_out_tex`、`texture_written(out)`，并发布
+    `upscale_route::Route::Engine` + `temporal_mode()`，页脚显示 `AA: DLSS` / `Upscaling: DLSS <scale>`。
+  - 引擎不可用/未选择/评估失败时回退到内置 `xc3_dlss_upscale.comp`；内置历史图像改为仅在内置真正绘制时
+    才分配（省下 4K 下约 126 MB 显存）。XC3 自带运动矢量，`temporal_note_skinned_draw` 在 XC3 DLSS 评估
+    活跃时跳过 actor motion 采集，也不向主机的相机抖动钩子发布抖动。
+- `vk_draw.cpp`：`eval_dlss` 先构造 `Xc3DlssFrame` 调 `temporal_xc3_upscale`，成功直接返回；否则走原有
+  内置路径并调用 `temporal_xc3_fg_inputs`。
+- 暂未包含：XC3 的 RGBA8 输出暂无 HUD-less 拷贝（`framegen_hud_before` 只收 B10G11R11/RGBA16F），
+  FSR 3.1 帧插值走“HUD 猜测”分支、DLSS-G 以整帧为输入；后续可扩展该函数以支持 RGBA8。
+
+---
+
 ## Diagnostic notes / 诊断备忘
 
 - Single-frame capture: set `RX_VK_DUMP_KEY=1`, `RX_VK_DUMP_DIR=…`, then press **F9** once in the scene. `dump-st`

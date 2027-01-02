@@ -5,9 +5,11 @@ upscale_route::publish, so the FPS counter footer read no recent Sample and prin
 "Resolution: not in gameplay" (gpu/vk/upscale_route.h footer_lines(nullptr)).
 This cuts route_xc3_dlss from vk_draw.cpp, links the real upscale_route.cpp and checks
 the footer's Resolution/Upscaling lines for 4K native, 2K native and 50% rendering.
-XC3's NNVN DLSS call is the game's built-in network path (Longshot's own compute
-shader), not the optional NVIDIA DLSS engine, so the method line must say Built-in,
-not DLSS.
+XC3's NNVN DLSS call falls back to the game's built-in network path (Longshot's own compute
+shader) when no upscaler engine draws (Upscaler Off/Built-in, or the engine unavailable), so
+that path's method line must say Built-in, not DLSS. With an engine selected (NVIDIA DLSS,
+AMD FSR, Intel XeSS) eval_dlss() goes through vk_temporal.cpp's temporal_xc3_upscale(), which
+publishes Route::Engine with the engine's row instead.
 
 How: python -I -B tests/test_xc3_upscale_footer.py [--cxx clang++]
 """
